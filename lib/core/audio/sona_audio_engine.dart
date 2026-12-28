@@ -89,6 +89,7 @@ class SonaAudioEngine {
   VoidCallback? onTrackStarted;
   VoidCallback? onMetadataChanged;
   void Function(String message)? onPlaybackError;
+  void Function(SonaTrack track)? onTrackMetadataResolved;
   Future<void> Function(Map<String, String> batch)? onPersistSettings;
 
   void addMetadataListener(VoidCallback listener) {
@@ -494,12 +495,23 @@ class SonaAudioEngine {
 
     final localUri = track.playableLocalUri;
     String? targetUri;
+    SonaTrack effectiveTrack = track;
     if (localUri != null && localUri.isNotEmpty && File(localUri).existsSync()) {
       targetUri = localUri;
     } else {
       isBuffering.value = true;
       try {
-        targetUri = await musicSource.resolveStreamUrl(track, streamingQuality.value);
+        final resolved = await musicSource.resolveStream(track, streamingQuality.value);
+        targetUri = resolved?.url;
+        if (resolved != null) {
+          effectiveTrack = track.copyWith(
+            format: resolved.codec,
+            bitrateKbps: resolved.bitrateKbps ?? track.bitrateKbps,
+            sampleRate: resolved.sampleRate ?? track.sampleRate,
+          );
+          currentTrack.value = effectiveTrack;
+          onTrackMetadataResolved?.call(effectiveTrack);
+        }
       } catch (e) {
         targetUri = null;
         debugPrint('Stream resolution error: $e');
@@ -510,7 +522,7 @@ class SonaAudioEngine {
 
     if (targetUri == null || targetUri.isEmpty) {
       isPlaying.value = false;
-      onPlaybackError?.call('Не удалось загрузить поток для «${track.title}»');
+      onPlaybackError?.call('Не удалось загрузить аудиопоток: все источники недоступны');
       _notifyMetadataChanged();
       return;
     }

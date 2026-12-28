@@ -270,7 +270,7 @@ class _DesktopSettingsScreenState extends ConsumerState<DesktopSettingsScreen> {
                                 Row(
                                   children: [
                                     for (final (val, label) in const [
-                                      (StreamingQuality.flac, 'FLAC (24-bit)'),
+                                      (StreamingQuality.flac, 'Макс. качество'),
                                       (StreamingQuality.kbps320, 'Высокое (320k)'),
                                       (StreamingQuality.kbps192, 'Стандарт (192k)'),
                                     ])

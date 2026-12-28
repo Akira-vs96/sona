@@ -22,6 +22,9 @@ class _FakeMusicSource implements MusicSource {
   Future<String?> resolveStreamUrl(SonaTrack track, StreamingQuality quality) async =>
       'https://example.com/${track.id}.opus';
   @override
+  Future<ResolvedStream?> resolveStream(SonaTrack track, StreamingQuality quality) async =>
+      ResolvedStream(url: 'https://example.com/${track.id}.opus', codec: 'OPUS', bitrateKbps: 160);
+  @override
   Future<SearchResults> search(String query, {int limit = 20}) async => const SearchResults();
 }
 
@@ -66,7 +69,8 @@ void main() {
       expect(res.tracks.length, 1);
       expect(res.tracks.first.id, 'yt_dQw4w9WgXcQ');
       expect(res.tracks.first.durationMs, 213000);
-      expect(res.tracks.first.format, 'OPUS');
+      expect(res.tracks.first.format, 'STREAM');
+      expect(res.tracks.first.bitrateKbps, isNull);
     });
 
     test('picks audio format closest to target quality', () {

@@ -289,6 +289,7 @@ class SonaController extends StateNotifier<SonaAppState> {
   SonaController(this.services) : super(const SonaAppState()) {
     services.audio.onTrackStarted = _handleTrackStarted;
     services.audio.onPlaybackError = (msg) => showToast(msg, isError: true);
+    services.audio.onTrackMetadataResolved = (t) => unawaited(services.db.upsertTrack(t));
     unawaited(initialize());
   }
 
@@ -510,11 +511,28 @@ class SonaController extends StateNotifier<SonaAppState> {
     state = state.copyWith(searchQuery: trimmed, isSearching: true);
 
     final localTracks = await services.db.searchLocalTracks(trimmed, filter: state.sourceFilter);
+    final localPlaylists = trimmed.isEmpty
+        ? const <SonaRemotePlaylist>[]
+        : state.playlists
+            .where((pl) => pl.name.toLowerCase().contains(trimmed.toLowerCase()))
+            .map((pl) => SonaRemotePlaylist(
+                  id: pl.id,
+                  title: pl.name,
+                  subtitle: '${pl.trackCount} треков • Локальный плейлист',
+                  isLocal: true,
+                ))
+            .toList(growable: false);
+
     SearchResults online = const SearchResults();
+    bool onlineFailed = false;
     if (!state.offlineMode &&
         trimmed.isNotEmpty &&
         (state.sourceFilter == SourceFilter.all || state.sourceFilter == SourceFilter.online)) {
-      online = await services.musicSource.search(trimmed, limit: 20);
+      try {
+        online = await services.musicSource.search(trimmed, limit: 25);
+      } catch (_) {
+        onlineFailed = true;
+      }
     }
 
     final seen = <String>{};
@@ -523,14 +541,51 @@ class SonaController extends StateNotifier<SonaAppState> {
       if (seen.add(t.id)) merged.add(t);
     }
 
+    // Build local album hints if user searches offline/locally
+    final albums = List<SonaAlbum>.from(online.albums);
+    if (albums.isEmpty && merged.isNotEmpty) {
+      final seenAlbums = <String>{};
+      for (final t in merged) {
+        final key = t.album.toLowerCase();
+        if (t.album.isNotEmpty && t.album != 'Single' && seenAlbums.add(key)) {
+          albums.add(SonaAlbum(
+            id: t.albumId ?? 'local_alb_$key',
+            title: t.album,
+            artist: t.artist,
+            artworkUrl: t.artworkUrl,
+          ));
+        }
+      }
+    }
+
+    final artists = List<SonaArtist>.from(online.artists);
+    if (artists.isEmpty && merged.isNotEmpty) {
+      final seenArtists = <String>{};
+      for (final t in merged) {
+        final key = t.artist.toLowerCase();
+        if (t.artist.isNotEmpty && t.artist != 'Unknown Artist' && seenArtists.add(key)) {
+          artists.add(SonaArtist(
+            id: 'local_art_$key',
+            name: t.artist,
+            artworkUrl: t.artworkUrl,
+          ));
+        }
+      }
+    }
+
     state = state.copyWith(
       isSearching: false,
       searchResults: SearchResults(
         tracks: merged,
-        albums: online.albums,
-        artists: online.artists,
+        albums: albums,
+        artists: artists,
+        playlists: [...localPlaylists, ...online.playlists],
       ),
     );
+
+    if (onlineFailed || (!state.offlineMode && trimmed.isNotEmpty && online.isEmpty && state.sourceFilter == SourceFilter.online)) {
+      showToast('Онлайн-поиск временно недоступен — показаны локальные результаты', isError: true);
+    }
   }
 
   void setSourceFilter(SourceFilter filter) {
@@ -655,25 +710,112 @@ class SonaController extends StateNotifier<SonaAppState> {
     showToast('Плейлист скачан ($done треков)', isSuccess: true);
   }
 
-  Future<void> openAlbumForTrack(SonaTrack track, {bool navigateDesktopRoute = true}) async {
-    final albumTitle = track.album.trim();
-    final album = SonaAlbum(
-      id: 'local_alb_${albumTitle.toLowerCase()}',
-      title: albumTitle.isEmpty ? 'Single' : albumTitle,
-      artist: track.artist,
-      artworkUrl: track.artworkUrl,
-    );
+  Future<void> openAlbum(SonaAlbum album, {bool navigateDesktopRoute = true}) async {
     final localMatches = state.tracks
-        .where((t) => t.album.toLowerCase() == albumTitle.toLowerCase())
+        .where((t) => t.album.toLowerCase() == album.title.toLowerCase())
         .toList();
     state = state.copyWith(
       selectedAlbum: album,
-      selectedAlbumTracks: localMatches.isNotEmpty ? localMatches : [track],
-      isLoadingAlbum: false,
+      selectedAlbumTracks: localMatches.isNotEmpty ? localMatches : album.tracks,
+      isLoadingAlbum: album.id.startsWith('MPREb_') ||
+          album.id.startsWith('VL') ||
+          album.id.startsWith('PL') ||
+          album.id.startsWith('RDCLAK'),
     );
     if (navigateDesktopRoute) {
       navigateDesktop(DesktopRoute.album);
     }
+
+    if (!state.offlineMode &&
+        (album.id.startsWith('MPREb_') ||
+            album.id.startsWith('VL') ||
+            album.id.startsWith('PL') ||
+            album.id.startsWith('RDCLAK'))) {
+      try {
+        final remote = await services.musicSource.getAlbumTracks(album.id);
+        final seen = <String>{};
+        final merged = <SonaTrack>[];
+        for (final t in [...localMatches, ...remote]) {
+          if (seen.add(t.id)) merged.add(t);
+        }
+        state = state.copyWith(
+          selectedAlbumTracks: merged,
+          isLoadingAlbum: false,
+        );
+      } catch (_) {
+        state = state.copyWith(isLoadingAlbum: false);
+        showToast('Не удалось загрузить треки альбома', isError: true);
+      }
+    } else {
+      state = state.copyWith(isLoadingAlbum: false);
+    }
+  }
+
+  Future<void> openAlbumForTrack(SonaTrack track, {bool navigateDesktopRoute = true}) async {
+    final albumTitle = track.album.trim();
+    final album = SonaAlbum(
+      id: track.albumId ?? 'local_alb_${albumTitle.toLowerCase()}',
+      title: albumTitle.isEmpty ? 'Single' : albumTitle,
+      artist: track.artist,
+      artworkUrl: track.artworkUrl,
+      tracks: [track],
+    );
+    await openAlbum(album, navigateDesktopRoute: navigateDesktopRoute);
+  }
+
+  Future<void> downloadAlbum(SonaAlbum album) async {
+    var tracks = album.tracks;
+    if (tracks.isEmpty &&
+        !state.offlineMode &&
+        (album.id.startsWith('MPREb_') ||
+            album.id.startsWith('VL') ||
+            album.id.startsWith('PL'))) {
+      tracks = await services.musicSource.getAlbumTracks(album.id);
+    }
+    if (tracks.isEmpty) {
+      tracks = state.tracks
+          .where((t) => t.album.toLowerCase() == album.title.toLowerCase())
+          .toList();
+    }
+    if (tracks.isEmpty) {
+      tracks = state.searchResults.tracks
+          .where((t) => t.album.toLowerCase() == album.title.toLowerCase())
+          .toList();
+    }
+    final toDownload = tracks.where((t) => !t.isOfflineAvailable).toList();
+    if (toDownload.isEmpty) {
+      showToast('Все треки альбома уже доступны оффлайн', isSuccess: true);
+      return;
+    }
+    showToast('Загрузка альбома «${album.title}» (${toDownload.length} треков)...');
+    for (final t in toDownload) {
+      await downloadTrack(t, showFeedback: false);
+    }
+    showToast('Альбом «${album.title}» скачан (${toDownload.length})', isSuccess: true);
+  }
+
+  Future<void> downloadAlbumForTrack(SonaTrack track) async {
+    final albumTitle = track.album.trim();
+    final matchingFromSearch = state.searchResults.tracks
+        .where((t) => t.album.toLowerCase() == albumTitle.toLowerCase())
+        .toList();
+    final album = SonaAlbum(
+      id: track.albumId ?? 'local_alb_${albumTitle.toLowerCase()}',
+      title: albumTitle.isEmpty ? track.title : albumTitle,
+      artist: track.artist,
+      artworkUrl: track.artworkUrl,
+      tracks: matchingFromSearch.length > 1 ? matchingFromSearch : const [],
+    );
+    if (album.tracks.isEmpty && !album.id.startsWith('MPREb_')) {
+      final fallback = matchingFromSearch.isNotEmpty ? matchingFromSearch : [track];
+      showToast('Загрузка альбома «${album.title}» (${fallback.length} треков)...');
+      for (final t in fallback) {
+        await downloadTrack(t, showFeedback: false);
+      }
+      showToast('Готово: ${fallback.length} треков скачано', isSuccess: true);
+      return;
+    }
+    await downloadAlbum(album);
   }
 
   Future<void> saveQueueAsPlaylist(String name) async {

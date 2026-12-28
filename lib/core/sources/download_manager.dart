@@ -52,13 +52,28 @@ class DownloadManager {
 
     try {
       await db.upsertTrack(track);
-      final url = await musicSource.resolveStreamUrl(track, quality);
-      if (url == null || url.isEmpty) {
+      final resolved = await musicSource.resolveStream(track, quality);
+      if (resolved == null || resolved.url.isEmpty) {
         throw Exception('Audio stream URL unavailable');
       }
 
+      // Persist honest resolved codec/bitrate metadata
+      final updatedTrack = track.copyWith(
+        format: resolved.codec,
+        bitrateKbps: resolved.bitrateKbps ?? track.bitrateKbps,
+        sampleRate: resolved.sampleRate ?? track.sampleRate,
+      );
+      await db.upsertTrack(updatedTrack);
+
       final cacheDir = await getCacheDirectory();
-      final ext = track.format.toLowerCase() == 'flac' ? 'flac' : 'opus';
+      final ext = switch (resolved.codec.toUpperCase()) {
+        'FLAC' => 'flac',
+        'OPUS' => 'opus',
+        'AAC' => 'm4a',
+        'MP3' => 'mp3',
+        'OGG' => 'ogg',
+        _ => 'webm',
+      };
       final safeId = track.id.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
       final outPath = p.join(cacheDir, '$safeId.$ext');
       final tmpPath = '$outPath.part';
@@ -68,7 +83,7 @@ class DownloadManager {
       var lastBytes = 0;
 
       await _dio.download(
-        url,
+        resolved.url,
         tmpPath,
         onReceiveProgress: (received, total) {
           final now = DateTime.now();

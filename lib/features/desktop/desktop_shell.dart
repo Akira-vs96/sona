@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
+import 'package:sona/features/desktop/desktop_album_screen.dart';
 import 'package:sona/features/desktop/desktop_home_screen.dart';
 import 'package:sona/features/desktop/desktop_library_screen.dart';
 import 'package:sona/features/desktop/desktop_now_playing_screen.dart';
@@ -98,7 +99,7 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
       DesktopRoute.settings => const DesktopSettingsScreen(),
       DesktopRoute.nowPlaying => const DesktopNowPlayingScreen(),
       DesktopRoute.playlist => const DesktopPlaylistScreen(),
-      DesktopRoute.album => const DesktopLibraryScreen(initialTab: 0),
+      DesktopRoute.album => const DesktopAlbumScreen(),
     };
 
     return LifecycleTickerGate(

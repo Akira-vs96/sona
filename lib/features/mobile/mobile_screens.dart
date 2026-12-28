@@ -163,33 +163,130 @@ class _MobileSearchScreenState extends ConsumerState<MobileSearchScreen> {
           ),
           const SizedBox(height: 8),
           Expanded(
-            child: ListView.builder(
-              itemCount: state.searchResults.tracks.length,
-              itemBuilder: (_, i) {
-                final t = state.searchResults.tracks[i];
-                return ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  onTap: () => controller.playTrack(t, queue: state.searchResults.tracks),
-                  leading: SonaArtwork(url: t.artworkUrl, size: 42, borderRadius: 6),
-                  title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-                  subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
-                  trailing: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      IconButton(
-                        icon: Icon(
-                          t.isOfflineAvailable ? Icons.check_circle : Icons.download_outlined,
-                          size: 18,
-                          color: t.isOfflineAvailable ? p.statusGreen : p.textSecondary,
+            child: state.isSearching
+                ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
+                : state.searchQuery.isEmpty
+                    ? Center(
+                        child: Text(
+                          'Введите запрос для поиска треков, альбомов и исполнителей.',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(fontSize: 13, color: p.textSecondary),
                         ),
-                        onPressed: () => controller.downloadTrack(t),
-                      ),
-                      TrackMoreButton(track: t),
-                    ],
-                  ),
-                );
-              },
-            ),
+                      )
+                    : state.searchResults.isEmpty
+                        ? Center(
+                            child: Text(
+                              'Ничего не найдено по запросу «${state.searchQuery}»',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(fontSize: 13, color: p.textSecondary),
+                            ),
+                          )
+                        : ListView(
+                            children: [
+                              if (state.searchResults.albums.isNotEmpty) ...[
+                                Text('Альбомы', style: Theme.of(context).textTheme.titleSmall),
+                                const SizedBox(height: 8),
+                                SizedBox(
+                                  height: 158,
+                                  child: ListView.separated(
+                                    scrollDirection: Axis.horizontal,
+                                    itemCount: state.searchResults.albums.length,
+                                    separatorBuilder: (_, _) => const SizedBox(width: 10),
+                                    itemBuilder: (_, i) {
+                                      final al = state.searchResults.albums[i];
+                                      return InkWell(
+                                        onTap: () {
+                                          controller.openAlbum(al, navigateDesktopRoute: false);
+                                          Navigator.of(context).push(
+                                            MaterialPageRoute<void>(
+                                              builder: (_) => const MobileAlbumDetailScreen(),
+                                            ),
+                                          );
+                                        },
+                                        borderRadius: BorderRadius.circular(8),
+                                        child: SizedBox(
+                                          width: 112,
+                                          child: Column(
+                                            crossAxisAlignment: CrossAxisAlignment.start,
+                                            children: [
+                                              SonaArtwork(url: al.artworkUrl, size: 112, borderRadius: 6),
+                                              const SizedBox(height: 5),
+                                              Text(al.title, maxLines: 1, overflow: TextOverflow.ellipsis,
+                                                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500)),
+                                              Text(al.artist, maxLines: 1, overflow: TextOverflow.ellipsis,
+                                                  style: TextStyle(fontSize: 10, color: p.textSecondary)),
+                                            ],
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                  ),
+                                ),
+                                const SizedBox(height: 14),
+                              ],
+                              if (state.searchResults.artists.isNotEmpty) ...[
+                                Text('Исполнители', style: Theme.of(context).textTheme.titleSmall),
+                                const SizedBox(height: 8),
+                                SizedBox(
+                                  height: 102,
+                                  child: ListView.separated(
+                                    scrollDirection: Axis.horizontal,
+                                    itemCount: state.searchResults.artists.length,
+                                    separatorBuilder: (_, _) => const SizedBox(width: 12),
+                                    itemBuilder: (_, i) {
+                                      final ar = state.searchResults.artists[i];
+                                      return InkWell(
+                                        onTap: () {
+                                          _ctrl.text = ar.name;
+                                          controller.search(ar.name);
+                                        },
+                                        borderRadius: BorderRadius.circular(8),
+                                        child: SizedBox(
+                                          width: 78,
+                                          child: Column(
+                                            children: [
+                                              ClipOval(
+                                                child: SonaArtwork(url: ar.artworkUrl, size: 64, borderRadius: 32),
+                                              ),
+                                              const SizedBox(height: 5),
+                                              Text(ar.name, maxLines: 1, overflow: TextOverflow.ellipsis,
+                                                  style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w500)),
+                                            ],
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                  ),
+                                ),
+                                const SizedBox(height: 12),
+                              ],
+                              if (state.searchResults.tracks.isNotEmpty) ...[
+                                Text('Треки', style: Theme.of(context).textTheme.titleSmall),
+                                const SizedBox(height: 4),
+                                ...state.searchResults.tracks.map((t) => ListTile(
+                                      contentPadding: EdgeInsets.zero,
+                                      onTap: () => controller.playTrack(t, queue: state.searchResults.tracks),
+                                      leading: SonaArtwork(url: t.artworkUrl, size: 42, borderRadius: 6),
+                                      title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                                      subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
+                                      trailing: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          IconButton(
+                                            icon: Icon(
+                                              t.isOfflineAvailable ? Icons.check_circle : Icons.download_outlined,
+                                              size: 18,
+                                              color: t.isOfflineAvailable ? p.statusGreen : p.textSecondary,
+                                            ),
+                                            onPressed: () => controller.downloadTrack(t),
+                                          ),
+                                          TrackMoreButton(track: t),
+                                        ],
+                                      ),
+                                    )),
+                              ],
+                            ],
+                          ),
           ),
         ],
       ),
@@ -471,6 +568,85 @@ class MobilePlaylistDetailScreen extends ConsumerWidget {
                 );
               },
             ),
+    );
+  }
+}
+
+class MobileAlbumDetailScreen extends ConsumerWidget {
+  const MobileAlbumDetailScreen({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final state = ref.watch(sonaControllerProvider);
+    final controller = ref.read(sonaControllerProvider.notifier);
+    final p = context.palette;
+    final album = state.selectedAlbum;
+    final tracks = state.selectedAlbumTracks;
+
+    return Scaffold(
+      backgroundColor: p.bg,
+      appBar: AppBar(
+        backgroundColor: p.shell,
+        elevation: 0,
+        title: Text(album?.title ?? 'Альбом', style: const TextStyle(fontSize: 16)),
+        actions: [
+          if (album != null && tracks.isNotEmpty)
+            IconButton(
+              tooltip: 'Скачать альбом',
+              icon: const Icon(Icons.download_outlined, size: 20),
+              onPressed: () => controller.downloadAlbum(SonaAlbum(
+                id: album.id,
+                title: album.title,
+                artist: album.artist,
+                artworkUrl: album.artworkUrl,
+                tracks: tracks,
+              )),
+            ),
+        ],
+      ),
+      body: state.isLoadingAlbum
+          ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
+          : tracks.isEmpty
+              ? Center(child: Text('Треки альбома не найдены', style: TextStyle(fontSize: 13, color: p.textSecondary)))
+              : ListView(
+                  padding: const EdgeInsets.all(14),
+                  children: [
+                    if (album != null)
+                      Row(
+                        children: [
+                          SonaArtwork(url: album.artworkUrl, size: 88, borderRadius: 8),
+                          const SizedBox(width: 14),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(album.title, maxLines: 2, overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
+                                Text('${album.artist} • ${tracks.length} треков',
+                                    style: TextStyle(fontSize: 12, color: p.textSecondary)),
+                                const SizedBox(height: 8),
+                                FilledButton.icon(
+                                  style: FilledButton.styleFrom(backgroundColor: p.accent),
+                                  onPressed: () => controller.playTrack(tracks.first, queue: tracks),
+                                  icon: const Icon(Icons.play_arrow, size: 17),
+                                  label: const Text('Играть'),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    const SizedBox(height: 14),
+                    ...tracks.map((t) => ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          onTap: () => controller.playTrack(t, queue: tracks),
+                          leading: SonaArtwork(url: t.artworkUrl, size: 40, borderRadius: 6),
+                          title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                          subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
+                          trailing: TrackMoreButton(track: t),
+                        )),
+                  ],
+                ),
     );
   }
 }
