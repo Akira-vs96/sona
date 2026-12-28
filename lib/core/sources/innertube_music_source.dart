@@ -27,8 +27,7 @@ class InnerTubeMusicSource implements MusicSource {
   _StreamRoute? _preferredStreamRoute;
   String? _workingPipedInstance;
   String? _workingInvidiousInstance;
-  String? _visitorData;
-  bool _visitorDataAttempted = false;
+  String? _iosVisitorData;
 
   static const _pipedInstances = [
     'https://pipedapi.kavin.rocks',
@@ -75,23 +74,43 @@ class InnerTubeMusicSource implements MusicSource {
     return [pinned, ...defaults.where((r) => r != pinned)];
   }
 
-  Future<String?> _ensureVisitorData() async {
-    if (_visitorData != null && _visitorData!.isNotEmpty) return _visitorData;
-    if (_visitorDataAttempted) return null;
-    _visitorDataAttempted = true;
+  /// Fetches and caches a native IOS `visitorData` token from YouTube's
+  /// `/youtubei/v1/visitor_id` endpoint so IOS player requests match the token's
+  /// client family and avoid `LOGIN_REQUIRED` bot checks in Dart `Dio`.
+  Future<String?> _ensureIosVisitorData({bool forceRefresh = false}) async {
+    if (!forceRefresh && _iosVisitorData != null && _iosVisitorData!.isNotEmpty) {
+      return _iosVisitorData;
+    }
     try {
-      final resp = await _dio.get<String>(
-        'https://www.youtube.com/sw.js_data',
+      final resp = await _dio.post<Map<String, dynamic>>(
+        'https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false',
+        data: const {
+          'context': {
+            'client': {
+              'clientName': 'IOS',
+              'clientVersion': '20.10.4',
+              'deviceMake': 'Apple',
+              'deviceModel': 'iPhone16,2',
+              'osName': 'iPhone',
+              'osVersion': '18.3.2.22D82',
+              'hl': 'en',
+              'gl': 'US',
+            },
+          },
+        },
         options: Options(
-          responseType: ResponseType.plain,
           receiveTimeout: const Duration(seconds: 4),
+          headers: const {
+            'Content-Type': 'application/json',
+            'User-Agent': 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)',
+            'X-YouTube-Client-Name': '5',
+            'X-YouTube-Client-Version': '20.10.4',
+          },
         ),
       );
-      final body = resp.data ?? '';
-      final match = RegExp(r'"(Cg[A-Za-z0-9_%-]{20,})"').firstMatch(body);
-      final vd = match?.group(1);
+      final vd = resp.data?['responseContext']?['visitorData'] as String?;
       if (vd != null && vd.isNotEmpty) {
-        _visitorData = vd;
+        _iosVisitorData = vd;
         return vd;
       }
     } catch (_) {}
@@ -329,7 +348,6 @@ class InnerTubeMusicSource implements MusicSource {
   }
 
   Future<ResolvedStream?> _resolveViaAndroidVr(String videoId, StreamingQuality quality) async {
-    final vd = await _ensureVisitorData();
     final resp = await _dio.post<Map<String, dynamic>>(
       'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
       data: {
@@ -342,7 +360,6 @@ class InnerTubeMusicSource implements MusicSource {
             'osName': 'Android',
             'osVersion': '12L',
             'androidSdkVersion': 32,
-            if (vd != null && vd.isNotEmpty) 'visitorData': vd,
             'hl': 'en',
             'gl': 'US',
           },
@@ -365,36 +382,47 @@ class InnerTubeMusicSource implements MusicSource {
   }
 
   Future<ResolvedStream?> _resolveViaIos(String videoId, StreamingQuality quality) async {
-    final vd = await _ensureVisitorData();
-    final resp = await _dio.post<Map<String, dynamic>>(
-      'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
-      data: {
-        'context': {
-          'client': {
-            'clientName': 'IOS',
-            'clientVersion': '20.10.4',
-            'deviceMake': 'Apple',
-            'deviceModel': 'iPhone16,2',
-            'osName': 'iPhone',
-            'osVersion': '18.3.2.22D82',
-            if (vd != null && vd.isNotEmpty) 'visitorData': vd,
-            'hl': 'en',
-            'gl': 'US',
+    for (var attempt = 0; attempt < 2; attempt++) {
+      final vd = await _ensureIosVisitorData(forceRefresh: attempt > 0);
+      final resp = await _dio.post<Map<String, dynamic>>(
+        'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+        data: {
+          'context': {
+            'client': {
+              'clientName': 'IOS',
+              'clientVersion': '20.10.4',
+              'deviceMake': 'Apple',
+              'deviceModel': 'iPhone16,2',
+              'osName': 'iPhone',
+              'osVersion': '18.3.2.22D82',
+              if (vd != null && vd.isNotEmpty) 'visitorData': vd,
+              'hl': 'en',
+              'gl': 'US',
+            },
           },
+          'videoId': videoId,
+          'contentCheckOk': true,
+          'racyCheckOk': true,
         },
-        'videoId': videoId,
-        'contentCheckOk': true,
-        'racyCheckOk': true,
-      },
-      options: Options(headers: const {
-        'Content-Type': 'application/json',
-        'User-Agent': 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)',
-        'X-YouTube-Client-Name': '5',
-        'X-YouTube-Client-Version': '20.10.4',
-      }),
-    );
-    final formats = resp.data?['streamingData']?['adaptiveFormats'];
-    if (formats is List) return pickBestAudioFormat(formats, quality);
+        options: Options(headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)',
+          'X-YouTube-Client-Name': '5',
+          'X-YouTube-Client-Version': '20.10.4',
+          if (vd != null && vd.isNotEmpty) 'X-Goog-Visitor-Id': vd,
+        }),
+      );
+      final status = resp.data?['playabilityStatus']?['status'] as String?;
+      final formats = resp.data?['streamingData']?['adaptiveFormats'];
+      if (formats is List) {
+        final resolved = pickBestAudioFormat(formats, quality);
+        if (resolved != null) return resolved;
+      }
+      if (status == 'LOGIN_REQUIRED' && attempt == 0) {
+        continue;
+      }
+      break;
+    }
     return null;
   }
 
@@ -828,8 +856,12 @@ SearchResults parseInnerTubeSearchJson(String rawJson, int limit) {
             }
           }
         }
-        for (final v in node.values) {
-          walk(v);
+        for (final entry in node.entries) {
+          // Skip unrelated recommendation/Shorts shelves in YouTube WEB search results
+          if (entry.key == 'shelfRenderer' || entry.key == 'reelShelfRenderer') {
+            continue;
+          }
+          walk(entry.value);
         }
       } else if (node is List) {
         for (final item in node) {
@@ -860,8 +892,12 @@ SearchResults parseYouTubeVideoSearchJson(String rawJson, int limit) {
             tracks.add(parsed);
           }
         }
-        for (final v in node.values) {
-          walk(v);
+        for (final entry in node.entries) {
+          // Skip unrelated recommendation/Shorts shelves in YouTube WEB search results
+          if (entry.key == 'shelfRenderer' || entry.key == 'reelShelfRenderer') {
+            continue;
+          }
+          walk(entry.value);
         }
       } else if (node is List) {
         for (final item in node) {
@@ -939,8 +975,12 @@ PlaylistPageResult parseInnerTubePlaylistPageJson(String rawJson) {
             }
           }
         }
-        for (final v in node.values) {
-          walk(v);
+        for (final entry in node.entries) {
+          // Skip unrelated recommendation/Shorts shelves in YouTube WEB search results
+          if (entry.key == 'shelfRenderer' || entry.key == 'reelShelfRenderer') {
+            continue;
+          }
+          walk(entry.value);
         }
       } else if (node is List) {
         for (final item in node) {
@@ -1185,13 +1225,16 @@ SonaTrack? _parseResponsiveItem(Map<String, dynamic> item) {
       artist = textParts[offset];
       if (textParts.length > offset + 1) {
         final maybeDur = _parseDurationMs(textParts.last);
+        final candidateAlbum = maybeDur > 0
+            ? (textParts.length > offset + 2 ? textParts[offset + 1] : null)
+            : textParts[offset + 1];
         if (maybeDur > 0) {
           durationMs = maybeDur;
-          if (textParts.length > offset + 2) {
-            album = textParts[offset + 1];
-          }
-        } else {
-          album = textParts[offset + 1];
+        }
+        if (candidateAlbum != null &&
+            !RegExp(r'\b(views|plays|watching|просмотр)', caseSensitive: false)
+                .hasMatch(candidateAlbum)) {
+          album = candidateAlbum;
         }
       }
     }

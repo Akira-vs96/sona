@@ -338,6 +338,88 @@ Radiohead - Creep
       expect(browseCalls, 2);
     });
 
+    test('resolveStream fetches IOS visitor_id, sends X-Goog-Visitor-Id, and retries once on LOGIN_REQUIRED', () async {
+      final dio = Dio();
+      var visitorCalls = 0;
+      final seenVisitorHeaders = <String?>[];
+      dio.httpClientAdapter = _MockHttpAdapter((opts) {
+        if (opts.uri.path.contains('/visitor_id')) {
+          visitorCalls++;
+          return _jsonResponse({
+            'responseContext': {'visitorData': 'IOS_TOKEN_$visitorCalls'},
+          });
+        }
+        if (opts.uri.path.contains('/player')) {
+          final headerVd = opts.headers['X-Goog-Visitor-Id'] as String?;
+          seenVisitorHeaders.add(headerVd);
+          if (headerVd == 'IOS_TOKEN_1') {
+            return _jsonResponse({
+              'playabilityStatus': {'status': 'LOGIN_REQUIRED'},
+            });
+          }
+          if (headerVd == 'IOS_TOKEN_2') {
+            return _jsonResponse({
+              'playabilityStatus': {'status': 'OK'},
+              'streamingData': {
+                'adaptiveFormats': [
+                  {
+                    'mimeType': 'audio/webm; codecs="opus"',
+                    'bitrate': 144000,
+                    'url': 'https://cdn.example.com/fresh.opus',
+                  }
+                ]
+              }
+            });
+          }
+        }
+        return _jsonResponse({}, statusCode: 404);
+      });
+
+      final source = InnerTubeMusicSource(dio: dio);
+      const track = SonaTrack(
+        id: 'yt_visitor01',
+        sourceType: TrackSourceType.online,
+        title: 'Visitor Test',
+        artist: 'Artist',
+        album: 'Album',
+        durationMs: 180000,
+        format: 'STREAM',
+      );
+      final resolved = await source.resolveStream(track, StreamingQuality.flac);
+      expect(resolved?.url, 'https://cdn.example.com/fresh.opus');
+      expect(visitorCalls, 2);
+      expect(seenVisitorHeaders, ['IOS_TOKEN_1', 'IOS_TOKEN_2']);
+    });
+
+    test('parseYouTubeVideoSearchJson skips unrelated shelfRenderer recommendations', () {
+      final raw = jsonEncode({
+        'contents': [
+          {
+            'videoRenderer': {
+              'videoId': 'good0000001',
+              'title': {'runs': [{'text': 'K.Flay - High Enough'}]},
+              'ownerText': {'runs': [{'text': 'K.Flay'}]},
+              'lengthText': {'simpleText': '3:50'},
+            }
+          },
+          {
+            'shelfRenderer': {
+              'content': {
+                'videoRenderer': {
+                  'videoId': 'bad00000002',
+                  'title': {'runs': [{'text': 'Unrelated Podcast Episode'}]},
+                  'ownerText': {'runs': [{'text': 'Random Podcast'}]},
+                  'lengthText': {'simpleText': '58:00'},
+                }
+              }
+            }
+          }
+        ]
+      });
+      final res = parseYouTubeVideoSearchJson(raw, 10);
+      expect(res.tracks.map((t) => t.id).toList(), ['yt_good0000001']);
+    });
+
     test('resolveStream falls back through IOS -> ANDROID_VR -> TV_EMBEDDED -> caches route', () async {
       final dio = Dio();
       final calledClients = <String>[];

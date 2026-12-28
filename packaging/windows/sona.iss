@@ -2,7 +2,7 @@
 #define MyAppName "Sona"
 #define MyAppVersion GetEnv("SONA_VERSION")
 #if MyAppVersion == ""
-  #define MyAppVersion "0.3.1"
+  #define MyAppVersion "0.3.2"
 #endif
 #define MyAppPublisher "Sona Contributors"
 #define MyAppURL "https://github.com/Akira-vs96/sona"
