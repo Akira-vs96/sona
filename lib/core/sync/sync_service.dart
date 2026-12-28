@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
@@ -15,6 +16,7 @@ class SyncState {
     this.lastSyncedAt,
     this.isSyncing = false,
     this.error,
+    this.currentDeviceId,
     this.devices = const [],
   });
 
@@ -25,6 +27,7 @@ class SyncState {
   final DateTime? lastSyncedAt;
   final bool isSyncing;
   final String? error;
+  final String? currentDeviceId;
   final List<ConnectedDevice> devices;
 
   SyncState copyWith({
@@ -35,6 +38,7 @@ class SyncState {
     DateTime? lastSyncedAt,
     bool? isSyncing,
     String? error,
+    String? currentDeviceId,
     List<ConnectedDevice>? devices,
   }) {
     return SyncState(
@@ -45,6 +49,7 @@ class SyncState {
       lastSyncedAt: lastSyncedAt ?? this.lastSyncedAt,
       isSyncing: isSyncing ?? this.isSyncing,
       error: error,
+      currentDeviceId: currentDeviceId ?? this.currentDeviceId,
       devices: devices ?? this.devices,
     );
   }
@@ -85,7 +90,6 @@ class SyncService {
     try {
       return await _storage.read(key: key);
     } catch (_) {
-      // Graceful fallback on headless Linux without unlocked keyring
       return db.getSetting('fallback_$key');
     }
   }
@@ -102,9 +106,10 @@ class SyncService {
     try {
       await _storage.delete(key: key);
     } catch (_) {}
+    await db.setSetting('fallback_$key', '');
   }
 
-  Future<String> _getOrCreateDeviceId() async {
+  Future<String> getOrCreateDeviceId() async {
     var id = await db.getSetting(_kDeviceIdKey);
     if (id == null || id.isEmpty) {
       id = const Uuid().v4();
@@ -113,19 +118,98 @@ class SyncService {
     return id;
   }
 
+  static bool _isSyncableSettingKey(String key) {
+    if (key.startsWith('fallback_')) return false;
+    if (key.startsWith('sona_jwt')) return false;
+    if (key.startsWith('sync_')) return false;
+    if (key == _kDeviceIdKey) return false;
+    if (key == 'audio_device') return false;
+    if (key.startsWith('audio_queue_')) return false;
+    if (key == 'audio_position_ms') return false;
+    return true;
+  }
+
+  bool _isJwtNearExpiry(String token) {
+    try {
+      final parts = token.split('.');
+      if (parts.length != 3) return false;
+      final normalized = base64Url.normalize(parts[1]);
+      final claims = jsonDecode(utf8.decode(base64Url.decode(normalized))) as Map<String, dynamic>;
+      final exp = (claims['exp'] as num?)?.toInt();
+      if (exp == null) return false;
+      final expiresAt = DateTime.fromMillisecondsSinceEpoch(exp * 1000, isUtc: true);
+      return expiresAt.difference(DateTime.now().toUtc()) < const Duration(hours: 24);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<String?> refreshToken(String serverUrl) async {
+    final token = await _readSecret(_kTokenKey);
+    if (token == null || token.isEmpty) return null;
+    final cleanUrl = serverUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    final resp = await _dio.post<Map<String, dynamic>>(
+      '$cleanUrl/api/v1/auth/refresh',
+      options: Options(headers: {'Authorization': 'Bearer $token'}),
+    );
+    final newToken = resp.data?['token'] as String?;
+    if (newToken != null && newToken.isNotEmpty) {
+      await _writeSecret(_kTokenKey, newToken);
+      return newToken;
+    }
+    return null;
+  }
+
+  Future<T> _withAuthRefresh<T>(
+    String serverUrl,
+    Future<T> Function(String token) action,
+  ) async {
+    final initialToken = await _readSecret(_kTokenKey);
+    if (initialToken == null || initialToken.isEmpty) {
+      throw StateError('Not authenticated');
+    }
+    var activeToken = initialToken;
+    if (_isJwtNearExpiry(activeToken)) {
+      try {
+        final refreshed = await refreshToken(serverUrl);
+        if (refreshed != null && refreshed.isNotEmpty) {
+          activeToken = refreshed;
+        }
+      } catch (_) {}
+    }
+
+    try {
+      return await action(activeToken);
+    } on DioException catch (e) {
+      if (e.response?.statusCode == 401) {
+        try {
+          final refreshed = await refreshToken(serverUrl);
+          if (refreshed != null && refreshed.isNotEmpty) {
+            return await action(refreshed);
+          }
+        } catch (_) {}
+        await _deleteSecret(_kTokenKey);
+      }
+      rethrow;
+    }
+  }
+
   Future<SyncState> loadInitialState() async {
     final token = await _readSecret(_kTokenKey);
-    final serverUrl = await db.getSetting(_kServerUrlKey) ?? 'https://sona-sync.a-nurasyl-78.workers.dev';
+    final serverUrl =
+        await db.getSetting(_kServerUrlKey) ?? 'https://sona-sync.a-nurasyl-78.workers.dev';
     final email = await db.getSetting(_kEmailKey);
     final name = await db.getSetting(_kNameKey);
     final lastStr = await db.getSetting(_kLastSyncKey);
     final lastSync = lastStr != null ? DateTime.tryParse(lastStr) : null;
+    final deviceId = await getOrCreateDeviceId();
     return SyncState(
       isAuthenticated: token != null && token.isNotEmpty,
       email: email,
       displayName: name,
       serverUrl: serverUrl,
       lastSyncedAt: lastSync,
+      currentDeviceId: deviceId,
     );
   }
 
@@ -138,6 +222,7 @@ class SyncService {
   }) async {
     final cleanUrl = serverUrl.trim().replaceAll(RegExp(r'/+$'), '');
     await db.setSetting(_kServerUrlKey, cleanUrl);
+    final deviceId = await getOrCreateDeviceId();
     final endpoint = register ? '/api/v1/auth/register' : '/api/v1/auth/login';
     final resp = await _dio.post<Map<String, dynamic>>(
       '$cleanUrl$endpoint',
@@ -145,6 +230,7 @@ class SyncService {
         'email': email.trim(),
         'password': password,
         if (register) 'display_name': displayName ?? email.split('@').first,
+        'device_id': deviceId,
         'platform': _currentPlatform(),
         'device_name': 'Sona ${_currentPlatform()}',
       },
@@ -154,6 +240,10 @@ class SyncService {
     final token = data['token'] as String? ?? '';
     final user = data['user'] as Map<String, dynamic>? ?? const {};
     final devicesRaw = data['devices'] as List? ?? const [];
+    final serverDeviceId = (data['device_id'] as String?) ?? deviceId;
+    if (serverDeviceId.isNotEmpty && serverDeviceId != deviceId) {
+      await db.setSetting(_kDeviceIdKey, serverDeviceId);
+    }
 
     await _writeSecret(_kTokenKey, token);
     await db.setSetting(_kEmailKey, (user['email'] as String?) ?? email);
@@ -165,6 +255,7 @@ class SyncService {
       displayName: user['display_name'] as String?,
       serverUrl: cleanUrl,
       lastSyncedAt: DateTime.now(),
+      currentDeviceId: serverDeviceId,
       devices: _parseDevices(devicesRaw),
     );
   }
@@ -173,96 +264,165 @@ class SyncService {
     await _deleteSecret(_kTokenKey);
   }
 
-  Future<SyncState> syncDelta(SyncState current) async {
+  Future<List<ConnectedDevice>> revokeDevice(SyncState current, String deviceId) async {
+    final resp = await _withAuthRefresh(current.serverUrl, (token) {
+      return _dio.delete<Map<String, dynamic>>(
+        '${current.serverUrl}/api/v1/devices/$deviceId',
+        options: Options(headers: {'Authorization': 'Bearer $token'}),
+      );
+    });
+    final devicesRaw = resp.data?['devices'] as List? ?? const [];
+    return _parseDevices(devicesRaw);
+  }
+
+  Future<SyncState> syncDelta(
+    SyncState current, {
+    Map<String, dynamic>? localPlaybackState,
+  }) async {
     final token = await _readSecret(_kTokenKey);
     if (token == null || token.isEmpty) {
       return current.copyWith(isAuthenticated: false, isSyncing: false);
     }
 
-    final deviceId = await _getOrCreateDeviceId();
-    final favorites = await db.getFavoriteTracks();
-    final playlists = await db.getPlaylists();
-    final settingsMap = await db.getAllSettings();
-    final nowIso = DateTime.now().toUtc().toIso8601String();
+    final deviceId = await getOrCreateDeviceId();
+    final sinceMs = current.lastSyncedAt?.millisecondsSinceEpoch;
 
-    final resp = await _dio.post<Map<String, dynamic>>(
-      '${current.serverUrl}/api/v1/sync/delta',
-      data: {
-        'since': current.lastSyncedAt?.toUtc().toIso8601String(),
-        'device_id': deviceId,
-        'platform': _currentPlatform(),
-        'device_name': 'Sona ${_currentPlatform()}',
-        'favorites': favorites
-            .map((t) => {
-                  'track_id': t.id,
-                  'title': t.title,
-                  'artist': t.artist,
-                  'album': t.album,
-                  'duration_ms': t.durationMs,
-                  'format': t.format,
-                  'artwork_url': t.artworkUrl,
-                  'updated_at': nowIso,
-                  'deleted_at': null,
-                })
-            .toList(),
-        'playlists': playlists
-            .map((pl) => {
-                  'id': pl.id,
-                  'name': pl.name,
-                  'updated_at': pl.updatedAt.toUtc().toIso8601String(),
-                  'deleted_at': null,
-                })
-            .toList(),
-        'playlist_tracks': const [],
-        'play_history': const [],
-        'settings': settingsMap.entries
-            .where((e) => !e.key.startsWith('fallback_') && !e.key.startsWith('sona_jwt'))
-            .map((e) => {'key': e.key, 'value': e.value, 'updated_at': nowIso})
-            .toList(),
-      },
-      options: Options(headers: {'Authorization': 'Bearer $token'}),
-    );
+    final [favorites, playlists, playlistTracks, playHistory, allSettings] = await Future.wait([
+      db.getFavoritesForSync(sinceMs: sinceMs),
+      db.getPlaylistsForSync(sinceMs: sinceMs),
+      db.getPlaylistTracksForSync(sinceMs: sinceMs),
+      db.getPlayHistoryForSync(sinceMs: sinceMs),
+      db.getSettingsWithTimestamps(sinceMs: sinceMs),
+    ]);
+
+    final syncSettings = allSettings
+        .where((s) => _isSyncableSettingKey(s['key'] as String))
+        .toList(growable: false);
+
+    final resp = await _withAuthRefresh(current.serverUrl, (activeToken) {
+      return _dio.post<Map<String, dynamic>>(
+        '${current.serverUrl}/api/v1/sync/delta',
+        data: {
+          'since': current.lastSyncedAt?.toUtc().toIso8601String(),
+          'device_id': deviceId,
+          'platform': _currentPlatform(),
+          'device_name': 'Sona ${_currentPlatform()}',
+          'favorites': favorites,
+          'playlists': playlists,
+          'playlist_tracks': playlistTracks,
+          'play_history': playHistory,
+          if (localPlaybackState != null) 'playback_state': localPlaybackState,
+          'settings': syncSettings,
+        },
+        options: Options(headers: {'Authorization': 'Bearer $activeToken'}),
+      );
+    });
 
     final data = resp.data ?? const {};
-    final remoteFavs = data['favorites'] as List? ?? const [];
-    for (final f in remoteFavs.whereType<Map<String, dynamic>>()) {
-      final deleted = f['deleted_at'] != null;
+
+    // 1. Apply favorites (including deleted_at tombstones)
+    for (final f in (data['favorites'] as List? ?? const []).whereType<Map<String, dynamic>>()) {
       final trackId = f['track_id'] as String?;
-      if (trackId == null) continue;
-      if (!deleted) {
-        await db.upsertTrack(SonaTrack(
-          id: trackId,
-          sourceType: trackId.startsWith('local_') ? TrackSourceType.local : TrackSourceType.online,
-          title: (f['title'] as String?) ?? 'Track',
-          artist: (f['artist'] as String?) ?? 'Unknown Artist',
-          album: (f['album'] as String?) ?? 'Album',
-          durationMs: (f['duration_ms'] as num?)?.toInt() ?? 0,
-          format: (f['format'] as String?) ?? 'OPUS',
-          artworkUrl: f['artwork_url'] as String?,
-          isFavorite: true,
-        ));
-      }
-      await db.setFavorite(trackId, !deleted);
+      if (trackId == null || trackId.isEmpty) continue;
+      final updatedAtMs = _parseIsoMs(f['updated_at']) ?? DateTime.now().millisecondsSinceEpoch;
+      final deletedAtMs = _parseIsoMs(f['deleted_at']);
+      await db.applyRemoteFavorite(
+        trackId: trackId,
+        title: (f['title'] as String?) ?? 'Track',
+        artist: (f['artist'] as String?) ?? 'Unknown Artist',
+        album: (f['album'] as String?) ?? 'Album',
+        durationMs: (f['duration_ms'] as num?)?.toInt() ?? 0,
+        format: (f['format'] as String?) ?? 'OPUS',
+        artworkUrl: f['artwork_url'] as String?,
+        updatedAtMs: updatedAtMs,
+        deletedAtMs: deletedAtMs,
+      );
     }
 
-    final remotePlaylists = data['playlists'] as List? ?? const [];
-    for (final pl in remotePlaylists.whereType<Map<String, dynamic>>()) {
+    // 2. Apply playlists (including deleted_at tombstones)
+    for (final pl in (data['playlists'] as List? ?? const []).whereType<Map<String, dynamic>>()) {
       final id = pl['id'] as String?;
       final name = pl['name'] as String?;
-      if (id != null && name != null && pl['deleted_at'] == null) {
-        await db.createPlaylist(id, name);
-      }
+      if (id == null || id.isEmpty || name == null) continue;
+      final updatedAtMs = _parseIsoMs(pl['updated_at']) ?? DateTime.now().millisecondsSinceEpoch;
+      final deletedAtMs = _parseIsoMs(pl['deleted_at']);
+      await db.applyRemotePlaylist(
+        id: id,
+        name: name,
+        updatedAtMs: updatedAtMs,
+        deletedAtMs: deletedAtMs,
+      );
+    }
+
+    // 3. Apply playlist tracks (including deleted_at tombstones)
+    for (final pt in (data['playlist_tracks'] as List? ?? const []).whereType<Map<String, dynamic>>()) {
+      final playlistId = pt['playlist_id'] as String?;
+      final trackId = pt['track_id'] as String?;
+      if (playlistId == null || trackId == null) continue;
+      final updatedAtMs = _parseIsoMs(pt['updated_at']) ?? DateTime.now().millisecondsSinceEpoch;
+      final deletedAtMs = _parseIsoMs(pt['deleted_at']);
+      await db.applyRemotePlaylistTrack(
+        playlistId: playlistId,
+        trackId: trackId,
+        position: (pt['position'] as num?)?.toInt() ?? 0,
+        updatedAtMs: updatedAtMs,
+        deletedAtMs: deletedAtMs,
+      );
+    }
+
+    // 4. Apply play history
+    for (final h in (data['play_history'] as List? ?? const []).whereType<Map<String, dynamic>>()) {
+      final id = h['id'] as String?;
+      final trackId = h['track_id'] as String?;
+      if (id == null || trackId == null) continue;
+      final playedAtMs = _parseIsoMs(h['played_at']) ?? DateTime.now().millisecondsSinceEpoch;
+      final updatedAtMs = _parseIsoMs(h['updated_at']) ?? playedAtMs;
+      final deletedAtMs = _parseIsoMs(h['deleted_at']);
+      await db.applyRemotePlayHistory(
+        id: id,
+        trackId: trackId,
+        playedAtMs: playedAtMs,
+        positionMs: (h['position_ms'] as num?)?.toInt() ?? 0,
+        updatedAtMs: updatedAtMs,
+        deletedAtMs: deletedAtMs,
+      );
+    }
+
+    // 5. Apply remote playback_state (stored in kv_settings for cross-device resume)
+    final remotePs = data['playback_state'];
+    if (remotePs is Map<String, dynamic>) {
+      final psUpdatedMs = _parseIsoMs(remotePs['updated_at']) ?? DateTime.now().millisecondsSinceEpoch;
+      await db.applyRemoteSetting('remote_playback_state', jsonEncode(remotePs), psUpdatedMs);
+    }
+
+    // 6. Apply settings (LWW)
+    for (final s in (data['settings'] as List? ?? const []).whereType<Map<String, dynamic>>()) {
+      final key = s['key'] as String?;
+      if (key == null || !_isSyncableSettingKey(key)) continue;
+      final value = (s['value'] ?? '').toString();
+      final updatedAtMs = _parseIsoMs(s['updated_at']) ?? DateTime.now().millisecondsSinceEpoch;
+      await db.applyRemoteSetting(key, value, updatedAtMs);
     }
 
     final serverTime = DateTime.tryParse(data['server_time'] as String? ?? '') ?? DateTime.now();
-    await db.setSetting(_kLastSyncKey, serverTime.toIso8601String());
+    await db.setSetting(_kLastSyncKey, serverTime.toUtc().toIso8601String());
 
     return current.copyWith(
       isAuthenticated: true,
       isSyncing: false,
       lastSyncedAt: serverTime,
+      currentDeviceId: deviceId,
       devices: _parseDevices(data['devices'] as List? ?? const []),
     );
+  }
+
+  int? _parseIsoMs(dynamic raw) {
+    if (raw == null) return null;
+    if (raw is int) return raw;
+    if (raw is String && raw.isNotEmpty) {
+      return DateTime.tryParse(raw)?.millisecondsSinceEpoch;
+    }
+    return null;
   }
 
   List<ConnectedDevice> _parseDevices(List<dynamic> raw) {

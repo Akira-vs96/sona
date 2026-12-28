@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -10,6 +11,7 @@ import 'package:sona/core/audio/lifecycle_controller.dart';
 import 'package:sona/core/audio/linux_mpris_service.dart';
 import 'package:sona/core/audio/sona_audio_engine.dart';
 import 'package:sona/core/audio/sona_audio_handler.dart';
+import 'package:sona/core/audio/windows_smtc_service.dart';
 import 'package:sona/core/database/app_database.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/rust/sona_rust_bridge.dart';
@@ -20,9 +22,23 @@ import 'package:sona/core/sources/music_source.dart';
 import 'package:sona/core/sync/sync_service.dart';
 import 'package:uuid/uuid.dart';
 
-enum DesktopRoute { home, search, library, offline, folders, settings, nowPlaying }
+enum DesktopRoute { home, search, library, offline, folders, settings, nowPlaying, playlist, album }
 
 enum MobileTab { home, search, library, settings }
+
+class SonaToast {
+  const SonaToast({
+    required this.id,
+    required this.message,
+    this.isError = false,
+    this.isSuccess = false,
+  });
+
+  final int id;
+  final String message;
+  final bool isError;
+  final bool isSuccess;
+}
 
 class SonaAppState {
   const SonaAppState({
@@ -43,6 +59,10 @@ class SonaAppState {
     this.isSearching = false,
     this.searchResults = const SearchResults(),
     this.selectedPlaylistId,
+    this.selectedPlaylistTracks = const [],
+    this.selectedAlbum,
+    this.selectedAlbumTracks = const [],
+    this.isLoadingAlbum = false,
     this.desktopRoute = DesktopRoute.home,
     this.navHistory = const [DesktopRoute.home],
     this.navIndex = 0,
@@ -51,6 +71,7 @@ class SonaAppState {
     this.lyrics = const LyricsResult(),
     this.isLoadingLyrics = false,
     this.statusMessage,
+    this.toast,
   });
 
   final bool isInitialized;
@@ -70,6 +91,10 @@ class SonaAppState {
   final bool isSearching;
   final SearchResults searchResults;
   final String? selectedPlaylistId;
+  final List<SonaTrack> selectedPlaylistTracks;
+  final SonaAlbum? selectedAlbum;
+  final List<SonaTrack> selectedAlbumTracks;
+  final bool isLoadingAlbum;
   final DesktopRoute desktopRoute;
   final List<DesktopRoute> navHistory;
   final int navIndex;
@@ -78,6 +103,7 @@ class SonaAppState {
   final LyricsResult lyrics;
   final bool isLoadingLyrics;
   final String? statusMessage;
+  final SonaToast? toast;
 
   ThemeMode get flutterThemeMode => switch (themeMode) {
         SonaThemeMode.dark => ThemeMode.dark,
@@ -87,6 +113,15 @@ class SonaAppState {
 
   List<SonaTrack> get downloadedTracks =>
       tracks.where((t) => t.isOfflineAvailable).toList(growable: false);
+
+  SonaPlaylist? get selectedPlaylist {
+    final id = selectedPlaylistId;
+    if (id == null) return null;
+    for (final pl in playlists) {
+      if (pl.id == id) return pl;
+    }
+    return null;
+  }
 
   bool get canGoBack => navIndex > 0;
   bool get canGoForward => navIndex < navHistory.length - 1;
@@ -111,6 +146,11 @@ class SonaAppState {
     bool? isSearching,
     SearchResults? searchResults,
     String? selectedPlaylistId,
+    bool clearSelectedPlaylist = false,
+    List<SonaTrack>? selectedPlaylistTracks,
+    SonaAlbum? selectedAlbum,
+    List<SonaTrack>? selectedAlbumTracks,
+    bool? isLoadingAlbum,
     DesktopRoute? desktopRoute,
     List<DesktopRoute>? navHistory,
     int? navIndex,
@@ -119,6 +159,8 @@ class SonaAppState {
     LyricsResult? lyrics,
     bool? isLoadingLyrics,
     String? statusMessage,
+    SonaToast? toast,
+    bool clearToast = false,
   }) {
     return SonaAppState(
       isInitialized: isInitialized ?? this.isInitialized,
@@ -137,7 +179,11 @@ class SonaAppState {
       sourceFilter: sourceFilter ?? this.sourceFilter,
       isSearching: isSearching ?? this.isSearching,
       searchResults: searchResults ?? this.searchResults,
-      selectedPlaylistId: selectedPlaylistId ?? this.selectedPlaylistId,
+      selectedPlaylistId: clearSelectedPlaylist ? null : (selectedPlaylistId ?? this.selectedPlaylistId),
+      selectedPlaylistTracks: selectedPlaylistTracks ?? this.selectedPlaylistTracks,
+      selectedAlbum: selectedAlbum ?? this.selectedAlbum,
+      selectedAlbumTracks: selectedAlbumTracks ?? this.selectedAlbumTracks,
+      isLoadingAlbum: isLoadingAlbum ?? this.isLoadingAlbum,
       desktopRoute: desktopRoute ?? this.desktopRoute,
       navHistory: navHistory ?? this.navHistory,
       navIndex: navIndex ?? this.navIndex,
@@ -145,7 +191,8 @@ class SonaAppState {
       sync: sync ?? this.sync,
       lyrics: lyrics ?? this.lyrics,
       isLoadingLyrics: isLoadingLyrics ?? this.isLoadingLyrics,
-      statusMessage: statusMessage,
+      statusMessage: statusMessage ?? this.statusMessage,
+      toast: clearToast ? null : (toast ?? this.toast),
     );
   }
 }
@@ -161,6 +208,7 @@ class SonaServices {
     required this.sync,
     this.tray,
     this.mpris,
+    this.smtc,
   });
 
   final SonaDatabase db;
@@ -172,6 +220,7 @@ class SonaServices {
   final SyncService sync;
   final DesktopTrayService? tray;
   final LinuxMprisService? mpris;
+  final WindowsSmtcService? smtc;
 
   static Future<SonaServices> bootstrap({
     SonaDatabase? overrideDb,
@@ -186,11 +235,13 @@ class SonaServices {
       lifecycle: lifecycle,
       enableNativePlayer: enableNativePlayer,
     );
+    audio.onPersistSettings = db.setSettingsBatch;
     final downloads = DownloadManager(db: db, musicSource: source);
     final sync = SyncService(db: db);
 
     DesktopTrayService? tray;
     LinuxMprisService? mpris;
+    WindowsSmtcService? smtc;
     if (enableNativePlayer) {
       if (Platform.isLinux || Platform.isWindows) {
         tray = DesktopTrayService(engine: audio, lifecycle: lifecycle);
@@ -203,6 +254,10 @@ class SonaServices {
           onQuitApp: () => tray?.quitApp(),
         );
         unawaited(mpris.start());
+      }
+      if (Platform.isWindows) {
+        smtc = WindowsSmtcService(engine: audio);
+        unawaited(smtc.start());
       }
       unawaited(SonaAudioHandler.initIfMobile(audio));
     }
@@ -217,12 +272,14 @@ class SonaServices {
       sync: sync,
       tray: tray,
       mpris: mpris,
+      smtc: smtc,
     );
   }
 
   Future<void> dispose() async {
     tray?.dispose();
     await mpris?.dispose();
+    await smtc?.dispose();
     downloads.dispose();
     await audio.dispose();
     lifecycle.dispose();
@@ -241,11 +298,31 @@ final sonaControllerProvider = StateNotifierProvider<SonaController, SonaAppStat
 class SonaController extends StateNotifier<SonaAppState> {
   SonaController(this.services) : super(const SonaAppState()) {
     services.audio.onTrackStarted = _handleTrackStarted;
+    services.audio.onPlaybackError = (msg) => showToast(msg, isError: true);
+    services.audio.onTrackMetadataResolved = (t) => unawaited(services.db.upsertTrack(t));
     unawaited(initialize());
   }
 
   final SonaServices services;
   String? _lastLyricsTrackId;
+  int _toastSeq = 0;
+
+  void showToast(String message, {bool isError = false, bool isSuccess = false}) {
+    final nextId = ++_toastSeq;
+    state = state.copyWith(
+      statusMessage: message,
+      toast: SonaToast(
+        id: nextId,
+        message: message,
+        isError: isError,
+        isSuccess: isSuccess,
+      ),
+    );
+  }
+
+  void dismissToast() {
+    state = state.copyWith(clearToast: true);
+  }
 
   Future<void> initialize() async {
     // 1. Instant local SQLite hydration for fast cold start
@@ -267,6 +344,7 @@ class SonaController extends StateNotifier<SonaAppState> {
     final minToTray = (settings['minimize_to_tray'] ?? '1') == '1';
     final limitGb = double.tryParse(settings['cache_limit_gb'] ?? '4.0') ?? 4.0;
     services.tray?.minimizeToTrayOnClose = minToTray;
+    services.audio.restoreFromSettings(settings, tracks);
 
     String cachePath = '';
     try {
@@ -301,12 +379,19 @@ class SonaController extends StateNotifier<SonaAppState> {
     final playlists = await services.db.getPlaylists();
     final folders = await services.db.getLocalFolders();
     final cachedBytes = await services.db.getCachedBytesTotal();
+    List<SonaTrack> plTracks = state.selectedPlaylistTracks;
+    final selId = state.selectedPlaylistId;
+    if (selId != null) {
+      final exists = playlists.any((pl) => pl.id == selId);
+      plTracks = exists ? await services.db.getPlaylistTracks(selId) : const [];
+    }
     state = state.copyWith(
       tracks: tracks,
       recentlyPlayed: recent,
       playlists: playlists,
       localFolders: folders,
       cachedBytes: cachedBytes,
+      selectedPlaylistTracks: plTracks,
     );
   }
 
@@ -317,7 +402,7 @@ class SonaController extends StateNotifier<SonaAppState> {
     unawaited(services.db.recordPlay(track.id));
     unawaited(loadLyricsFor(track));
 
-    // Compute real waveform in background if local file lacks cached peaks
+    // Compute real waveform in background once per track if missing cached peaks
     if (track.waveform.isEmpty && track.playableLocalUri != null) {
       unawaited(() async {
         final peaks = await SonaRustBridge.computeWaveform(track.playableLocalUri!, bars: 72);
@@ -326,6 +411,7 @@ class SonaController extends StateNotifier<SonaAppState> {
           services.audio.currentTrack.value =
               services.audio.currentTrack.value!.copyWith(waveform: peaks);
         }
+        await refreshLibrary();
       }());
     }
 
@@ -349,18 +435,79 @@ class SonaController extends StateNotifier<SonaAppState> {
     await refreshLibrary();
   }
 
-  Future<void> downloadTrack(SonaTrack track) async {
+  Future<void> downloadTrack(SonaTrack track, {bool showFeedback = true}) async {
     await services.downloads.downloadTrack(
       track,
       quality: services.audio.streamingQuality.value,
       maxCacheBytes: (state.cacheLimitGb * 1024 * 1024 * 1024).round(),
     );
     await refreshLibrary();
+    final task = services.downloads.tasks.value[track.id];
+    if (task?.status == 'completed') {
+      final downloaded = state.tracks.where((t) => t.id == track.id).firstOrNull;
+      final localUri = downloaded?.playableLocalUri;
+      if (downloaded != null && downloaded.waveform.isEmpty && localUri != null) {
+        unawaited(() async {
+          final peaks = await SonaRustBridge.computeWaveform(localUri, bars: 72);
+          await services.db.saveWaveform(track.id, peaks);
+          if (services.audio.currentTrack.value?.id == track.id) {
+            services.audio.currentTrack.value =
+                services.audio.currentTrack.value!.copyWith(waveform: peaks);
+          }
+        }());
+      }
+    }
+    if (showFeedback && task != null) {
+      if (task.status == 'completed') {
+        showToast('Скачано: ${track.title}', isSuccess: true);
+      } else if (task.status == 'failed') {
+        showToast('Ошибка загрузки «${track.title}»', isError: true);
+      }
+    }
+  }
+
+  Future<void> removeTrackFromCache(SonaTrack track) async {
+    if (track.sourceType == TrackSourceType.local) return;
+    if (track.cachedPath != null) {
+      final f = File(track.cachedPath!);
+      if (await f.exists()) {
+        try {
+          await f.delete();
+        } catch (_) {}
+      }
+    }
+    await services.db.clearCachedTrack(track.id);
+    if (services.audio.currentTrack.value?.id == track.id) {
+      services.audio.currentTrack.value = services.audio.currentTrack.value!.copyWith(
+        isDownloaded: false,
+      );
+    }
+    await refreshLibrary();
+    showToast('Удалено из кэша: ${track.title}');
+  }
+
+  Future<void> deleteTracksFromLibrary(List<String> trackIds) async {
+    if (trackIds.isEmpty) return;
+    final idSet = trackIds.toSet();
+    for (final t in state.tracks.where((t) => idSet.contains(t.id))) {
+      if (t.sourceType == TrackSourceType.online && t.cachedPath != null) {
+        final f = File(t.cachedPath!);
+        if (await f.exists()) {
+          try {
+            await f.delete();
+          } catch (_) {}
+        }
+      }
+    }
+    await services.db.softDeleteTracks(trackIds);
+    await refreshLibrary();
+    showToast('Удалено треков: ${trackIds.length}');
   }
 
   Future<void> clearCache() async {
     await services.downloads.clearCache();
     await refreshLibrary();
+    showToast('Оффлайн-кэш очищен', isSuccess: true);
   }
 
   Future<void> addLocalFolder(String folderPath) async {
@@ -375,11 +522,13 @@ class SonaController extends StateNotifier<SonaAppState> {
     await services.db.upsertTracksBatch(scanned);
     await services.db.upsertLocalFolder(folderPath, scanned.length);
     await refreshLibrary();
+    showToast('Просканировано треков: ${scanned.length}', isSuccess: true);
   }
 
   Future<void> removeLocalFolder(String folderPath) async {
-    await services.db.removeLocalFolder(folderPath);
+    final removed = await services.db.removeLocalFolder(folderPath);
     await refreshLibrary();
+    showToast('Папка удалена (скрыто локальных треков: $removed)');
   }
 
   Future<void> search(String query) async {
@@ -387,11 +536,28 @@ class SonaController extends StateNotifier<SonaAppState> {
     state = state.copyWith(searchQuery: trimmed, isSearching: true);
 
     final localTracks = await services.db.searchLocalTracks(trimmed, filter: state.sourceFilter);
+    final localPlaylists = trimmed.isEmpty
+        ? const <SonaRemotePlaylist>[]
+        : state.playlists
+            .where((pl) => pl.name.toLowerCase().contains(trimmed.toLowerCase()))
+            .map((pl) => SonaRemotePlaylist(
+                  id: pl.id,
+                  title: pl.name,
+                  subtitle: '${pl.trackCount} треков • Локальный плейлист',
+                  isLocal: true,
+                ))
+            .toList(growable: false);
+
     SearchResults online = const SearchResults();
+    bool onlineFailed = false;
     if (!state.offlineMode &&
         trimmed.isNotEmpty &&
         (state.sourceFilter == SourceFilter.all || state.sourceFilter == SourceFilter.online)) {
-      online = await services.musicSource.search(trimmed, limit: 20);
+      try {
+        online = await services.musicSource.search(trimmed, limit: 25);
+      } catch (_) {
+        onlineFailed = true;
+      }
     }
 
     final seen = <String>{};
@@ -400,14 +566,51 @@ class SonaController extends StateNotifier<SonaAppState> {
       if (seen.add(t.id)) merged.add(t);
     }
 
+    // Build local album hints if user searches offline/locally
+    final albums = List<SonaAlbum>.from(online.albums);
+    if (albums.isEmpty && merged.isNotEmpty) {
+      final seenAlbums = <String>{};
+      for (final t in merged) {
+        final key = t.album.toLowerCase();
+        if (t.album.isNotEmpty && t.album != 'Single' && seenAlbums.add(key)) {
+          albums.add(SonaAlbum(
+            id: t.albumId ?? 'local_alb_$key',
+            title: t.album,
+            artist: t.artist,
+            artworkUrl: t.artworkUrl,
+          ));
+        }
+      }
+    }
+
+    final artists = List<SonaArtist>.from(online.artists);
+    if (artists.isEmpty && merged.isNotEmpty) {
+      final seenArtists = <String>{};
+      for (final t in merged) {
+        final key = t.artist.toLowerCase();
+        if (t.artist.isNotEmpty && t.artist != 'Unknown Artist' && seenArtists.add(key)) {
+          artists.add(SonaArtist(
+            id: 'local_art_$key',
+            name: t.artist,
+            artworkUrl: t.artworkUrl,
+          ));
+        }
+      }
+    }
+
     state = state.copyWith(
       isSearching: false,
       searchResults: SearchResults(
         tracks: merged,
-        albums: online.albums,
-        artists: online.artists,
+        albums: albums,
+        artists: artists,
+        playlists: [...localPlaylists, ...online.playlists],
       ),
     );
+
+    if (onlineFailed || (!state.offlineMode && trimmed.isNotEmpty && online.isEmpty && state.sourceFilter == SourceFilter.online)) {
+      showToast('Онлайн-поиск временно недоступен — показаны локальные результаты', isError: true);
+    }
   }
 
   void setSourceFilter(SourceFilter filter) {
@@ -444,9 +647,9 @@ class SonaController extends StateNotifier<SonaAppState> {
     state = state.copyWith(themeMode: mode);
   }
 
-  Future<void> createPlaylist(String name, {List<SonaTrack> tracks = const []}) async {
+  Future<String?> createPlaylist(String name, {List<SonaTrack> tracks = const []}) async {
     final trimmed = name.trim();
-    if (trimmed.isEmpty) return;
+    if (trimmed.isEmpty) return null;
     final id = 'pl_${const Uuid().v4().substring(0, 8)}';
     await services.db.createPlaylist(id, trimmed);
     if (tracks.isNotEmpty) {
@@ -454,6 +657,190 @@ class SonaController extends StateNotifier<SonaAppState> {
       await services.db.addTracksToPlaylist(id, tracks.map((t) => t.id).toList());
     }
     await refreshLibrary();
+    showToast('Плейлист «$trimmed» создан', isSuccess: true);
+    return id;
+  }
+
+  Future<void> openPlaylist(String playlistId, {bool navigateDesktopRoute = true}) async {
+    final tracks = await services.db.getPlaylistTracks(playlistId);
+    state = state.copyWith(
+      selectedPlaylistId: playlistId,
+      selectedPlaylistTracks: tracks,
+    );
+    if (navigateDesktopRoute) {
+      navigateDesktop(DesktopRoute.playlist);
+    }
+  }
+
+  Future<void> renamePlaylist(String playlistId, String newName) async {
+    final trimmed = newName.trim();
+    if (trimmed.isEmpty) return;
+    await services.db.renamePlaylist(playlistId, trimmed);
+    await refreshLibrary();
+    showToast('Плейлист переименован', isSuccess: true);
+  }
+
+  Future<void> deletePlaylist(String playlistId) async {
+    await services.db.deletePlaylist(playlistId);
+    final wasSelected = state.selectedPlaylistId == playlistId;
+    await refreshLibrary();
+    if (wasSelected) {
+      state = state.copyWith(
+        clearSelectedPlaylist: true,
+        selectedPlaylistTracks: const [],
+      );
+      if (state.desktopRoute == DesktopRoute.playlist) {
+        navigateDesktop(DesktopRoute.library);
+      }
+    }
+    showToast('Плейлист удалён');
+  }
+
+  Future<void> addTracksToPlaylist(String playlistId, List<SonaTrack> tracks) async {
+    if (tracks.isEmpty) return;
+    await services.db.upsertTracksBatch(tracks);
+    await services.db.addTracksToPlaylist(playlistId, tracks.map((t) => t.id).toList());
+    await refreshLibrary();
+    final plName = state.playlists
+        .where((p) => p.id == playlistId)
+        .map((p) => p.name)
+        .firstOrNull;
+    showToast(
+      plName != null
+          ? 'Добавлено в «$plName»: ${tracks.length}'
+          : 'Добавлено в плейлист: ${tracks.length}',
+      isSuccess: true,
+    );
+  }
+
+  Future<void> removeTrackFromPlaylist(String playlistId, String trackId) async {
+    await services.db.removeTrackFromPlaylist(playlistId, trackId);
+    await refreshLibrary();
+    showToast('Трек удалён из плейлиста');
+  }
+
+  Future<void> downloadPlaylist(String playlistId) async {
+    final tracks = await services.db.getPlaylistTracks(playlistId);
+    final toDownload = tracks.where((t) => !t.isOfflineAvailable).toList();
+    if (toDownload.isEmpty) {
+      showToast('Все треки плейлиста уже доступны оффлайн', isSuccess: true);
+      return;
+    }
+    showToast('Скачивание плейлиста (${toDownload.length} треков)...');
+    var done = 0;
+    for (final t in toDownload) {
+      await downloadTrack(t, showFeedback: false);
+      done++;
+    }
+    showToast('Плейлист скачан ($done треков)', isSuccess: true);
+  }
+
+  Future<void> openAlbum(SonaAlbum album, {bool navigateDesktopRoute = true}) async {
+    final localMatches = state.tracks
+        .where((t) => t.album.toLowerCase() == album.title.toLowerCase())
+        .toList();
+    state = state.copyWith(
+      selectedAlbum: album,
+      selectedAlbumTracks: localMatches.isNotEmpty ? localMatches : album.tracks,
+      isLoadingAlbum: album.id.startsWith('MPREb_') ||
+          album.id.startsWith('VL') ||
+          album.id.startsWith('PL') ||
+          album.id.startsWith('RDCLAK'),
+    );
+    if (navigateDesktopRoute) {
+      navigateDesktop(DesktopRoute.album);
+    }
+
+    if (!state.offlineMode &&
+        (album.id.startsWith('MPREb_') ||
+            album.id.startsWith('VL') ||
+            album.id.startsWith('PL') ||
+            album.id.startsWith('RDCLAK'))) {
+      try {
+        final remote = await services.musicSource.getAlbumTracks(album.id);
+        final seen = <String>{};
+        final merged = <SonaTrack>[];
+        for (final t in [...localMatches, ...remote]) {
+          if (seen.add(t.id)) merged.add(t);
+        }
+        state = state.copyWith(
+          selectedAlbumTracks: merged,
+          isLoadingAlbum: false,
+        );
+      } catch (_) {
+        state = state.copyWith(isLoadingAlbum: false);
+        showToast('Не удалось загрузить треки альбома', isError: true);
+      }
+    } else {
+      state = state.copyWith(isLoadingAlbum: false);
+    }
+  }
+
+  Future<void> openAlbumForTrack(SonaTrack track, {bool navigateDesktopRoute = true}) async {
+    final albumTitle = track.album.trim();
+    final album = SonaAlbum(
+      id: track.albumId ?? 'local_alb_${albumTitle.toLowerCase()}',
+      title: albumTitle.isEmpty ? 'Single' : albumTitle,
+      artist: track.artist,
+      artworkUrl: track.artworkUrl,
+      tracks: [track],
+    );
+    await openAlbum(album, navigateDesktopRoute: navigateDesktopRoute);
+  }
+
+  Future<void> downloadAlbum(SonaAlbum album) async {
+    var tracks = album.tracks;
+    if (tracks.isEmpty &&
+        !state.offlineMode &&
+        (album.id.startsWith('MPREb_') ||
+            album.id.startsWith('VL') ||
+            album.id.startsWith('PL'))) {
+      tracks = await services.musicSource.getAlbumTracks(album.id);
+    }
+    if (tracks.isEmpty) {
+      tracks = state.tracks
+          .where((t) => t.album.toLowerCase() == album.title.toLowerCase())
+          .toList();
+    }
+    if (tracks.isEmpty) {
+      tracks = state.searchResults.tracks
+          .where((t) => t.album.toLowerCase() == album.title.toLowerCase())
+          .toList();
+    }
+    final toDownload = tracks.where((t) => !t.isOfflineAvailable).toList();
+    if (toDownload.isEmpty) {
+      showToast('Все треки альбома уже доступны оффлайн', isSuccess: true);
+      return;
+    }
+    showToast('Загрузка альбома «${album.title}» (${toDownload.length} треков)...');
+    for (final t in toDownload) {
+      await downloadTrack(t, showFeedback: false);
+    }
+    showToast('Альбом «${album.title}» скачан (${toDownload.length})', isSuccess: true);
+  }
+
+  Future<void> downloadAlbumForTrack(SonaTrack track) async {
+    final albumTitle = track.album.trim();
+    final matchingFromSearch = state.searchResults.tracks
+        .where((t) => t.album.toLowerCase() == albumTitle.toLowerCase())
+        .toList();
+    final album = SonaAlbum(
+      id: track.albumId ?? 'local_alb_${albumTitle.toLowerCase()}',
+      title: albumTitle.isEmpty ? track.title : albumTitle,
+      artist: track.artist,
+      artworkUrl: track.artworkUrl,
+      tracks: matchingFromSearch.length > 1 ? matchingFromSearch : const [],
+    );
+    if (album.tracks.isEmpty && !album.id.startsWith('MPREb_')) {
+      final fallback = matchingFromSearch.isNotEmpty ? matchingFromSearch : [track];
+      showToast('Загрузка альбома «${album.title}» (${fallback.length} треков)...');
+      for (final t in fallback) {
+        await downloadTrack(t, showFeedback: false);
+      }
+      showToast('Готово: ${fallback.length} треков скачано', isSuccess: true);
+      return;
+    }
+    await downloadAlbum(album);
   }
 
   Future<void> saveQueueAsPlaylist(String name) async {
@@ -464,6 +851,30 @@ class SonaController extends StateNotifier<SonaAppState> {
     if (_lastLyricsTrackId == track.id && !state.lyrics.isEmpty) return;
     _lastLyricsTrackId = track.id;
     state = state.copyWith(isLoadingLyrics: true, lyrics: const LyricsResult());
+
+    // 1. Check local sidecar .lrc file next to audio file (works offline, zero network)
+    final localPath = track.localPath;
+    if (localPath != null && localPath.isNotEmpty) {
+      for (final ext in const ['.lrc', '.LRC']) {
+        final lrcPath = p.setExtension(localPath, ext);
+        final lrcFile = File(lrcPath);
+        if (await lrcFile.exists()) {
+          try {
+            final content = await lrcFile.readAsString();
+            if (content.trim().isNotEmpty) {
+              final parsed = parseLrcString(content);
+              state = state.copyWith(
+                isLoadingLyrics: false,
+                lyrics: parsed.isNotEmpty
+                    ? LyricsResult(syncedLines: parsed, rawLrc: content)
+                    : LyricsResult(plainLyrics: content),
+              );
+              return;
+            }
+          } catch (_) {}
+        }
+      }
+    }
 
     final key = '${track.artist.toLowerCase()}__${track.title.toLowerCase()}';
     final cached = await services.db.getCachedLyrics(key);
@@ -519,25 +930,58 @@ class SonaController extends StateNotifier<SonaAppState> {
       state = state.copyWith(
         sync: state.sync.copyWith(isSyncing: false, error: 'Ошибка входа: $e'),
       );
+      showToast('Ошибка входа: $e', isError: true);
     }
   }
 
   Future<void> logout() async {
     await services.sync.logout();
     state = state.copyWith(sync: SyncState(serverUrl: state.sync.serverUrl));
+    showToast('Вы вышли из аккаунта');
   }
 
   Future<void> syncNow() async {
     if (state.offlineMode || !state.sync.isAuthenticated) return;
     state = state.copyWith(sync: state.sync.copyWith(isSyncing: true, error: null));
     try {
-      final next = await services.sync.syncDelta(state.sync);
-      state = state.copyWith(sync: next);
+      final curTrack = services.audio.currentTrack.value;
+      final localPs = {
+        'track_id': curTrack?.id,
+        'position_ms': services.audio.progress.value.position.inMilliseconds,
+        'queue_json': jsonEncode(services.audio.queue.value.map((t) => t.id).toList(growable: false)),
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
+      };
+      final next = await services.sync.syncDelta(state.sync, localPlaybackState: localPs);
+      final settings = await services.db.getAllSettings();
+      final themeStr = settings['theme_mode'] ?? state.themeMode.name;
+      final themeMode = SonaThemeMode.values.firstWhere(
+        (m) => m.name == themeStr,
+        orElse: () => state.themeMode,
+      );
+      state = state.copyWith(
+        sync: next,
+        themeMode: themeMode,
+        autoCachePlayed: settings['auto_cache'] == '1',
+        cacheLimitGb: double.tryParse(settings['cache_limit_gb'] ?? '') ?? state.cacheLimitGb,
+      );
       await refreshLibrary();
+      showToast('Синхронизация завершена', isSuccess: true);
     } catch (e) {
       state = state.copyWith(
         sync: state.sync.copyWith(isSyncing: false, error: 'Нет связи с сервером'),
       );
+      showToast('Ошибка синхронизации: нет связи с сервером', isError: true);
+    }
+  }
+
+  Future<void> revokeDevice(String deviceId) async {
+    if (!state.sync.isAuthenticated) return;
+    try {
+      final updated = await services.sync.revokeDevice(state.sync, deviceId);
+      state = state.copyWith(sync: state.sync.copyWith(devices: updated));
+      showToast('Устройство отключено');
+    } catch (e) {
+      showToast('Не удалось отключить устройство', isError: true);
     }
   }
 

@@ -14,9 +14,33 @@ class DesktopSettingsScreen extends ConsumerStatefulWidget {
 }
 
 class _DesktopSettingsScreenState extends ConsumerState<DesktopSettingsScreen> {
-  final _serverCtrl = TextEditingController(text: 'https://sona-sync.a-nurasyl-78.workers.dev');
+  final _serverCtrl = TextEditingController();
   final _emailCtrl = TextEditingController();
   final _passCtrl = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    _serverCtrl.text = ref.read(sonaControllerProvider).sync.serverUrl;
+  }
+
+  IconData _platformIcon(String platform) {
+    final lower = platform.toLowerCase();
+    if (lower.contains('android')) return Icons.phone_android;
+    if (lower.contains('ios')) return Icons.phone_iphone;
+    if (lower.contains('windows') || lower.contains('linux') || lower.contains('mac')) {
+      return Icons.computer;
+    }
+    return Icons.devices;
+  }
+
+  String _formatLastSeen(DateTime dt) {
+    final diff = DateTime.now().difference(dt.toLocal());
+    if (diff.inMinutes < 1) return 'только что';
+    if (diff.inMinutes < 60) return '${diff.inMinutes} мин назад';
+    if (diff.inHours < 24) return '${diff.inHours} ч назад';
+    return '${dt.day.toString().padLeft(2, '0')}.${dt.month.toString().padLeft(2, '0')}';
+  }
 
   @override
   void dispose() {
@@ -64,17 +88,70 @@ class _DesktopSettingsScreenState extends ConsumerState<DesktopSettingsScreen> {
                             ),
                             const SizedBox(height: 8),
                             Text(state.sync.email ?? '', style: TextStyle(fontSize: 13, color: p.textPrimary)),
-                            const SizedBox(height: 8),
-                            Wrap(
-                              spacing: 6,
-                              runSpacing: 6,
-                              children: const [
-                                FormatBadge(label: 'Windows'),
-                                FormatBadge(label: 'Linux'),
-                                FormatBadge(label: 'Android'),
-                                FormatBadge(label: 'iOS'),
-                              ],
-                            ),
+                            const SizedBox(height: 10),
+                            if (state.sync.devices.isEmpty)
+                              Text(
+                                'Список устройств обновится после синхронизации.',
+                                style: TextStyle(fontSize: 11, color: p.textSecondary),
+                              )
+                            else
+                              Column(
+                                children: state.sync.devices.map((d) {
+                                  final isCurrent = d.id == state.sync.currentDeviceId;
+                                  return Container(
+                                    margin: const EdgeInsets.only(bottom: 6),
+                                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                                    decoration: BoxDecoration(
+                                      color: p.bg,
+                                      borderRadius: BorderRadius.circular(6),
+                                      border: Border.all(
+                                        color: isCurrent ? p.accent.withAlpha(120) : p.border,
+                                        width: 1,
+                                      ),
+                                    ),
+                                    child: Row(
+                                      children: [
+                                        Icon(_platformIcon(d.platform), size: 16, color: isCurrent ? p.accent : p.textSecondary),
+                                        const SizedBox(width: 8),
+                                        Expanded(
+                                          child: Column(
+                                            crossAxisAlignment: CrossAxisAlignment.start,
+                                            children: [
+                                              Row(
+                                                children: [
+                                                  Flexible(
+                                                    child: Text(
+                                                      d.deviceName,
+                                                      maxLines: 1,
+                                                      overflow: TextOverflow.ellipsis,
+                                                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: p.textPrimary),
+                                                    ),
+                                                  ),
+                                                  if (isCurrent) ...[
+                                                    const SizedBox(width: 6),
+                                                    const FormatBadge(label: 'Это устройство'),
+                                                  ],
+                                                ],
+                                              ),
+                                              Text(
+                                                '${d.platform} • ${_formatLastSeen(d.lastSeenAt)}',
+                                                style: TextStyle(fontSize: 10, color: p.textSecondary),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                        if (!isCurrent)
+                                          IconButton(
+                                            tooltip: 'Отозвать устройство',
+                                            icon: Icon(Icons.close, size: 15, color: p.danger),
+                                            visualDensity: VisualDensity.compact,
+                                            onPressed: () => controller.revokeDevice(d.id),
+                                          ),
+                                      ],
+                                    ),
+                                  );
+                                }).toList(),
+                              ),
                             const SizedBox(height: 12),
                             Row(
                               children: [
@@ -193,7 +270,7 @@ class _DesktopSettingsScreenState extends ConsumerState<DesktopSettingsScreen> {
                                 Row(
                                   children: [
                                     for (final (val, label) in const [
-                                      (StreamingQuality.flac, 'FLAC (24-bit)'),
+                                      (StreamingQuality.flac, 'Макс. качество'),
                                       (StreamingQuality.kbps320, 'Высокое (320k)'),
                                       (StreamingQuality.kbps192, 'Стандарт (192k)'),
                                     ])

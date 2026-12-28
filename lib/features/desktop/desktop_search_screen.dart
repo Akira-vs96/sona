@@ -5,6 +5,7 @@ import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
 import 'package:sona/shared/widgets/sona_artwork.dart';
 import 'package:sona/shared/widgets/studio_badges.dart';
+import 'package:sona/shared/widgets/track_context_menu.dart';
 
 class DesktopSearchScreen extends ConsumerStatefulWidget {
   const DesktopSearchScreen({super.key, required this.searchController});
@@ -29,6 +30,9 @@ class _DesktopSearchScreenState extends ConsumerState<DesktopSearchScreen> {
     final tracks = _activeTab == 5
         ? state.searchResults.tracks.where((t) => t.sourceType == TrackSourceType.local).toList()
         : state.searchResults.tracks;
+    final albums = state.searchResults.albums;
+    final artists = state.searchResults.artists;
+    final playlists = state.searchResults.playlists;
     final topTrack = tracks.isNotEmpty ? tracks.first : null;
 
     return Padding(
@@ -36,7 +40,6 @@ class _DesktopSearchScreenState extends ConsumerState<DesktopSearchScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Tabs + Source Filter
           Row(
             children: [
               Expanded(
@@ -89,8 +92,7 @@ class _DesktopSearchScreenState extends ConsumerState<DesktopSearchScreen> {
           ),
           const SizedBox(height: 16),
           if (state.isSearching)
-            const Padding(
-              padding: EdgeInsets.all(24),
+            const Expanded(
               child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
             )
           else if (state.searchQuery.isEmpty)
@@ -113,171 +115,354 @@ class _DesktopSearchScreenState extends ConsumerState<DesktopSearchScreen> {
             )
           else
             Expanded(
-              child: ListView(
-                children: [
-                  if (_activeTab == 0 && topTrack != null) ...[
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        SizedBox(
-                          width: 300,
-                          child: StudioCard(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  'ЛУЧШИЙ РЕЗУЛЬТАТ',
-                                  style: TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: p.textSecondary),
-                                ),
-                                const SizedBox(height: 12),
-                                SonaArtwork(url: topTrack.artworkUrl, size: 78, borderRadius: 6),
-                                const SizedBox(height: 12),
-                                Text(
-                                  topTrack.title,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600, color: p.textPrimary),
-                                ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  '${topTrack.artist} • ${topTrack.album}',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(fontSize: 12, color: p.textSecondary),
-                                ),
-                                const SizedBox(height: 14),
-                                Row(
-                                  children: [
-                                    FilledButton.icon(
-                                      style: FilledButton.styleFrom(backgroundColor: p.accent),
-                                      onPressed: () => controller.playTrack(topTrack, queue: tracks),
-                                      icon: const Icon(Icons.play_arrow, size: 16),
-                                      label: const Text('Играть'),
-                                    ),
-                                    const SizedBox(width: 8),
-                                    OutlinedButton(
-                                      style: OutlinedButton.styleFrom(
-                                        side: BorderSide(color: p.border),
-                                        foregroundColor: p.textPrimary,
-                                      ),
-                                      onPressed: () => controller.downloadTrack(topTrack),
-                                      child: const Text('Скачать альбом'),
-                                    ),
-                                  ],
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 16),
-                        Expanded(
-                          child: StudioCard(
-                            padding: const EdgeInsets.all(8),
-                            child: Column(
-                              children: tracks.take(6).map((t) {
-                                return ListTile(
-                                  dense: true,
-                                  onTap: () => controller.playTrack(t, queue: tracks),
-                                  leading: SonaArtwork(url: t.artworkUrl, size: 36, borderRadius: 4),
-                                  title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-                                  subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
-                                  trailing: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      FormatBadge(label: t.format),
-                                      const SizedBox(width: 8),
-                                      IconButton(
-                                        icon: Icon(
-                                          t.isOfflineAvailable ? Icons.check_circle : Icons.download_outlined,
-                                          size: 16,
-                                          color: t.isOfflineAvailable ? p.statusGreen : p.textSecondary,
-                                        ),
-                                        onPressed: () => controller.downloadTrack(t),
-                                        visualDensity: VisualDensity.compact,
-                                      ),
-                                      IconButton(
-                                        icon: Icon(Icons.playlist_add, size: 16, color: p.textSecondary),
-                                        onPressed: () => audio.addToQueue(t),
-                                        visualDensity: VisualDensity.compact,
-                                      ),
-                                      IconButton(
-                                        icon: Icon(
-                                          t.isFavorite ? Icons.favorite : Icons.favorite_border,
-                                          size: 16,
-                                          color: t.isFavorite ? p.accent : p.textSecondary,
-                                        ),
-                                        onPressed: () => controller.toggleFavorite(t),
-                                        visualDensity: VisualDensity.compact,
-                                      ),
-                                    ],
-                                  ),
-                                );
-                              }).toList(),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 22),
-                  ] else ...[
-                    ...tracks.map(
-                      (t) => ListTile(
-                        dense: true,
-                        onTap: () => controller.playTrack(t, queue: tracks),
-                        leading: SonaArtwork(url: t.artworkUrl, size: 36, borderRadius: 4),
-                        title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-                        subtitle: Text('${t.artist} • ${t.album}', maxLines: 1, overflow: TextOverflow.ellipsis),
-                        trailing: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            FormatBadge(label: t.format),
-                            const SizedBox(width: 8),
-                            Text(t.durationLabel, style: TextStyle(fontSize: 12, color: p.textSecondary)),
-                            IconButton(
-                              icon: Icon(
-                                t.isOfflineAvailable ? Icons.check_circle : Icons.download_outlined,
-                                size: 16,
-                                color: t.isOfflineAvailable ? p.statusGreen : p.textSecondary,
-                              ),
-                              onPressed: () => controller.downloadTrack(t),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-                  if (state.searchResults.albums.isNotEmpty) ...[
-                    Text('Альбомы', style: Theme.of(context).textTheme.titleMedium),
-                    const SizedBox(height: 10),
-                    SizedBox(
-                      height: 170,
-                      child: ListView.separated(
-                        scrollDirection: Axis.horizontal,
-                        itemCount: state.searchResults.albums.length,
-                        separatorBuilder: (_, _) => const SizedBox(width: 12),
-                        itemBuilder: (_, i) {
-                          final al = state.searchResults.albums[i];
-                          return SizedBox(
-                            width: 128,
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                SonaArtwork(url: al.artworkUrl, size: 128, borderRadius: 6),
-                                const SizedBox(height: 6),
-                                Text(al.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500)),
-                                Text(al.artist, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: p.textSecondary)),
-                              ],
-                            ),
-                          );
-                        },
-                      ),
-                    ),
-                  ],
-                ],
-              ),
+              child: switch (_activeTab) {
+                2 => _buildAlbumsGrid(albums, controller, p),
+                3 => _buildArtistsGrid(artists, controller, p),
+                4 => _buildPlaylistsList(playlists, controller, p),
+                1 || 5 => _buildTracksList(tracks, controller, p),
+                _ => _buildAllTab(
+                    context,
+                    tracks: tracks,
+                    albums: albums,
+                    artists: artists,
+                    playlists: playlists,
+                    topTrack: topTrack,
+                    controller: controller,
+                    onQueue: audio.addToQueue,
+                    p: p,
+                  ),
+              },
             ),
         ],
       ),
+    );
+  }
+
+  Widget _buildAllTab(
+    BuildContext context, {
+    required List<SonaTrack> tracks,
+    required List<SonaAlbum> albums,
+    required List<SonaArtist> artists,
+    required List<SonaRemotePlaylist> playlists,
+    required SonaTrack? topTrack,
+    required SonaController controller,
+    required ValueChanged<SonaTrack> onQueue,
+    required SonaPalette p,
+  }) {
+    return ListView(
+      children: [
+        if (topTrack != null) ...[
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SizedBox(
+                width: 310,
+                child: StudioCard(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'ЛУЧШИЙ РЕЗУЛЬТАТ',
+                        style: TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: p.textSecondary),
+                      ),
+                      const SizedBox(height: 12),
+                      SonaArtwork(url: topTrack.artworkUrl, size: 78, borderRadius: 6),
+                      const SizedBox(height: 12),
+                      Text(
+                        topTrack.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600, color: p.textPrimary),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '${topTrack.artist} • ${topTrack.album}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 12, color: p.textSecondary),
+                      ),
+                      const SizedBox(height: 14),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          FilledButton.icon(
+                            style: FilledButton.styleFrom(backgroundColor: p.accent),
+                            onPressed: () => controller.playTrack(topTrack, queue: tracks),
+                            icon: const Icon(Icons.play_arrow, size: 16),
+                            label: const Text('Играть'),
+                          ),
+                          OutlinedButton(
+                            style: OutlinedButton.styleFrom(
+                              side: BorderSide(color: p.border),
+                              foregroundColor: p.textPrimary,
+                            ),
+                            onPressed: () => controller.downloadAlbumForTrack(topTrack),
+                            child: const Text('Скачать альбом'),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(width: 16),
+              Expanded(
+                child: StudioCard(
+                  padding: const EdgeInsets.all(8),
+                  child: Column(
+                    children: tracks.take(6).map((t) {
+                      return GestureDetector(
+                        onSecondaryTapDown: (d) =>
+                            showTrackContextMenu(context, ref, d.globalPosition, t),
+                        child: ListTile(
+                          dense: true,
+                          onTap: () => controller.playTrack(t, queue: tracks),
+                          leading: SonaArtwork(url: t.artworkUrl, size: 36, borderRadius: 4),
+                          title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                          subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              FormatBadge(label: t.formatBadge),
+                              const SizedBox(width: 4),
+                              IconButton(
+                                icon: Icon(
+                                  t.isOfflineAvailable ? Icons.check_circle : Icons.download_outlined,
+                                  size: 16,
+                                  color: t.isOfflineAvailable ? p.statusGreen : p.textSecondary,
+                                ),
+                                onPressed: () => controller.downloadTrack(t),
+                                visualDensity: VisualDensity.compact,
+                              ),
+                              IconButton(
+                                icon: Icon(
+                                  t.isFavorite ? Icons.favorite : Icons.favorite_border,
+                                  size: 16,
+                                  color: t.isFavorite ? p.accent : p.textSecondary,
+                                ),
+                                onPressed: () => controller.toggleFavorite(t),
+                                visualDensity: VisualDensity.compact,
+                              ),
+                              TrackMoreButton(track: t),
+                            ],
+                          ),
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 22),
+        ],
+        if (albums.isNotEmpty) ...[
+          Text('Альбомы', style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 10),
+          SizedBox(
+            height: 178,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              itemCount: albums.length,
+              separatorBuilder: (_, _) => const SizedBox(width: 12),
+              itemBuilder: (_, i) => _albumCard(albums[i], controller, p),
+            ),
+          ),
+          const SizedBox(height: 20),
+        ],
+        if (artists.isNotEmpty) ...[
+          Text('Исполнители', style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 10),
+          SizedBox(
+            height: 136,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              itemCount: artists.length,
+              separatorBuilder: (_, _) => const SizedBox(width: 14),
+              itemBuilder: (_, i) => _artistCard(artists[i], controller, p),
+            ),
+          ),
+          const SizedBox(height: 20),
+        ],
+        if (playlists.isNotEmpty) ...[
+          Text('Плейлисты', style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 8),
+          ...playlists.take(6).map((pl) => _playlistTile(pl, controller, p)),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildTracksList(List<SonaTrack> tracks, SonaController controller, SonaPalette p) {
+    if (tracks.isEmpty) {
+      return Center(child: Text('Треки не найдены', style: TextStyle(fontSize: 13, color: p.textSecondary)));
+    }
+    return ListView.builder(
+      itemCount: tracks.length,
+      itemBuilder: (ctx, i) {
+        final t = tracks[i];
+        return GestureDetector(
+          onSecondaryTapDown: (d) => showTrackContextMenu(ctx, ref, d.globalPosition, t),
+          child: ListTile(
+            dense: true,
+            onTap: () => controller.playTrack(t, queue: tracks),
+            leading: SonaArtwork(url: t.artworkUrl, size: 36, borderRadius: 4),
+            title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+            subtitle: Text('${t.artist} • ${t.album}', maxLines: 1, overflow: TextOverflow.ellipsis),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                FormatBadge(label: t.formatBadge),
+                const SizedBox(width: 8),
+                Text(t.durationLabel, style: TextStyle(fontSize: 12, color: p.textSecondary)),
+                IconButton(
+                  icon: Icon(
+                    t.isOfflineAvailable ? Icons.check_circle : Icons.download_outlined,
+                    size: 16,
+                    color: t.isOfflineAvailable ? p.statusGreen : p.textSecondary,
+                  ),
+                  onPressed: () => controller.downloadTrack(t),
+                ),
+                TrackMoreButton(track: t),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _albumCard(SonaAlbum al, SonaController controller, SonaPalette p) {
+    return InkWell(
+      onTap: () => controller.openAlbum(al),
+      borderRadius: BorderRadius.circular(8),
+      child: SizedBox(
+        width: 132,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SonaArtwork(url: al.artworkUrl, size: 132, borderRadius: 6),
+            const SizedBox(height: 6),
+            Text(al.title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500)),
+            Text(al.artist,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 11, color: p.textSecondary)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _artistCard(SonaArtist ar, SonaController controller, SonaPalette p) {
+    return InkWell(
+      onTap: () {
+        widget.searchController.text = ar.name;
+        controller.search(ar.name);
+      },
+      borderRadius: BorderRadius.circular(8),
+      child: SizedBox(
+        width: 104,
+        child: Column(
+          children: [
+            ClipOval(child: SonaArtwork(url: ar.artworkUrl, size: 84, borderRadius: 42)),
+            const SizedBox(height: 6),
+            Text(
+              ar.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500),
+            ),
+            if (ar.subtitle != null)
+              Text(
+                ar.subtitle!,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 10, color: p.textSecondary),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _playlistTile(SonaRemotePlaylist pl, SonaController controller, SonaPalette p) {
+    return ListTile(
+      dense: true,
+      leading: pl.artworkUrl != null
+          ? SonaArtwork(url: pl.artworkUrl, size: 40, borderRadius: 6)
+          : Container(
+              width: 40,
+              height: 40,
+              decoration: BoxDecoration(
+                color: p.surfaceHover,
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(color: p.border),
+              ),
+              child: Icon(Icons.queue_music, size: 18, color: p.accent),
+            ),
+      title: Text(pl.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+      subtitle: Text(pl.subtitle ?? 'Плейлист', maxLines: 1, overflow: TextOverflow.ellipsis),
+      trailing: pl.isLocal ? const StatusDotBadge(label: 'Локальный') : null,
+      onTap: () {
+        if (pl.isLocal) {
+          controller.openPlaylist(pl.id);
+        } else {
+          controller.openAlbum(SonaAlbum(
+            id: pl.id,
+            title: pl.title,
+            artist: pl.subtitle ?? 'Плейлист',
+            artworkUrl: pl.artworkUrl,
+          ));
+        }
+      },
+    );
+  }
+
+  Widget _buildAlbumsGrid(List<SonaAlbum> albums, SonaController controller, SonaPalette p) {
+    if (albums.isEmpty) {
+      return Center(child: Text('Альбомы не найдены', style: TextStyle(fontSize: 13, color: p.textSecondary)));
+    }
+    return GridView.builder(
+      gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+        maxCrossAxisExtent: 170,
+        childAspectRatio: 0.78,
+        crossAxisSpacing: 14,
+        mainAxisSpacing: 14,
+      ),
+      itemCount: albums.length,
+      itemBuilder: (_, i) => _albumCard(albums[i], controller, p),
+    );
+  }
+
+  Widget _buildArtistsGrid(List<SonaArtist> artists, SonaController controller, SonaPalette p) {
+    if (artists.isEmpty) {
+      return Center(child: Text('Исполнители не найдены', style: TextStyle(fontSize: 13, color: p.textSecondary)));
+    }
+    return GridView.builder(
+      gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+        maxCrossAxisExtent: 140,
+        childAspectRatio: 0.85,
+        crossAxisSpacing: 14,
+        mainAxisSpacing: 14,
+      ),
+      itemCount: artists.length,
+      itemBuilder: (_, i) => _artistCard(artists[i], controller, p),
+    );
+  }
+
+  Widget _buildPlaylistsList(List<SonaRemotePlaylist> playlists, SonaController controller, SonaPalette p) {
+    if (playlists.isEmpty) {
+      return Center(child: Text('Плейлисты не найдены', style: TextStyle(fontSize: 13, color: p.textSecondary)));
+    }
+    return ListView.builder(
+      itemCount: playlists.length,
+      itemBuilder: (_, i) => _playlistTile(playlists[i], controller, p),
     );
   }
 }

@@ -7,6 +7,7 @@ import 'package:sona/features/mobile/mobile_player_sheet.dart';
 import 'package:sona/features/mobile/mobile_screens.dart';
 import 'package:sona/shared/widgets/lifecycle_ticker_gate.dart';
 import 'package:sona/shared/widgets/sona_artwork.dart';
+import 'package:sona/shared/widgets/sona_toast.dart';
 
 class MobileShell extends ConsumerWidget {
   const MobileShell({super.key});
@@ -42,7 +43,14 @@ class MobileShell extends ConsumerWidget {
       isActiveListenable: services.lifecycle.isUiActive,
       child: Scaffold(
         backgroundColor: p.bg,
-        body: SafeArea(child: body),
+        body: SafeArea(
+          child: Stack(
+            children: [
+              body,
+              const SonaToastOverlay(isMobile: true),
+            ],
+          ),
+        ),
         bottomNavigationBar: Column(
           mainAxisSize: MainAxisSize.min,
           children: [

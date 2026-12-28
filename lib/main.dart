@@ -31,6 +31,11 @@ Future<void> main(List<String> args) async {
     await _seedBenchmarkData(services);
   }
 
+  // Optional automated benchmark suite: idle -> playing -> tray bg -> 30 track switches
+  if (args.contains('--bench-suite')) {
+    unawaited(_runBenchSuite(services));
+  }
+
   runApp(
     ProviderScope(
       overrides: [sonaServicesProvider.overrideWithValue(services)],
@@ -90,6 +95,58 @@ Future<void> _seedBenchmarkData(SonaServices services) async {
       isDownloaded: true,
     )));
   }
+}
+
+Future<void> _runBenchSuite(SonaServices services) async {
+  final dirPath = Platform.environment['SONA_BENCH_DIR'] ?? '/tmp/sona_bench';
+  final dir = Directory(dirPath);
+  final files = dir.existsSync()
+      ? (dir.listSync().whereType<File>().where((f) => f.path.endsWith('.flac')).toList()
+        ..sort((a, b) => a.path.compareTo(b.path)))
+      : <File>[];
+  final tracks = files.asMap().entries.map((e) {
+    return SonaTrack(
+      id: 'bench_sw_${e.key}',
+      sourceType: TrackSourceType.local,
+      title: 'Bench Track ${e.key + 1}',
+      artist: 'Sona Audio Lab',
+      album: 'Benchmark Suite',
+      durationMs: 30000,
+      format: 'FLAC',
+      sampleRate: 44100,
+      bitDepth: 16,
+      localPath: e.value.path,
+      isDownloaded: true,
+    );
+  }).toList();
+
+  stdout.writeln('BENCH_PHASE=IDLE');
+  await Future<void>.delayed(const Duration(seconds: 5));
+
+  stdout.writeln('BENCH_PHASE=PLAYING');
+  if (tracks.isNotEmpty) {
+    await services.audio.playTrack(tracks.first, replaceQueue: tracks, queueIndex: 0);
+  }
+  await Future<void>.delayed(const Duration(seconds: 7));
+
+  stdout.writeln('BENCH_PHASE=TRAY_BG');
+  services.lifecycle.setWindowVisible(false);
+  await Future<void>.delayed(const Duration(seconds: 7));
+
+  stdout.writeln('BENCH_PHASE=SWITCH_30');
+  services.lifecycle.setWindowVisible(true);
+  if (tracks.isNotEmpty) {
+    for (var i = 0; i < 30; i++) {
+      final t = tracks[i % tracks.length];
+      await services.audio.playTrack(t, queueIndex: i % tracks.length);
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+    }
+  }
+  await Future<void>.delayed(const Duration(seconds: 5));
+
+  stdout.writeln('BENCH_PHASE=DONE');
+  await services.dispose();
+  exit(0);
 }
 
 class SonaApp extends ConsumerWidget {

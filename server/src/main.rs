@@ -4,7 +4,7 @@ mod models;
 mod routes;
 
 use axum::{
-    routing::{get, post},
+    routing::{delete, get, post},
     Router,
 };
 use config::AppConfig;
@@ -47,6 +47,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/auth/login", post(routes::auth::login))
         .route("/api/v1/auth/refresh", post(routes::auth::refresh))
         .route("/api/v1/auth/me", get(routes::auth::me))
+        .route("/api/v1/devices/:id", delete(routes::auth::delete_device))
         .route("/api/v1/sync/delta", post(routes::sync::delta_sync))
         .layer(CompressionLayer::new())
         .layer(CorsLayer::permissive())
@@ -127,5 +128,27 @@ mod tests {
         assert_eq!(status, axum::http::StatusCode::OK);
         assert_eq!(body["status"], "ok");
         assert_eq!(body["service"], "sona-sync");
+    }
+
+    #[test]
+    fn auth_requests_deserialize_optional_device_id() {
+        let dev = Uuid::new_v4();
+        let reg_json = serde_json::json!({
+            "email": "a@b.dev",
+            "display_name": "A",
+            "password": "secret",
+            "device_id": dev,
+            "platform": "Linux",
+            "device_name": "Sona Linux"
+        });
+        let reg: models::RegisterRequest = serde_json::from_value(reg_json).unwrap();
+        assert_eq!(reg.device_id, Some(dev));
+
+        let login_json = serde_json::json!({
+            "email": "a@b.dev",
+            "password": "secret"
+        });
+        let login: models::LoginRequest = serde_json::from_value(login_json).unwrap();
+        assert!(login.device_id.is_none());
     }
 }

@@ -19,6 +19,7 @@ class SonaTrack {
     required this.album,
     required this.durationMs,
     required this.format,
+    this.albumId,
     this.sampleRate,
     this.bitDepth,
     this.bitrateKbps,
@@ -39,6 +40,7 @@ class SonaTrack {
   final String album;
   final int durationMs;
   final String format;
+  final String? albumId;
   final int? sampleRate;
   final int? bitDepth;
   final int? bitrateKbps;
@@ -99,6 +101,7 @@ class SonaTrack {
     String? title,
     String? artist,
     String? album,
+    String? albumId,
     int? durationMs,
     String? format,
     int? sampleRate,
@@ -119,6 +122,7 @@ class SonaTrack {
       title: title ?? this.title,
       artist: artist ?? this.artist,
       album: album ?? this.album,
+      albumId: albumId ?? this.albumId,
       durationMs: durationMs ?? this.durationMs,
       format: format ?? this.format,
       sampleRate: sampleRate ?? this.sampleRate,
@@ -195,18 +199,36 @@ class SonaArtist {
   final String? subtitle;
 }
 
+class SonaRemotePlaylist {
+  const SonaRemotePlaylist({
+    required this.id,
+    required this.title,
+    this.subtitle,
+    this.artworkUrl,
+    this.isLocal = false,
+  });
+
+  final String id;
+  final String title;
+  final String? subtitle;
+  final String? artworkUrl;
+  final bool isLocal;
+}
+
 class SearchResults {
   const SearchResults({
     this.tracks = const [],
     this.albums = const [],
     this.artists = const [],
+    this.playlists = const [],
   });
 
   final List<SonaTrack> tracks;
   final List<SonaAlbum> albums;
   final List<SonaArtist> artists;
+  final List<SonaRemotePlaylist> playlists;
 
-  bool get isEmpty => tracks.isEmpty && albums.isEmpty && artists.isEmpty;
+  bool get isEmpty => tracks.isEmpty && albums.isEmpty && artists.isEmpty && playlists.isEmpty;
 }
 
 class SonaPlaylist {

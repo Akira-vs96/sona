@@ -134,6 +134,14 @@ class SonaDatabase {
         updated_at INTEGER NOT NULL
       );
     ''');
+    await _db.customStatement('''
+      CREATE TABLE IF NOT EXISTS favorite_sync (
+        track_id TEXT PRIMARY KEY,
+        is_favorite INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        deleted_at INTEGER
+      );
+    ''');
   }
 
   SonaTrack _rowToTrack(QueryRow r) {
@@ -275,9 +283,293 @@ class SonaDatabase {
 
   Future<void> setFavorite(String trackId, bool favorite) async {
     final now = DateTime.now().millisecondsSinceEpoch;
+    final deletedAt = favorite ? null : now;
+    await _db.transaction(() async {
+      await _db.customStatement(
+        'UPDATE tracks SET is_favorite = ?, updated_at = ? WHERE id = ?',
+        [favorite ? 1 : 0, now, trackId],
+      );
+      await _db.customStatement(
+        '''
+        INSERT INTO favorite_sync (track_id, is_favorite, updated_at, deleted_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(track_id) DO UPDATE SET
+          is_favorite = excluded.is_favorite,
+          updated_at = excluded.updated_at,
+          deleted_at = excluded.deleted_at
+        ''',
+        [trackId, favorite ? 1 : 0, now, deletedAt],
+      );
+    });
+  }
+
+  Future<List<Map<String, dynamic>>> getFavoritesForSync({int? sinceMs}) async {
+    final hasSince = sinceMs != null && sinceMs > 0;
+    final rows = await _db.customSelect(
+      hasSince
+          ? '''
+            SELECT fs.track_id, fs.is_favorite, fs.updated_at, fs.deleted_at,
+                   t.title, t.artist, t.album, t.duration_ms, t.format, t.artwork_url
+            FROM favorite_sync fs
+            LEFT JOIN tracks t ON t.id = fs.track_id
+            WHERE fs.updated_at > ?
+            '''
+          : '''
+            SELECT fs.track_id, fs.is_favorite, fs.updated_at, fs.deleted_at,
+                   t.title, t.artist, t.album, t.duration_ms, t.format, t.artwork_url
+            FROM favorite_sync fs
+            LEFT JOIN tracks t ON t.id = fs.track_id
+            ''',
+      variables: hasSince ? [Variable.withInt(sinceMs)] : const [],
+    ).get();
+
+    return rows.map((r) {
+      final updatedAtMs = r.read<int>('updated_at');
+      final deletedAtMs = r.readNullable<int>('deleted_at');
+      return <String, dynamic>{
+        'track_id': r.read<String>('track_id'),
+        'title': r.readNullable<String>('title') ?? '',
+        'artist': r.readNullable<String>('artist') ?? '',
+        'album': r.readNullable<String>('album') ?? '',
+        'duration_ms': r.readNullable<int>('duration_ms') ?? 0,
+        'format': r.readNullable<String>('format') ?? 'OPUS',
+        'artwork_url': r.readNullable<String>('artwork_url'),
+        'updated_at': DateTime.fromMillisecondsSinceEpoch(updatedAtMs, isUtc: true).toIso8601String(),
+        'deleted_at': deletedAtMs != null
+            ? DateTime.fromMillisecondsSinceEpoch(deletedAtMs, isUtc: true).toIso8601String()
+            : null,
+      };
+    }).toList(growable: false);
+  }
+
+  Future<void> applyRemoteFavorite({
+    required String trackId,
+    required String title,
+    required String artist,
+    required String album,
+    required int durationMs,
+    required String format,
+    String? artworkUrl,
+    required int updatedAtMs,
+    int? deletedAtMs,
+  }) async {
+    await _db.transaction(() async {
+      final existing = await _db.customSelect(
+        'SELECT updated_at FROM favorite_sync WHERE track_id = ?',
+        variables: [Variable.withString(trackId)],
+      ).getSingleOrNull();
+      final localUpdated = existing?.read<int>('updated_at') ?? -1;
+      if (updatedAtMs < localUpdated) return;
+
+      final isFav = deletedAtMs == null;
+      if (isFav) {
+        await _db.customStatement(
+          '''
+          INSERT INTO tracks (
+            id, source_type, title, artist, album, duration_ms, format,
+            artwork_url, is_downloaded, is_favorite, file_size_bytes, added_at, updated_at, deleted_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1, 0, ?, ?, NULL)
+          ON CONFLICT(id) DO UPDATE SET
+            is_favorite = 1,
+            updated_at = excluded.updated_at,
+            deleted_at = NULL
+          ''',
+          [
+            trackId,
+            trackId.startsWith('local_') ? 'local' : 'online',
+            title.isEmpty ? 'Track' : title,
+            artist.isEmpty ? 'Unknown Artist' : artist,
+            album.isEmpty ? 'Album' : album,
+            durationMs,
+            format.isEmpty ? 'OPUS' : format,
+            artworkUrl,
+            updatedAtMs,
+            updatedAtMs,
+          ],
+        );
+      } else {
+        await _db.customStatement(
+          'UPDATE tracks SET is_favorite = 0, updated_at = ? WHERE id = ?',
+          [updatedAtMs, trackId],
+        );
+      }
+
+      await _db.customStatement(
+        '''
+        INSERT INTO favorite_sync (track_id, is_favorite, updated_at, deleted_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(track_id) DO UPDATE SET
+          is_favorite = excluded.is_favorite,
+          updated_at = excluded.updated_at,
+          deleted_at = excluded.deleted_at
+        WHERE excluded.updated_at >= favorite_sync.updated_at
+        ''',
+        [trackId, isFav ? 1 : 0, updatedAtMs, deletedAtMs],
+      );
+    });
+  }
+
+  Future<List<Map<String, dynamic>>> getPlaylistsForSync({int? sinceMs}) async {
+    final hasSince = sinceMs != null && sinceMs > 0;
+    final rows = await _db.customSelect(
+      hasSince
+          ? 'SELECT id, name, updated_at, deleted_at FROM playlists WHERE updated_at > ?'
+          : 'SELECT id, name, updated_at, deleted_at FROM playlists',
+      variables: hasSince ? [Variable.withInt(sinceMs)] : const [],
+    ).get();
+    return rows.map((r) {
+      final updatedAtMs = r.read<int>('updated_at');
+      final deletedAtMs = r.readNullable<int>('deleted_at');
+      return <String, dynamic>{
+        'id': r.read<String>('id'),
+        'name': r.read<String>('name'),
+        'updated_at': DateTime.fromMillisecondsSinceEpoch(updatedAtMs, isUtc: true).toIso8601String(),
+        'deleted_at': deletedAtMs != null
+            ? DateTime.fromMillisecondsSinceEpoch(deletedAtMs, isUtc: true).toIso8601String()
+            : null,
+      };
+    }).toList(growable: false);
+  }
+
+  Future<void> applyRemotePlaylist({
+    required String id,
+    required String name,
+    required int updatedAtMs,
+    int? deletedAtMs,
+  }) async {
     await _db.customStatement(
-      'UPDATE tracks SET is_favorite = ?, updated_at = ? WHERE id = ?',
-      [favorite ? 1 : 0, now, trackId],
+      '''
+      INSERT INTO playlists (id, name, updated_at, deleted_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        name = excluded.name,
+        updated_at = excluded.updated_at,
+        deleted_at = excluded.deleted_at
+      WHERE excluded.updated_at >= playlists.updated_at
+      ''',
+      [id, name, updatedAtMs, deletedAtMs],
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> getPlaylistTracksForSync({int? sinceMs}) async {
+    final hasSince = sinceMs != null && sinceMs > 0;
+    final rows = await _db.customSelect(
+      hasSince
+          ? 'SELECT playlist_id, track_id, position, updated_at, deleted_at FROM playlist_tracks WHERE updated_at > ?'
+          : 'SELECT playlist_id, track_id, position, updated_at, deleted_at FROM playlist_tracks',
+      variables: hasSince ? [Variable.withInt(sinceMs)] : const [],
+    ).get();
+    return rows.map((r) {
+      final updatedAtMs = r.read<int>('updated_at');
+      final deletedAtMs = r.readNullable<int>('deleted_at');
+      return <String, dynamic>{
+        'playlist_id': r.read<String>('playlist_id'),
+        'track_id': r.read<String>('track_id'),
+        'position': r.read<int>('position'),
+        'updated_at': DateTime.fromMillisecondsSinceEpoch(updatedAtMs, isUtc: true).toIso8601String(),
+        'deleted_at': deletedAtMs != null
+            ? DateTime.fromMillisecondsSinceEpoch(deletedAtMs, isUtc: true).toIso8601String()
+            : null,
+      };
+    }).toList(growable: false);
+  }
+
+  Future<void> applyRemotePlaylistTrack({
+    required String playlistId,
+    required String trackId,
+    required int position,
+    required int updatedAtMs,
+    int? deletedAtMs,
+  }) async {
+    await _db.customStatement(
+      '''
+      INSERT INTO playlist_tracks (playlist_id, track_id, position, updated_at, deleted_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(playlist_id, track_id) DO UPDATE SET
+        position = excluded.position,
+        updated_at = excluded.updated_at,
+        deleted_at = excluded.deleted_at
+      WHERE excluded.updated_at >= playlist_tracks.updated_at
+      ''',
+      [playlistId, trackId, position, updatedAtMs, deletedAtMs],
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> getPlayHistoryForSync({int? sinceMs, int limit = 200}) async {
+    final hasSince = sinceMs != null && sinceMs > 0;
+    final rows = await _db.customSelect(
+      hasSince
+          ? 'SELECT id, track_id, played_at, position_ms, updated_at FROM play_history WHERE updated_at > ? ORDER BY played_at DESC LIMIT ?'
+          : 'SELECT id, track_id, played_at, position_ms, updated_at FROM play_history ORDER BY played_at DESC LIMIT ?',
+      variables: hasSince ? [Variable.withInt(sinceMs), Variable.withInt(limit)] : [Variable.withInt(limit)],
+    ).get();
+    return rows.map((r) {
+      final playedAtMs = r.read<int>('played_at');
+      final updatedAtMs = r.read<int>('updated_at');
+      return <String, dynamic>{
+        'id': r.read<String>('id'),
+        'track_id': r.read<String>('track_id'),
+        'played_at': DateTime.fromMillisecondsSinceEpoch(playedAtMs, isUtc: true).toIso8601String(),
+        'position_ms': r.read<int>('position_ms'),
+        'updated_at': DateTime.fromMillisecondsSinceEpoch(updatedAtMs, isUtc: true).toIso8601String(),
+        'deleted_at': null,
+      };
+    }).toList(growable: false);
+  }
+
+  Future<void> applyRemotePlayHistory({
+    required String id,
+    required String trackId,
+    required int playedAtMs,
+    required int positionMs,
+    required int updatedAtMs,
+    int? deletedAtMs,
+  }) async {
+    if (deletedAtMs != null) {
+      await _db.customStatement('DELETE FROM play_history WHERE id = ?', [id]);
+      return;
+    }
+    await _db.customStatement(
+      '''
+      INSERT INTO play_history (id, track_id, played_at, position_ms, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        played_at = excluded.played_at,
+        position_ms = excluded.position_ms,
+        updated_at = excluded.updated_at
+      WHERE excluded.updated_at >= play_history.updated_at
+      ''',
+      [id, trackId, playedAtMs, positionMs, updatedAtMs],
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> getSettingsWithTimestamps({int? sinceMs}) async {
+    final hasSince = sinceMs != null && sinceMs > 0;
+    final rows = await _db.customSelect(
+      hasSince
+          ? 'SELECT key, value, updated_at FROM kv_settings WHERE updated_at > ?'
+          : 'SELECT key, value, updated_at FROM kv_settings',
+      variables: hasSince ? [Variable.withInt(sinceMs)] : const [],
+    ).get();
+    return rows.map((r) {
+      final updatedAtMs = r.read<int>('updated_at');
+      return <String, dynamic>{
+        'key': r.read<String>('key'),
+        'value': r.read<String>('value'),
+        'updated_at': DateTime.fromMillisecondsSinceEpoch(updatedAtMs, isUtc: true).toIso8601String(),
+      };
+    }).toList(growable: false);
+  }
+
+  Future<void> applyRemoteSetting(String key, String value, int updatedAtMs) async {
+    await _db.customStatement(
+      '''
+      INSERT INTO kv_settings (key, value, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+      WHERE excluded.updated_at >= kv_settings.updated_at
+      ''',
+      [key, value, updatedAtMs],
     );
   }
 
@@ -368,16 +660,81 @@ class SonaDatabase {
   }
 
   Future<void> addTracksToPlaylist(String playlistId, List<String> trackIds) async {
+    if (trackIds.isEmpty) return;
     final now = DateTime.now().millisecondsSinceEpoch;
     await _db.transaction(() async {
-      for (var i = 0; i < trackIds.length; i++) {
+      final maxRow = await _db.customSelect(
+        'SELECT COALESCE(MAX(position), -1) AS max_pos FROM playlist_tracks WHERE playlist_id = ? AND deleted_at IS NULL',
+        variables: [Variable.withString(playlistId)],
+      ).getSingle();
+      var nextPos = maxRow.read<int>('max_pos') + 1;
+      for (final trackId in trackIds) {
         await _db.customStatement(
           '''
           INSERT INTO playlist_tracks (playlist_id, track_id, position, updated_at, deleted_at)
           VALUES (?, ?, ?, ?, NULL)
-          ON CONFLICT(playlist_id, track_id) DO UPDATE SET position = excluded.position, updated_at = excluded.updated_at, deleted_at = NULL
+          ON CONFLICT(playlist_id, track_id) DO UPDATE SET
+            position = CASE WHEN playlist_tracks.deleted_at IS NULL THEN playlist_tracks.position ELSE excluded.position END,
+            updated_at = excluded.updated_at,
+            deleted_at = NULL
           ''',
-          [playlistId, trackIds[i], i, now],
+          [playlistId, trackId, nextPos, now],
+        );
+        nextPos++;
+      }
+      await _db.customStatement(
+        'UPDATE playlists SET updated_at = ? WHERE id = ?',
+        [now, playlistId],
+      );
+    });
+  }
+
+  Future<void> renamePlaylist(String playlistId, String newName) async {
+    final trimmed = newName.trim();
+    if (trimmed.isEmpty) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _db.customStatement(
+      'UPDATE playlists SET name = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL',
+      [trimmed, now, playlistId],
+    );
+  }
+
+  Future<void> deletePlaylist(String playlistId) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _db.transaction(() async {
+      await _db.customStatement(
+        'UPDATE playlists SET deleted_at = ?, updated_at = ? WHERE id = ?',
+        [now, now, playlistId],
+      );
+      await _db.customStatement(
+        'UPDATE playlist_tracks SET deleted_at = ?, updated_at = ? WHERE playlist_id = ? AND deleted_at IS NULL',
+        [now, now, playlistId],
+      );
+    });
+  }
+
+  Future<void> removeTrackFromPlaylist(String playlistId, String trackId) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _db.transaction(() async {
+      await _db.customStatement(
+        'UPDATE playlist_tracks SET deleted_at = ?, updated_at = ? WHERE playlist_id = ? AND track_id = ?',
+        [now, now, playlistId, trackId],
+      );
+      await _db.customStatement(
+        'UPDATE playlists SET updated_at = ? WHERE id = ?',
+        [now, playlistId],
+      );
+    });
+  }
+
+  Future<void> softDeleteTracks(List<String> trackIds) async {
+    if (trackIds.isEmpty) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _db.transaction(() async {
+      for (final id in trackIds) {
+        await _db.customStatement(
+          'UPDATE tracks SET deleted_at = ?, updated_at = ? WHERE id = ?',
+          [now, now, id],
         );
       }
     });
@@ -422,8 +779,44 @@ class SonaDatabase {
     );
   }
 
-  Future<void> removeLocalFolder(String path) async {
-    await _db.customStatement('DELETE FROM local_folders WHERE path = ?', [path]);
+  Future<int> removeLocalFolder(String path) async {
+    var cleanPath = path.trim();
+    final sep = Platform.pathSeparator;
+    while (cleanPath.length > 1 && cleanPath.endsWith(sep)) {
+      cleanPath = cleanPath.substring(0, cleanPath.length - 1);
+    }
+    final prefix = cleanPath.endsWith(sep) ? cleanPath : '$cleanPath$sep';
+    final now = DateTime.now().millisecondsSinceEpoch;
+    return _db.transaction(() async {
+      final res = await _db.customSelect(
+        '''
+        SELECT COUNT(*) AS cnt FROM tracks
+        WHERE source_type = 'local' AND deleted_at IS NULL
+          AND (local_path = ? OR substr(local_path, 1, ?) = ?)
+        ''',
+        variables: [
+          Variable.withString(cleanPath),
+          Variable.withInt(prefix.length),
+          Variable.withString(prefix),
+        ],
+      ).getSingle();
+      final count = res.read<int>('cnt');
+
+      await _db.customStatement(
+        '''
+        UPDATE tracks
+        SET deleted_at = ?, updated_at = ?
+        WHERE source_type = 'local' AND deleted_at IS NULL
+          AND (local_path = ? OR substr(local_path, 1, ?) = ?)
+        ''',
+        [now, now, cleanPath, prefix.length, prefix],
+      );
+      await _db.customStatement('DELETE FROM local_folders WHERE path = ?', [path]);
+      if (cleanPath != path) {
+        await _db.customStatement('DELETE FROM local_folders WHERE path = ?', [cleanPath]);
+      }
+      return count;
+    });
   }
 
   // Lyrics cache
@@ -473,6 +866,23 @@ class SonaDatabase {
       ''',
       [key, value, now],
     );
+  }
+
+  Future<void> setSettingsBatch(Map<String, String> entries) async {
+    if (entries.isEmpty) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _db.transaction(() async {
+      for (final e in entries.entries) {
+        await _db.customStatement(
+          '''
+          INSERT INTO kv_settings (key, value, updated_at)
+          VALUES (?, ?, ?)
+          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+          ''',
+          [e.key, e.value, now],
+        );
+      }
+    });
   }
 
   Future<Map<String, String>> getAllSettings() async {

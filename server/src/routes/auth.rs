@@ -1,5 +1,5 @@
 use axum::{
-    extract::State,
+    extract::{Path, State},
     http::{HeaderMap, StatusCode},
     Json,
 };
@@ -92,19 +92,9 @@ pub async fn register(
     })?;
 
     let created_at: DateTime<Utc> = row.get("created_at");
-    let device_id = Uuid::new_v4();
     let platform = req.platform.unwrap_or_else(|| "unknown".to_string());
     let device_name = req.device_name.unwrap_or_else(|| format!("Sona {platform}"));
-
-    let _ = sqlx::query(
-        "INSERT INTO devices (id, user_id, platform, device_name, last_seen_at) VALUES ($1, $2, $3, $4, now())",
-    )
-    .bind(device_id)
-    .bind(user_id)
-    .bind(&platform)
-    .bind(&device_name)
-    .execute(pool)
-    .await;
+    let device_id = upsert_device(pool, user_id, req.device_id, &platform, &device_name).await;
 
     let token = create_jwt(user_id, &email, &state.config.jwt_secret, state.config.jwt_ttl_hours)
         .map_err(|_| err_response(StatusCode::INTERNAL_SERVER_ERROR, "JWT generation failed"))?;
@@ -150,20 +140,9 @@ pub async fn login(
     let user_id: Uuid = row.get("id");
     let display_name: String = row.get("display_name");
     let created_at: DateTime<Utc> = row.get("created_at");
-
-    let device_id = Uuid::new_v4();
     let platform = req.platform.unwrap_or_else(|| "unknown".to_string());
     let device_name = req.device_name.unwrap_or_else(|| format!("Sona {platform}"));
-
-    let _ = sqlx::query(
-        "INSERT INTO devices (id, user_id, platform, device_name, last_seen_at) VALUES ($1, $2, $3, $4, now())",
-    )
-    .bind(device_id)
-    .bind(user_id)
-    .bind(&platform)
-    .bind(&device_name)
-    .execute(pool)
-    .await;
+    let device_id = upsert_device(pool, user_id, req.device_id, &platform, &device_name).await;
 
     let token = create_jwt(user_id, &email, &state.config.jwt_secret, state.config.jwt_ttl_hours)
         .map_err(|_| err_response(StatusCode::INTERNAL_SERVER_ERROR, "JWT generation failed"))?;
@@ -232,4 +211,63 @@ pub async fn me(
         },
         devices,
     }))
+}
+
+async fn upsert_device(
+    pool: &sqlx::PgPool,
+    user_id: Uuid,
+    requested_id: Option<Uuid>,
+    platform: &str,
+    device_name: &str,
+) -> Uuid {
+    let mut device_id = requested_id.unwrap_or_else(Uuid::new_v4);
+    if let Ok(Some(row)) = sqlx::query("SELECT user_id FROM devices WHERE id = $1")
+        .bind(device_id)
+        .fetch_optional(pool)
+        .await
+    {
+        let owner: Uuid = row.get("user_id");
+        if owner != user_id {
+            device_id = Uuid::new_v4();
+        }
+    }
+
+    let _ = sqlx::query(
+        r#"
+        INSERT INTO devices (id, user_id, platform, device_name, last_seen_at)
+        VALUES ($1, $2, $3, $4, now())
+        ON CONFLICT (id) DO UPDATE SET
+            platform = EXCLUDED.platform,
+            device_name = EXCLUDED.device_name,
+            last_seen_at = now()
+        WHERE devices.user_id = EXCLUDED.user_id
+        "#,
+    )
+    .bind(device_id)
+    .bind(user_id)
+    .bind(platform)
+    .bind(device_name)
+    .execute(pool)
+    .await;
+
+    device_id
+}
+
+pub async fn delete_device(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(device_id): Path<Uuid>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let pool = ensure_db(&state).await?;
+    let user_id = extract_bearer_user_id(&headers, &state.config.jwt_secret)
+        .map_err(|e| err_response(StatusCode::UNAUTHORIZED, &e))?;
+
+    let _ = sqlx::query("DELETE FROM devices WHERE id = $1 AND user_id = $2")
+        .bind(device_id)
+        .bind(user_id)
+        .execute(pool)
+        .await;
+
+    let devices = fetch_devices(pool, user_id).await.unwrap_or_default();
+    Ok(Json(json!({ "deleted": true, "devices": devices })))
 }

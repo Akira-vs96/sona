@@ -6,6 +6,9 @@ import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
 import 'package:sona/shared/widgets/sona_artwork.dart';
 import 'package:sona/shared/widgets/studio_badges.dart';
+import 'package:sona/shared/widgets/track_context_menu.dart';
+
+enum _LibrarySortColumn { title, artist, album, format, duration }
 
 class DesktopLibraryScreen extends ConsumerStatefulWidget {
   const DesktopLibraryScreen({super.key, this.initialTab = 0});
@@ -19,7 +22,35 @@ class DesktopLibraryScreen extends ConsumerStatefulWidget {
 class _DesktopLibraryScreenState extends ConsumerState<DesktopLibraryScreen> {
   late int _tab = widget.initialTab;
   final Set<String> _selectedIds = {};
+  _LibrarySortColumn _sortColumn = _LibrarySortColumn.title;
+  bool _sortAscending = true;
   static const _tabs = ['Все треки', 'Скачано', 'Локальные папки', 'Очередь загрузок'];
+
+  List<SonaTrack> _sortTracks(List<SonaTrack> input) {
+    final sorted = List<SonaTrack>.from(input);
+    sorted.sort((a, b) {
+      final cmp = switch (_sortColumn) {
+        _LibrarySortColumn.title => a.title.toLowerCase().compareTo(b.title.toLowerCase()),
+        _LibrarySortColumn.artist => a.artist.toLowerCase().compareTo(b.artist.toLowerCase()),
+        _LibrarySortColumn.album => a.album.toLowerCase().compareTo(b.album.toLowerCase()),
+        _LibrarySortColumn.format => a.format.toLowerCase().compareTo(b.format.toLowerCase()),
+        _LibrarySortColumn.duration => a.durationMs.compareTo(b.durationMs),
+      };
+      return _sortAscending ? cmp : -cmp;
+    });
+    return sorted;
+  }
+
+  void _toggleSort(_LibrarySortColumn col) {
+    setState(() {
+      if (_sortColumn == col) {
+        _sortAscending = !_sortAscending;
+      } else {
+        _sortColumn = col;
+        _sortAscending = true;
+      }
+    });
+  }
 
   @override
   void didUpdateWidget(DesktopLibraryScreen oldWidget) {
@@ -43,7 +74,7 @@ class _DesktopLibraryScreenState extends ConsumerState<DesktopLibraryScreen> {
     final services = ref.read(sonaServicesProvider);
     final p = context.palette;
 
-    final displayed = _tab == 1 ? state.downloadedTracks : state.tracks;
+    final displayed = _sortTracks(_tab == 1 ? state.downloadedTracks : state.tracks);
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(24, 18, 24, 12),
@@ -130,15 +161,70 @@ class _DesktopLibraryScreenState extends ConsumerState<DesktopLibraryScreen> {
               if (_selectedIds.isNotEmpty) ...[
                 Text('${_selectedIds.length} выбрано', style: TextStyle(fontSize: 12, color: p.textSecondary)),
                 const SizedBox(width: 8),
+                TextButton.icon(
+                  onPressed: () async {
+                    final selected = state.tracks.where((t) => _selectedIds.contains(t.id)).toList();
+                    setState(() => _selectedIds.clear());
+                    for (final t in selected.where((t) => !t.isOfflineAvailable)) {
+                      await controller.downloadTrack(t, showFeedback: false);
+                    }
+                    controller.showToast('Скачивание завершено (${selected.length} треков)', isSuccess: true);
+                  },
+                  icon: const Icon(Icons.download_outlined, size: 15),
+                  label: const Text('Скачать'),
+                ),
+                TextButton.icon(
+                  onPressed: () async {
+                    final selected = state.tracks.where((t) => _selectedIds.contains(t.id)).toList();
+                    await showAddToPlaylistDialog(context, ref, selected);
+                    if (mounted) setState(() => _selectedIds.clear());
+                  },
+                  icon: const Icon(Icons.playlist_add, size: 15),
+                  label: const Text('В плейлист'),
+                ),
                 TextButton(
                   onPressed: () {
                     for (final id in _selectedIds) {
                       final match = state.tracks.where((t) => t.id == id);
                       if (match.isNotEmpty) services.audio.addToQueue(match.first);
                     }
+                    controller.showToast('Добавлено в очередь: ${_selectedIds.length}');
                     setState(() => _selectedIds.clear());
                   },
                   child: const Text('В очередь'),
+                ),
+                TextButton.icon(
+                  onPressed: () async {
+                    final count = _selectedIds.length;
+                    final confirmed = await showDialog<bool>(
+                      context: context,
+                      builder: (ctx) => AlertDialog(
+                        title: const Text('Удалить треки?', style: TextStyle(fontSize: 15)),
+                        content: Text('Выбранные треки ($count шт.) будут скрыты из медиатеки.'),
+                        actions: [
+                          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Отмена')),
+                          FilledButton(
+                            style: FilledButton.styleFrom(backgroundColor: ctx.palette.danger),
+                            onPressed: () => Navigator.pop(ctx, true),
+                            child: const Text('Удалить'),
+                          ),
+                        ],
+                      ),
+                    );
+                    if (confirmed == true) {
+                      final ids = _selectedIds.toList();
+                      setState(() => _selectedIds.clear());
+                      await controller.deleteTracksFromLibrary(ids);
+                    }
+                  },
+                  icon: Icon(Icons.delete_outline, size: 15, color: p.danger),
+                  label: Text('Удалить', style: TextStyle(color: p.danger)),
+                ),
+                IconButton(
+                  tooltip: 'Снять выделение',
+                  icon: Icon(Icons.close, size: 16, color: p.textSecondary),
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () => setState(() => _selectedIds.clear()),
                 ),
               ],
             ],
@@ -156,71 +242,164 @@ class _DesktopLibraryScreenState extends ConsumerState<DesktopLibraryScreen> {
     );
   }
 
+  Widget _sortHeaderCell(String label, _LibrarySortColumn col, SonaPalette p, {TextAlign align = TextAlign.left}) {
+    final active = _sortColumn == col;
+    return InkWell(
+      onTap: () => _toggleSort(col),
+      child: Row(
+        mainAxisAlignment: align == TextAlign.right ? MainAxisAlignment.end : MainAxisAlignment.start,
+        children: [
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
+              color: active ? p.textPrimary : p.textSecondary,
+            ),
+          ),
+          if (active)
+            Icon(
+              _sortAscending ? Icons.arrow_drop_up : Icons.arrow_drop_down,
+              size: 16,
+              color: p.accent,
+            ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildTracksTable(List<SonaTrack> tracks, SonaController controller, SonaPalette p) {
     if (tracks.isEmpty) {
       return Center(
         child: Text('Список пуст', style: TextStyle(color: p.textSecondary, fontSize: 13)),
       );
     }
-    return ListView.builder(
-      itemCount: tracks.length,
-      itemExtent: 48,
-      itemBuilder: (ctx, i) {
-        final t = tracks[i];
-        final checked = _selectedIds.contains(t.id);
-        return InkWell(
-          onTap: () => controller.playTrack(t, queue: tracks),
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8),
-            decoration: BoxDecoration(
-              border: Border(bottom: BorderSide(color: p.border.withAlpha(110), width: 1)),
-            ),
-            child: Row(
-              children: [
-                Checkbox(
-                  value: checked,
-                  onChanged: (v) {
-                    setState(() {
-                      if (v == true) {
-                        _selectedIds.add(t.id);
-                      } else {
-                        _selectedIds.remove(t.id);
-                      }
-                    });
-                  },
-                ),
-                SonaArtwork(url: t.artworkUrl, size: 32, borderRadius: 4),
-                const SizedBox(width: 10),
-                Expanded(
-                  flex: 4,
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500)),
-                      Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: p.textSecondary)),
-                    ],
+    final allChecked = tracks.isNotEmpty && tracks.every((t) => _selectedIds.contains(t.id));
+    return Column(
+      children: [
+        Container(
+          height: 34,
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          decoration: BoxDecoration(
+            border: Border(bottom: BorderSide(color: p.border, width: 1)),
+          ),
+          child: Row(
+            children: [
+              Checkbox(
+                value: allChecked,
+                onChanged: (v) {
+                  setState(() {
+                    if (v == true) {
+                      _selectedIds.addAll(tracks.map((t) => t.id));
+                    } else {
+                      _selectedIds.removeAll(tracks.map((t) => t.id));
+                    }
+                  });
+                },
+              ),
+              const SizedBox(width: 42),
+              Expanded(
+                flex: 3,
+                child: _sortHeaderCell('НАЗВАНИЕ', _LibrarySortColumn.title, p),
+              ),
+              Expanded(
+                flex: 2,
+                child: _sortHeaderCell('ИСПОЛНИТЕЛЬ', _LibrarySortColumn.artist, p),
+              ),
+              Expanded(
+                flex: 2,
+                child: _sortHeaderCell('АЛЬБОМ', _LibrarySortColumn.album, p),
+              ),
+              SizedBox(
+                width: 90,
+                child: _sortHeaderCell('ФОРМАТ', _LibrarySortColumn.format, p),
+              ),
+              SizedBox(
+                width: 56,
+                child: _sortHeaderCell('ВРЕМЯ', _LibrarySortColumn.duration, p, align: TextAlign.right),
+              ),
+              const SizedBox(width: 36),
+            ],
+          ),
+        ),
+        Expanded(
+          child: ListView.builder(
+            itemCount: tracks.length,
+            itemExtent: 48,
+            itemBuilder: (ctx, i) {
+              final t = tracks[i];
+              final checked = _selectedIds.contains(t.id);
+              return GestureDetector(
+                onSecondaryTapDown: (d) => showTrackContextMenu(ctx, ref, d.globalPosition, t),
+                child: InkWell(
+                  onTap: () => controller.playTrack(t, queue: tracks),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    decoration: BoxDecoration(
+                      border: Border(bottom: BorderSide(color: p.border.withAlpha(110), width: 1)),
+                    ),
+                    child: Row(
+                      children: [
+                        Checkbox(
+                          value: checked,
+                          onChanged: (v) {
+                            setState(() {
+                              if (v == true) {
+                                _selectedIds.add(t.id);
+                              } else {
+                                _selectedIds.remove(t.id);
+                              }
+                            });
+                          },
+                        ),
+                        SonaArtwork(url: t.artworkUrl, size: 32, borderRadius: 4),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          flex: 3,
+                          child: Text(t.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500)),
+                        ),
+                        Expanded(
+                          flex: 2,
+                          child: Text(t.artist,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontSize: 12, color: p.textSecondary)),
+                        ),
+                        Expanded(
+                          flex: 2,
+                          child: Text(t.album,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontSize: 12, color: p.textSecondary)),
+                        ),
+                        SizedBox(
+                          width: 90,
+                          child: t.isOfflineAvailable
+                              ? const StatusDotBadge(label: 'Оффлайн')
+                              : FormatBadge(label: t.format),
+                        ),
+                        SizedBox(
+                          width: 56,
+                          child: Text(t.durationLabel,
+                              textAlign: TextAlign.right,
+                              style: TextStyle(fontSize: 12, color: p.textSecondary)),
+                        ),
+                        SizedBox(
+                          width: 36,
+                          child: TrackMoreButton(track: t),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
-                Expanded(
-                  flex: 2,
-                  child: Text(t.album, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12, color: p.textSecondary)),
-                ),
-                SizedBox(
-                  width: 90,
-                  child: t.isOfflineAvailable
-                      ? const StatusDotBadge(label: 'Оффлайн')
-                      : FormatBadge(label: t.format),
-                ),
-                SizedBox(
-                  width: 52,
-                  child: Text(t.durationLabel, textAlign: TextAlign.right, style: TextStyle(fontSize: 12, color: p.textSecondary)),
-                ),
-              ],
-            ),
+              );
+            },
           ),
-        );
-      },
+        ),
+      ],
     );
   }
 
