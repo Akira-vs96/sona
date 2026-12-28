@@ -1,0 +1,432 @@
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:sona/core/models/sona_models.dart';
+import 'package:sona/core/providers/sona_providers.dart';
+import 'package:sona/core/theme/sona_theme.dart';
+import 'package:sona/shared/widgets/eq_panel.dart';
+import 'package:sona/shared/widgets/sona_artwork.dart';
+import 'package:sona/shared/widgets/studio_badges.dart';
+
+class MobileHomeScreen extends ConsumerWidget {
+  const MobileHomeScreen({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final state = ref.watch(sonaControllerProvider);
+    final controller = ref.read(sonaControllerProvider.notifier);
+    final p = context.palette;
+    final gridTracks = state.tracks.take(4).toList();
+
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        Row(
+          children: [
+            CircleAvatar(
+              radius: 16,
+              backgroundColor: p.surfaceHover,
+              child: const Text('S', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text('Sona', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+                  StatusDotBadge(
+                    label: state.sync.isAuthenticated ? 'Синхронизировано' : 'Локально',
+                    isActive: state.sync.isAuthenticated && !state.offlineMode,
+                  ),
+                ],
+              ),
+            ),
+            Text('Оффлайн', style: TextStyle(fontSize: 11, color: p.textSecondary)),
+            Switch(value: state.offlineMode, onChanged: controller.setOfflineMode),
+          ],
+        ),
+        const SizedBox(height: 18),
+        Text('Продолжить прослушивание', style: Theme.of(context).textTheme.titleMedium),
+        const SizedBox(height: 10),
+        if (gridTracks.isEmpty)
+          StudioCard(
+            child: Text('Добавьте треки в медиатеку или найдите их во вкладке «Поиск».',
+                style: TextStyle(fontSize: 12, color: p.textSecondary)),
+          )
+        else
+          GridView.builder(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: 2,
+              crossAxisSpacing: 10,
+              mainAxisSpacing: 10,
+              childAspectRatio: 0.9,
+            ),
+            itemCount: gridTracks.length,
+            itemBuilder: (_, i) {
+              final t = gridTracks[i];
+              return InkWell(
+                onTap: () => controller.playTrack(t, queue: state.tracks),
+                borderRadius: BorderRadius.circular(8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(child: SonaArtwork(url: t.artworkUrl, size: 160, borderRadius: 8)),
+                    const SizedBox(height: 6),
+                    Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500)),
+                    Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: p.textSecondary)),
+                  ],
+                ),
+              );
+            },
+          ),
+        const SizedBox(height: 20),
+        Text('Недавно добавленные', style: Theme.of(context).textTheme.titleMedium),
+        const SizedBox(height: 8),
+        ...state.tracks.take(20).map((t) => ListTile(
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              onTap: () => controller.playTrack(t, queue: state.tracks),
+              leading: SonaArtwork(url: t.artworkUrl, size: 42, borderRadius: 6),
+              title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+              subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
+              trailing: FormatBadge(label: t.format),
+            )),
+      ],
+    );
+  }
+}
+
+class MobileSearchScreen extends ConsumerStatefulWidget {
+  const MobileSearchScreen({super.key});
+
+  @override
+  ConsumerState<MobileSearchScreen> createState() => _MobileSearchScreenState();
+}
+
+class _MobileSearchScreenState extends ConsumerState<MobileSearchScreen> {
+  final _ctrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final state = ref.watch(sonaControllerProvider);
+    final controller = ref.read(sonaControllerProvider.notifier);
+    final p = context.palette;
+
+    return Padding(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        children: [
+          TextField(
+            controller: _ctrl,
+            decoration: const InputDecoration(
+              prefixIcon: Icon(Icons.search, size: 18),
+              hintText: 'Поиск треков и альбомов...',
+            ),
+            onSubmitted: controller.search,
+          ),
+          const SizedBox(height: 10),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                for (final (f, label) in const [
+                  (SourceFilter.all, 'Всё'),
+                  (SourceFilter.online, 'Онлайн'),
+                  (SourceFilter.offline, 'Оффлайн'),
+                  (SourceFilter.local, 'Локальные'),
+                ])
+                  Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: ChoiceChip(
+                      label: Text(label, style: const TextStyle(fontSize: 12)),
+                      selected: state.sourceFilter == f,
+                      onSelected: (_) => controller.setSourceFilter(f),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
+          Expanded(
+            child: ListView.builder(
+              itemCount: state.searchResults.tracks.length,
+              itemBuilder: (_, i) {
+                final t = state.searchResults.tracks[i];
+                return ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  onTap: () => controller.playTrack(t, queue: state.searchResults.tracks),
+                  leading: SonaArtwork(url: t.artworkUrl, size: 42, borderRadius: 6),
+                  title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  trailing: IconButton(
+                    icon: Icon(
+                      t.isOfflineAvailable ? Icons.check_circle : Icons.download_outlined,
+                      size: 18,
+                      color: t.isOfflineAvailable ? p.statusGreen : p.textSecondary,
+                    ),
+                    onPressed: () => controller.downloadTrack(t),
+                  ),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class MobileLibraryScreen extends ConsumerStatefulWidget {
+  const MobileLibraryScreen({super.key});
+
+  @override
+  ConsumerState<MobileLibraryScreen> createState() => _MobileLibraryScreenState();
+}
+
+class _MobileLibraryScreenState extends ConsumerState<MobileLibraryScreen> {
+  int _tab = 1;
+
+  @override
+  Widget build(BuildContext context) {
+    final state = ref.watch(sonaControllerProvider);
+    final controller = ref.read(sonaControllerProvider.notifier);
+    final p = context.palette;
+
+    return Padding(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        children: [
+          SegmentedButton<int>(
+            segments: const [
+              ButtonSegment(value: 0, label: Text('Плейлисты')),
+              ButtonSegment(value: 1, label: Text('Оффлайн')),
+              ButtonSegment(value: 2, label: Text('Папки')),
+            ],
+            selected: {_tab},
+            onSelectionChanged: (s) => setState(() => _tab = s.first),
+          ),
+          const SizedBox(height: 12),
+          StudioCard(
+            padding: const EdgeInsets.all(12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Оффлайн-кэш: ${state.cacheUsedGb.toStringAsFixed(2)} / ${state.cacheLimitGb.toStringAsFixed(1)} ГБ',
+                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500),
+                ),
+                const SizedBox(height: 6),
+                LinearProgressIndicator(
+                  value: (state.cacheUsedGb / state.cacheLimitGb).clamp(0.0, 1.0),
+                  backgroundColor: p.border,
+                  color: p.accent,
+                  minHeight: 3,
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          Expanded(
+            child: switch (_tab) {
+              0 => ListView.builder(
+                  itemCount: state.playlists.length,
+                  itemBuilder: (_, i) {
+                    final pl = state.playlists[i];
+                    return ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(Icons.queue_music, color: p.accent),
+                      title: Text(pl.name),
+                      subtitle: Text('${pl.trackCount} треков'),
+                    );
+                  },
+                ),
+              2 => Column(
+                  children: [
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: OutlinedButton.icon(
+                        onPressed: () async {
+                          final dir = await FilePicker.platform.getDirectoryPath();
+                          if (dir != null) await controller.addLocalFolder(dir);
+                        },
+                        icon: const Icon(Icons.add, size: 16),
+                        label: const Text('Добавить папку'),
+                      ),
+                    ),
+                    Expanded(
+                      child: ListView.builder(
+                        itemCount: state.localFolders.length,
+                        itemBuilder: (_, i) {
+                          final f = state.localFolders[i];
+                          return ListTile(
+                            contentPadding: EdgeInsets.zero,
+                            leading: Icon(Icons.folder_outlined, color: p.accent),
+                            title: Text(f.path, maxLines: 1, overflow: TextOverflow.ellipsis),
+                            subtitle: Text('${f.trackCount} треков'),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              _ => ListView.builder(
+                  itemCount: state.downloadedTracks.length,
+                  itemBuilder: (_, i) {
+                    final t = state.downloadedTracks[i];
+                    return ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      onTap: () => controller.playTrack(t, queue: state.downloadedTracks),
+                      leading: SonaArtwork(url: t.artworkUrl, size: 42, borderRadius: 6),
+                      title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                      subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
+                      trailing: const StatusDotBadge(label: 'Оффлайн'),
+                    );
+                  },
+                ),
+            },
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class MobileSettingsScreen extends ConsumerWidget {
+  const MobileSettingsScreen({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final state = ref.watch(sonaControllerProvider);
+    final controller = ref.read(sonaControllerProvider.notifier);
+    final audio = ref.read(sonaServicesProvider).audio;
+    final p = context.palette;
+
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        StudioCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Аккаунт и устройства', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 6),
+              const Text('Windows • Linux • Android • iOS', style: TextStyle(fontSize: 12)),
+              const SizedBox(height: 8),
+              StatusDotBadge(
+                label: state.sync.isAuthenticated ? 'Синхронизировано' : 'Локальный режим',
+                isActive: state.sync.isAuthenticated && !state.offlineMode,
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        StudioCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Эквалайзер (5 полос)', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 10),
+              EqualizerPanel(engine: audio, compactFiveBand: true),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        StudioCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Оффлайн-кэш', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 6),
+              Text('${state.cacheUsedGb.toStringAsFixed(2)} / ${state.cacheLimitGb.toStringAsFixed(1)} ГБ'),
+              const SizedBox(height: 8),
+              OutlinedButton(onPressed: controller.clearCache, child: const Text('Очистить кэш')),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        StudioCard(
+          child: Row(
+            children: [
+              Icon(Icons.bedtime_outlined, size: 19, color: p.textSecondary),
+              const SizedBox(width: 10),
+              Expanded(
+                child: ValueListenableBuilder(
+                  valueListenable: audio.sleepTimer,
+                  builder: (_, timer, _) => Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text('Таймер сна', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+                      Text(
+                        timer.isActive ? 'Выключить через ${timer.label}' : 'Выключен',
+                        style: TextStyle(fontSize: 11, color: p.textSecondary),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              ValueListenableBuilder(
+                valueListenable: audio.sleepTimer,
+                builder: (_, timer, _) => Switch(
+                  value: timer.isActive,
+                  onChanged: (on) => audio.setSleepTimer(on ? const Duration(minutes: 30) : null),
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        StudioCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Тема оформления', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  for (final (mode, label) in const [
+                    (SonaThemeMode.dark, 'Тёмная'),
+                    (SonaThemeMode.light, 'Светлая'),
+                    (SonaThemeMode.system, 'Система'),
+                  ])
+                    Expanded(
+                      child: Padding(
+                        padding: EdgeInsets.only(right: mode == SonaThemeMode.system ? 0 : 6),
+                        child: InkWell(
+                          onTap: () => controller.setThemeMode(mode),
+                          borderRadius: BorderRadius.circular(18),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(vertical: 8),
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: state.themeMode == mode ? p.accent : p.surfaceHover,
+                              borderRadius: BorderRadius.circular(18),
+                            ),
+                            child: Text(
+                              label,
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w500,
+                                color: state.themeMode == mode ? Colors.white : p.textSecondary,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}

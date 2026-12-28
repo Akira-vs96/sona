@@ -1,0 +1,729 @@
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:sona/core/models/sona_models.dart';
+import 'package:sona/core/providers/sona_providers.dart';
+import 'package:sona/core/theme/sona_theme.dart';
+import 'package:sona/features/desktop/desktop_home_screen.dart';
+import 'package:sona/features/desktop/desktop_library_screen.dart';
+import 'package:sona/features/desktop/desktop_now_playing_screen.dart';
+import 'package:sona/features/desktop/desktop_search_screen.dart';
+import 'package:sona/features/desktop/desktop_settings_screen.dart';
+import 'package:sona/shared/widgets/eq_panel.dart';
+import 'package:sona/shared/widgets/lifecycle_ticker_gate.dart';
+import 'package:sona/shared/widgets/sona_artwork.dart';
+import 'package:sona/shared/widgets/sona_logo.dart';
+import 'package:sona/shared/widgets/studio_badges.dart';
+
+class DesktopShell extends ConsumerStatefulWidget {
+  const DesktopShell({super.key});
+
+  @override
+  ConsumerState<DesktopShell> createState() => _DesktopShellState();
+}
+
+class _DesktopShellState extends ConsumerState<DesktopShell> {
+  final TextEditingController _searchCtrl = TextEditingController();
+  final FocusNode _searchFocus = FocusNode();
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    _searchFocus.dispose();
+    super.dispose();
+  }
+
+  void _focusSearch() {
+    ref.read(sonaControllerProvider.notifier).navigateDesktop(DesktopRoute.search);
+    _searchFocus.requestFocus();
+  }
+
+  Future<void> _showCreatePlaylistDialog() async {
+    final ctrl = TextEditingController();
+    final name = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Новый плейлист', style: TextStyle(fontSize: 16)),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          decoration: const InputDecoration(hintText: 'Название плейлиста'),
+          onSubmitted: (v) => Navigator.pop(ctx, v),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Отмена')),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: context.palette.accent),
+            onPressed: () => Navigator.pop(ctx, ctrl.text),
+            child: const Text('Создать'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    if (name != null && name.trim().isNotEmpty) {
+      await ref.read(sonaControllerProvider.notifier).createPlaylist(name.trim());
+    }
+  }
+
+  void _showEqDialog() {
+    final audio = ref.read(sonaServicesProvider).audio;
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('10-полосный эквалайзер', style: TextStyle(fontSize: 15)),
+        content: SizedBox(width: 520, child: EqualizerPanel(engine: audio)),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Закрыть')),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final state = ref.watch(sonaControllerProvider);
+    final controller = ref.read(sonaControllerProvider.notifier);
+    final services = ref.read(sonaServicesProvider);
+    final p = context.palette;
+
+    final body = switch (state.desktopRoute) {
+      DesktopRoute.home => const DesktopHomeScreen(),
+      DesktopRoute.search => DesktopSearchScreen(searchController: _searchCtrl),
+      DesktopRoute.library => const DesktopLibraryScreen(initialTab: 0),
+      DesktopRoute.offline => const DesktopLibraryScreen(initialTab: 1),
+      DesktopRoute.folders => const DesktopLibraryScreen(initialTab: 2),
+      DesktopRoute.settings => const DesktopSettingsScreen(),
+      DesktopRoute.nowPlaying => const DesktopNowPlayingScreen(),
+    };
+
+    return LifecycleTickerGate(
+      isActiveListenable: services.lifecycle.isUiActive,
+      child: CallbackShortcuts(
+        bindings: {
+          const SingleActivator(LogicalKeyboardKey.keyK, control: true): _focusSearch,
+          const SingleActivator(LogicalKeyboardKey.space): () {
+            if (!_searchFocus.hasFocus) {
+              services.audio.togglePlayPause();
+            }
+          },
+          const SingleActivator(LogicalKeyboardKey.arrowRight): () {
+            if (!_searchFocus.hasFocus) {
+              final cur = services.audio.progress.value.position;
+              services.audio.seek(cur + const Duration(seconds: 5));
+            }
+          },
+          const SingleActivator(LogicalKeyboardKey.arrowLeft): () {
+            if (!_searchFocus.hasFocus) {
+              final cur = services.audio.progress.value.position;
+              services.audio.seek(cur - const Duration(seconds: 5));
+            }
+          },
+          const SingleActivator(LogicalKeyboardKey.arrowUp): () {
+            if (!_searchFocus.hasFocus) {
+              services.audio.setVolume(services.audio.volume.value + 0.05);
+            }
+          },
+          const SingleActivator(LogicalKeyboardKey.arrowDown): () {
+            if (!_searchFocus.hasFocus) {
+              services.audio.setVolume(services.audio.volume.value - 0.05);
+            }
+          },
+        },
+        child: Focus(
+          autofocus: true,
+          child: Scaffold(
+            backgroundColor: p.bg,
+            body: state.desktopRoute == DesktopRoute.nowPlaying
+                ? body
+                : Column(
+                    children: [
+                      Expanded(
+                        child: Row(
+                          children: [
+                            // Left Sidebar (220px fixed)
+                            Container(
+                              width: 220,
+                              decoration: BoxDecoration(
+                                color: p.shell,
+                                border: Border(right: BorderSide(color: p.border, width: 1)),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Padding(
+                                    padding: const EdgeInsets.fromLTRB(18, 16, 18, 14),
+                                    child: Row(
+                                      children: [
+                                        Container(
+                                          width: 36,
+                                          height: 36,
+                                          decoration: BoxDecoration(
+                                            color: p.surface,
+                                            borderRadius: BorderRadius.circular(8),
+                                            border: Border.all(color: p.border, width: 1),
+                                          ),
+                                          alignment: Alignment.center,
+                                          child: SonaLogoMark(size: 20, color: p.textPrimary),
+                                        ),
+                                        const SizedBox(width: 10),
+                                        Text(
+                                          'Sona',
+                                          style: TextStyle(
+                                            fontSize: 17,
+                                            fontWeight: FontWeight.w600,
+                                            color: p.textPrimary,
+                                            letterSpacing: -0.3,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  _NavItem(
+                                    icon: Icons.home_outlined,
+                                    label: 'Главная',
+                                    active: state.desktopRoute == DesktopRoute.home,
+                                    onTap: () => controller.navigateDesktop(DesktopRoute.home),
+                                  ),
+                                  _NavItem(
+                                    icon: Icons.search,
+                                    label: 'Поиск',
+                                    active: state.desktopRoute == DesktopRoute.search,
+                                    onTap: () => controller.navigateDesktop(DesktopRoute.search),
+                                  ),
+                                  _NavItem(
+                                    icon: Icons.library_music_outlined,
+                                    label: 'Медиатека',
+                                    active: state.desktopRoute == DesktopRoute.library,
+                                    onTap: () => controller.navigateDesktop(DesktopRoute.library),
+                                  ),
+                                  _NavItem(
+                                    icon: Icons.offline_pin_outlined,
+                                    label: 'Оффлайн',
+                                    active: state.desktopRoute == DesktopRoute.offline,
+                                    onTap: () => controller.navigateDesktop(DesktopRoute.offline),
+                                  ),
+                                  _NavItem(
+                                    icon: Icons.folder_outlined,
+                                    label: 'Локальные папки',
+                                    active: state.desktopRoute == DesktopRoute.folders,
+                                    onTap: () => controller.navigateDesktop(DesktopRoute.folders),
+                                  ),
+                                  Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                                    child: Divider(color: p.border, height: 1),
+                                  ),
+                                  Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+                                    child: Row(
+                                      children: [
+                                        Text(
+                                          'ПЛЕЙЛИСТЫ',
+                                          style: TextStyle(
+                                            fontSize: 10,
+                                            fontWeight: FontWeight.w600,
+                                            color: p.textSecondary,
+                                            letterSpacing: 0.7,
+                                          ),
+                                        ),
+                                        const Spacer(),
+                                        InkWell(
+                                          onTap: _showCreatePlaylistDialog,
+                                          borderRadius: BorderRadius.circular(4),
+                                          child: Icon(Icons.add, size: 16, color: p.textSecondary),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  Expanded(
+                                    child: ListView.builder(
+                                      itemCount: state.playlists.length,
+                                      padding: const EdgeInsets.symmetric(vertical: 4),
+                                      itemBuilder: (ctx, i) {
+                                        final pl = state.playlists[i];
+                                        return Padding(
+                                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+                                          child: Text(
+                                            pl.name,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(fontSize: 13, color: p.textSecondary),
+                                          ),
+                                        );
+                                      },
+                                    ),
+                                  ),
+                                  Divider(color: p.border, height: 1),
+                                  _NavItem(
+                                    icon: Icons.settings_outlined,
+                                    label: 'Настройки',
+                                    active: state.desktopRoute == DesktopRoute.settings,
+                                    onTap: () => controller.navigateDesktop(DesktopRoute.settings),
+                                  ),
+                                  InkWell(
+                                    onTap: () => controller.navigateDesktop(DesktopRoute.settings),
+                                    child: Padding(
+                                      padding: const EdgeInsets.fromLTRB(16, 10, 14, 14),
+                                      child: Row(
+                                        children: [
+                                          CircleAvatar(
+                                            radius: 13,
+                                            backgroundColor: p.surfaceHover,
+                                            child: Text(
+                                              (state.sync.displayName?.isNotEmpty == true
+                                                      ? state.sync.displayName![0]
+                                                      : 'S')
+                                                  .toUpperCase(),
+                                              style: TextStyle(
+                                                fontSize: 11,
+                                                fontWeight: FontWeight.w600,
+                                                color: p.textPrimary,
+                                              ),
+                                            ),
+                                          ),
+                                          const SizedBox(width: 9),
+                                          Expanded(
+                                            child: Column(
+                                              crossAxisAlignment: CrossAxisAlignment.start,
+                                              children: [
+                                                Text(
+                                                  state.sync.displayName ?? 'Локальный профиль',
+                                                  maxLines: 1,
+                                                  overflow: TextOverflow.ellipsis,
+                                                  style: TextStyle(
+                                                    fontSize: 12,
+                                                    fontWeight: FontWeight.w500,
+                                                    color: p.textPrimary,
+                                                  ),
+                                                ),
+                                                const SizedBox(height: 1),
+                                                StatusDotBadge(
+                                                  label: state.sync.isAuthenticated
+                                                      ? 'Синхронизировано'
+                                                      : 'Оффлайн-профиль',
+                                                  isActive: state.sync.isAuthenticated && !state.offlineMode,
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            // Main area (Top bar + Route body)
+                            Expanded(
+                              child: Column(
+                                children: [
+                                  Container(
+                                    height: 54,
+                                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                                    decoration: BoxDecoration(
+                                      color: p.bg,
+                                      border: Border(bottom: BorderSide(color: p.border, width: 1)),
+                                    ),
+                                    child: Row(
+                                      children: [
+                                        IconButton(
+                                          onPressed: state.canGoBack ? controller.goBackDesktop : null,
+                                          icon: const Icon(Icons.chevron_left, size: 20),
+                                          visualDensity: VisualDensity.compact,
+                                          tooltip: 'Назад',
+                                        ),
+                                        IconButton(
+                                          onPressed: state.canGoForward ? controller.goForwardDesktop : null,
+                                          icon: const Icon(Icons.chevron_right, size: 20),
+                                          visualDensity: VisualDensity.compact,
+                                          tooltip: 'Вперёд',
+                                        ),
+                                        const SizedBox(width: 12),
+                                        Expanded(
+                                          child: ConstrainedBox(
+                                            constraints: const BoxConstraints(maxWidth: 440),
+                                            child: TextField(
+                                              controller: _searchCtrl,
+                                              focusNode: _searchFocus,
+                                              style: TextStyle(fontSize: 13, color: p.textPrimary),
+                                              decoration: InputDecoration(
+                                                prefixIcon: Icon(Icons.search, size: 16, color: p.textSecondary),
+                                                hintText: 'Поиск треков, альбомов, исполнителей...',
+                                                suffixIcon: Padding(
+                                                  padding: const EdgeInsets.only(right: 8),
+                                                  child: Center(
+                                                    widthFactor: 1,
+                                                    child: Container(
+                                                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                                      decoration: BoxDecoration(
+                                                        color: p.surfaceHover,
+                                                        borderRadius: BorderRadius.circular(4),
+                                                        border: Border.all(color: p.border, width: 1),
+                                                      ),
+                                                      child: Text(
+                                                        'Ctrl+K',
+                                                        style: TextStyle(fontSize: 10, color: p.textSecondary),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                              onSubmitted: (q) {
+                                                controller.navigateDesktop(DesktopRoute.search);
+                                                controller.search(q);
+                                              },
+                                            ),
+                                          ),
+                                        ),
+                                        const Spacer(),
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                                          decoration: BoxDecoration(
+                                            color: p.surface,
+                                            borderRadius: BorderRadius.circular(8),
+                                            border: Border.all(color: p.border, width: 1),
+                                          ),
+                                          child: Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Text(
+                                                'Оффлайн-режим',
+                                                style: TextStyle(fontSize: 12, color: p.textPrimary),
+                                              ),
+                                              const SizedBox(width: 8),
+                                              Transform.scale(
+                                                scale: 0.78,
+                                                child: Switch(
+                                                  value: state.offlineMode,
+                                                  onChanged: controller.setOfflineMode,
+                                                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  Expanded(child: body),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      // Fixed bottom player bar
+                      _DesktopPlayerBar(
+                        onOpenNowPlaying: () => controller.navigateDesktop(DesktopRoute.nowPlaying),
+                        onOpenEq: _showEqDialog,
+                        onToggleFavorite: (t) => controller.toggleFavorite(t),
+                      ),
+                    ],
+                  ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _NavItem extends StatelessWidget {
+  const _NavItem({
+    required this.icon,
+    required this.label,
+    required this.active,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final bool active;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 1),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(6),
+        child: Container(
+          height: 36,
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          decoration: BoxDecoration(
+            color: active ? p.surfaceHover : Colors.transparent,
+            borderRadius: BorderRadius.circular(6),
+          ),
+          child: Row(
+            children: [
+              Icon(icon, size: 17, color: active ? p.accent : p.textSecondary),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: active ? FontWeight.w500 : FontWeight.w400,
+                    color: active ? p.textPrimary : p.textSecondary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _DesktopPlayerBar extends ConsumerWidget {
+  const _DesktopPlayerBar({
+    required this.onOpenNowPlaying,
+    required this.onOpenEq,
+    required this.onToggleFavorite,
+  });
+
+  final VoidCallback onOpenNowPlaying;
+  final VoidCallback onOpenEq;
+  final ValueChanged<SonaTrack> onToggleFavorite;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final audio = ref.read(sonaServicesProvider).audio;
+    final p = context.palette;
+
+    return Container(
+      height: 76,
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      decoration: BoxDecoration(
+        color: p.shell,
+        border: Border(top: BorderSide(color: p.border, width: 1)),
+      ),
+      child: Row(
+        children: [
+          // Left: Track info
+          SizedBox(
+            width: 260,
+            child: ValueListenableBuilder<SonaTrack?>(
+              valueListenable: audio.currentTrack,
+              builder: (ctx, track, _) {
+                if (track == null) {
+                  return Text(
+                    'Ничего не играет',
+                    style: TextStyle(fontSize: 12, color: p.textSecondary),
+                  );
+                }
+                return InkWell(
+                  onTap: onOpenNowPlaying,
+                  borderRadius: BorderRadius.circular(6),
+                  child: Row(
+                    children: [
+                      SonaArtwork(url: track.artworkUrl, size: 46, borderRadius: 6),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              track.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w500,
+                                color: p.textPrimary,
+                              ),
+                            ),
+                            Text(
+                              track.artist,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontSize: 11, color: p.textSecondary),
+                            ),
+                          ],
+                        ),
+                      ),
+                      IconButton(
+                        onPressed: () => onToggleFavorite(track),
+                        icon: Icon(
+                          track.isFavorite ? Icons.favorite : Icons.favorite_border,
+                          size: 16,
+                          color: track.isFavorite ? p.accent : p.textSecondary,
+                        ),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+          ),
+          // Center: Transport & thin progress bar
+          Expanded(
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    ValueListenableBuilder<bool>(
+                      valueListenable: audio.shuffle,
+                      builder: (_, sh, _) => IconButton(
+                        onPressed: audio.toggleShuffle,
+                        icon: Icon(Icons.shuffle, size: 16, color: sh ? p.accent : p.textSecondary),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                    ),
+                    IconButton(
+                      onPressed: audio.previous,
+                      icon: Icon(Icons.skip_previous, size: 20, color: p.textPrimary),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    ValueListenableBuilder<bool>(
+                      valueListenable: audio.isPlaying,
+                      builder: (_, playing, _) => InkWell(
+                        onTap: audio.togglePlayPause,
+                        borderRadius: BorderRadius.circular(18),
+                        child: Container(
+                          width: 34,
+                          height: 34,
+                          decoration: BoxDecoration(
+                            color: p.textPrimary,
+                            shape: BoxShape.circle,
+                          ),
+                          child: Icon(
+                            playing ? Icons.pause : Icons.play_arrow,
+                            size: 20,
+                            color: p.bg,
+                          ),
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      onPressed: audio.next,
+                      icon: Icon(Icons.skip_next, size: 20, color: p.textPrimary),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    ValueListenableBuilder<SonaRepeatMode>(
+                      valueListenable: audio.repeatMode,
+                      builder: (_, rep, _) => IconButton(
+                        onPressed: audio.cycleRepeatMode,
+                        icon: Icon(
+                          rep == SonaRepeatMode.one ? Icons.repeat_one : Icons.repeat,
+                          size: 16,
+                          color: rep != SonaRepeatMode.off ? p.accent : p.textSecondary,
+                        ),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                    ),
+                  ],
+                ),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 460),
+                  child: ValueListenableBuilder<PlaybackProgress>(
+                    valueListenable: audio.progress,
+                    builder: (_, prog, _) {
+                      String fmt(Duration d) =>
+                          '${d.inMinutes}:${(d.inSeconds % 60).toString().padLeft(2, '0')}';
+                      return Row(
+                        children: [
+                          SizedBox(
+                            width: 34,
+                            child: Text(
+                              fmt(prog.position),
+                              textAlign: TextAlign.right,
+                              style: TextStyle(fontSize: 10, color: p.textSecondary),
+                            ),
+                          ),
+                          Expanded(
+                            child: Slider(
+                              min: 0,
+                              max: 1,
+                              value: prog.ratio,
+                              onChanged: (r) {
+                                final ms = (prog.duration.inMilliseconds * r).round();
+                                audio.seek(Duration(milliseconds: ms));
+                              },
+                            ),
+                          ),
+                          SizedBox(
+                            width: 34,
+                            child: Text(
+                              fmt(prog.duration),
+                              style: TextStyle(fontSize: 10, color: p.textSecondary),
+                            ),
+                          ),
+                        ],
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+          // Right: Format badge, Lyrics, EQ, Queue, Output device, Volume
+          SizedBox(
+            width: 320,
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                ValueListenableBuilder<SonaTrack?>(
+                  valueListenable: audio.currentTrack,
+                  builder: (_, track, _) => track != null
+                      ? FormatBadge(label: track.formatBadge)
+                      : const SizedBox.shrink(),
+                ),
+                const SizedBox(width: 6),
+                IconButton(
+                  onPressed: onOpenNowPlaying,
+                  icon: Icon(Icons.lyrics_outlined, size: 17, color: p.textSecondary),
+                  tooltip: 'Текст и сейчас играет',
+                  visualDensity: VisualDensity.compact,
+                ),
+                IconButton(
+                  onPressed: onOpenEq,
+                  icon: Icon(Icons.equalizer, size: 17, color: p.textSecondary),
+                  tooltip: 'Эквалайзер',
+                  visualDensity: VisualDensity.compact,
+                ),
+                IconButton(
+                  onPressed: onOpenNowPlaying,
+                  icon: Icon(Icons.queue_music, size: 17, color: p.textSecondary),
+                  tooltip: 'Очередь',
+                  visualDensity: VisualDensity.compact,
+                ),
+                ValueListenableBuilder<List<String>>(
+                  valueListenable: audio.audioDevices,
+                  builder: (_, devices, _) => PopupMenuButton<String>(
+                    tooltip: 'Выбор аудиовывода',
+                    icon: Icon(Icons.speaker_outlined, size: 17, color: p.textSecondary),
+                    onSelected: audio.setAudioDevice,
+                    itemBuilder: (_) => devices
+                        .map((d) => PopupMenuItem<String>(value: d, child: Text(d)))
+                        .toList(),
+                  ),
+                ),
+                SizedBox(
+                  width: 78,
+                  child: ValueListenableBuilder<double>(
+                    valueListenable: audio.volume,
+                    builder: (_, vol, _) => Slider(
+                      min: 0,
+                      max: 1,
+                      value: vol,
+                      onChanged: audio.setVolume,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
