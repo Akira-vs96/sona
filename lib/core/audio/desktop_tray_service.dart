@@ -94,6 +94,7 @@ class DesktopTrayService with WindowListener, TrayListener {
     try {
       await windowManager.setPreventClose(false);
       await trayManager.destroy();
+      await engine.flushPersistence();
       await engine.dispose();
     } finally {
       exit(0);

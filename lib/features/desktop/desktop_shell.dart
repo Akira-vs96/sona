@@ -7,12 +7,14 @@ import 'package:sona/core/theme/sona_theme.dart';
 import 'package:sona/features/desktop/desktop_home_screen.dart';
 import 'package:sona/features/desktop/desktop_library_screen.dart';
 import 'package:sona/features/desktop/desktop_now_playing_screen.dart';
+import 'package:sona/features/desktop/desktop_playlist_screen.dart';
 import 'package:sona/features/desktop/desktop_search_screen.dart';
 import 'package:sona/features/desktop/desktop_settings_screen.dart';
 import 'package:sona/shared/widgets/eq_panel.dart';
 import 'package:sona/shared/widgets/lifecycle_ticker_gate.dart';
 import 'package:sona/shared/widgets/sona_artwork.dart';
 import 'package:sona/shared/widgets/sona_logo.dart';
+import 'package:sona/shared/widgets/sona_toast.dart';
 import 'package:sona/shared/widgets/studio_badges.dart';
 
 class DesktopShell extends ConsumerStatefulWidget {
@@ -95,6 +97,8 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
       DesktopRoute.folders => const DesktopLibraryScreen(initialTab: 2),
       DesktopRoute.settings => const DesktopSettingsScreen(),
       DesktopRoute.nowPlaying => const DesktopNowPlayingScreen(),
+      DesktopRoute.playlist => const DesktopPlaylistScreen(),
+      DesktopRoute.album => const DesktopLibraryScreen(initialTab: 0),
     };
 
     return LifecycleTickerGate(
@@ -134,9 +138,11 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
           autofocus: true,
           child: Scaffold(
             backgroundColor: p.bg,
-            body: state.desktopRoute == DesktopRoute.nowPlaying
-                ? body
-                : Column(
+            body: Stack(
+              children: [
+                state.desktopRoute == DesktopRoute.nowPlaying
+                    ? body
+                    : Column(
                     children: [
                       Expanded(
                         child: Row(
@@ -241,13 +247,43 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
                                       padding: const EdgeInsets.symmetric(vertical: 4),
                                       itemBuilder: (ctx, i) {
                                         final pl = state.playlists[i];
+                                        final active = state.desktopRoute == DesktopRoute.playlist &&
+                                            state.selectedPlaylistId == pl.id;
                                         return Padding(
-                                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-                                          child: Text(
-                                            pl.name,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: TextStyle(fontSize: 13, color: p.textSecondary),
+                                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 1),
+                                          child: InkWell(
+                                            onTap: () => controller.openPlaylist(pl.id),
+                                            borderRadius: BorderRadius.circular(6),
+                                            child: Container(
+                                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                              decoration: BoxDecoration(
+                                                color: active ? p.surfaceHover : Colors.transparent,
+                                                borderRadius: BorderRadius.circular(6),
+                                              ),
+                                              child: Row(
+                                                children: [
+                                                  Icon(Icons.queue_music,
+                                                      size: 14, color: active ? p.accent : p.textSecondary),
+                                                  const SizedBox(width: 8),
+                                                  Expanded(
+                                                    child: Text(
+                                                      pl.name,
+                                                      maxLines: 1,
+                                                      overflow: TextOverflow.ellipsis,
+                                                      style: TextStyle(
+                                                        fontSize: 13,
+                                                        fontWeight: active ? FontWeight.w500 : FontWeight.w400,
+                                                        color: active ? p.textPrimary : p.textSecondary,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  Text(
+                                                    '${pl.trackCount}',
+                                                    style: TextStyle(fontSize: 11, color: p.textSecondary),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
                                           ),
                                         );
                                       },
@@ -420,6 +456,9 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
                       ),
                     ],
                   ),
+                const SonaToastOverlay(),
+              ],
+            ),
           ),
         ),
       ),

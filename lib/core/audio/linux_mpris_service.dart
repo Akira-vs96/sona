@@ -35,13 +35,16 @@ class LinuxMprisService {
       _object = obj;
       await client.registerObject(obj);
       await client.requestName('org.mpris.MediaPlayer2.sona');
-      engine.onMetadataChanged = () => _object?.emitMetadataChanged();
+      engine.addMetadataListener(_onMetadataChanged);
     } catch (e) {
       debugPrint('MPRIS init warning: $e');
     }
   }
 
+  void _onMetadataChanged() => _object?.emitMetadataChanged();
+
   Future<void> dispose() async {
+    engine.removeMetadataListener(_onMetadataChanged);
     if (_client != null) {
       try {
         await _client!.close();
@@ -285,8 +288,7 @@ class _SonaMprisObject extends DBusObject {
         return DBusMethodSuccessResponse();
       }
       if (name == 'Shuffle' && value is DBusBoolean) {
-        engine.shuffle.value = value.value;
-        emitMetadataChanged();
+        engine.setShuffle(value.value);
         return DBusMethodSuccessResponse();
       }
     }

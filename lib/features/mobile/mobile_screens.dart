@@ -7,6 +7,7 @@ import 'package:sona/core/theme/sona_theme.dart';
 import 'package:sona/shared/widgets/eq_panel.dart';
 import 'package:sona/shared/widgets/sona_artwork.dart';
 import 'package:sona/shared/widgets/studio_badges.dart';
+import 'package:sona/shared/widgets/track_context_menu.dart';
 
 class MobileHomeScreen extends ConsumerWidget {
   const MobileHomeScreen({super.key});
@@ -91,7 +92,13 @@ class MobileHomeScreen extends ConsumerWidget {
               leading: SonaArtwork(url: t.artworkUrl, size: 42, borderRadius: 6),
               title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
               subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
-              trailing: FormatBadge(label: t.format),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  FormatBadge(label: t.format),
+                  TrackMoreButton(track: t),
+                ],
+              ),
             )),
       ],
     );
@@ -166,13 +173,19 @@ class _MobileSearchScreenState extends ConsumerState<MobileSearchScreen> {
                   leading: SonaArtwork(url: t.artworkUrl, size: 42, borderRadius: 6),
                   title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
                   subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
-                  trailing: IconButton(
-                    icon: Icon(
-                      t.isOfflineAvailable ? Icons.check_circle : Icons.download_outlined,
-                      size: 18,
-                      color: t.isOfflineAvailable ? p.statusGreen : p.textSecondary,
-                    ),
-                    onPressed: () => controller.downloadTrack(t),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        icon: Icon(
+                          t.isOfflineAvailable ? Icons.check_circle : Icons.download_outlined,
+                          size: 18,
+                          color: t.isOfflineAvailable ? p.statusGreen : p.textSecondary,
+                        ),
+                        onPressed: () => controller.downloadTrack(t),
+                      ),
+                      TrackMoreButton(track: t),
+                    ],
                   ),
                 );
               },
@@ -236,17 +249,71 @@ class _MobileLibraryScreenState extends ConsumerState<MobileLibraryScreen> {
           const SizedBox(height: 12),
           Expanded(
             child: switch (_tab) {
-              0 => ListView.builder(
-                  itemCount: state.playlists.length,
-                  itemBuilder: (_, i) {
-                    final pl = state.playlists[i];
-                    return ListTile(
-                      contentPadding: EdgeInsets.zero,
-                      leading: Icon(Icons.queue_music, color: p.accent),
-                      title: Text(pl.name),
-                      subtitle: Text('${pl.trackCount} треков'),
-                    );
-                  },
+              0 => Column(
+                  children: [
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: OutlinedButton.icon(
+                        onPressed: () async {
+                          final ctrl = TextEditingController();
+                          final name = await showDialog<String>(
+                            context: context,
+                            builder: (ctx) => AlertDialog(
+                              title: const Text('Новый плейлист', style: TextStyle(fontSize: 15)),
+                              content: TextField(
+                                controller: ctrl,
+                                autofocus: true,
+                                decoration: const InputDecoration(hintText: 'Название плейлиста'),
+                                onSubmitted: (v) => Navigator.pop(ctx, v),
+                              ),
+                              actions: [
+                                TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Отмена')),
+                                FilledButton(
+                                  style: FilledButton.styleFrom(backgroundColor: ctx.palette.accent),
+                                  onPressed: () => Navigator.pop(ctx, ctrl.text),
+                                  child: const Text('Создать'),
+                                ),
+                              ],
+                            ),
+                          );
+                          ctrl.dispose();
+                          if (name != null && name.trim().isNotEmpty) {
+                            await controller.createPlaylist(name.trim());
+                          }
+                        },
+                        icon: const Icon(Icons.add, size: 16),
+                        label: const Text('Новый плейлист'),
+                      ),
+                    ),
+                    Expanded(
+                      child: state.playlists.isEmpty
+                          ? Center(
+                              child: Text('Плейлистов пока нет',
+                                  style: TextStyle(fontSize: 13, color: p.textSecondary)),
+                            )
+                          : ListView.builder(
+                              itemCount: state.playlists.length,
+                              itemBuilder: (_, i) {
+                                final pl = state.playlists[i];
+                                return ListTile(
+                                  contentPadding: EdgeInsets.zero,
+                                  leading: Icon(Icons.queue_music, color: p.accent),
+                                  title: Text(pl.name),
+                                  subtitle: Text('${pl.trackCount} треков'),
+                                  trailing: const Icon(Icons.chevron_right, size: 18),
+                                  onTap: () {
+                                    controller.openPlaylist(pl.id, navigateDesktopRoute: false);
+                                    Navigator.of(context).push(
+                                      MaterialPageRoute<void>(
+                                        builder: (_) => MobilePlaylistDetailScreen(playlistId: pl.id),
+                                      ),
+                                    );
+                                  },
+                                );
+                              },
+                            ),
+                    ),
+                  ],
                 ),
               2 => Column(
                   children: [
@@ -287,7 +354,13 @@ class _MobileLibraryScreenState extends ConsumerState<MobileLibraryScreen> {
                       leading: SonaArtwork(url: t.artworkUrl, size: 42, borderRadius: 6),
                       title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
                       subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
-                      trailing: const StatusDotBadge(label: 'Оффлайн'),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const StatusDotBadge(label: 'Оффлайн'),
+                          TrackMoreButton(track: t),
+                        ],
+                      ),
                     );
                   },
                 ),
@@ -295,6 +368,109 @@ class _MobileLibraryScreenState extends ConsumerState<MobileLibraryScreen> {
           ),
         ],
       ),
+    );
+  }
+}
+
+class MobilePlaylistDetailScreen extends ConsumerWidget {
+  const MobilePlaylistDetailScreen({super.key, required this.playlistId});
+
+  final String playlistId;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final state = ref.watch(sonaControllerProvider);
+    final controller = ref.read(sonaControllerProvider.notifier);
+    final p = context.palette;
+    final pl = state.playlists.where((x) => x.id == playlistId).firstOrNull;
+    final tracks = state.selectedPlaylistId == playlistId ? state.selectedPlaylistTracks : const <SonaTrack>[];
+
+    return Scaffold(
+      backgroundColor: p.bg,
+      appBar: AppBar(
+        backgroundColor: p.shell,
+        elevation: 0,
+        title: Text(pl?.name ?? 'Плейлист', style: const TextStyle(fontSize: 16)),
+        actions: [
+          if (pl != null) ...[
+            IconButton(
+              tooltip: 'Скачать плейлист',
+              icon: const Icon(Icons.download_outlined, size: 20),
+              onPressed: tracks.isEmpty ? null : () => controller.downloadPlaylist(pl.id),
+            ),
+            IconButton(
+              tooltip: 'Переименовать',
+              icon: const Icon(Icons.edit_outlined, size: 20),
+              onPressed: () async {
+                final ctrl = TextEditingController(text: pl.name);
+                final next = await showDialog<String>(
+                  context: context,
+                  builder: (ctx) => AlertDialog(
+                    title: const Text('Переименовать', style: TextStyle(fontSize: 15)),
+                    content: TextField(controller: ctrl, autofocus: true),
+                    actions: [
+                      TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Отмена')),
+                      FilledButton(
+                        style: FilledButton.styleFrom(backgroundColor: ctx.palette.accent),
+                        onPressed: () => Navigator.pop(ctx, ctrl.text),
+                        child: const Text('Сохранить'),
+                      ),
+                    ],
+                  ),
+                );
+                ctrl.dispose();
+                if (next != null && next.trim().isNotEmpty) {
+                  await controller.renamePlaylist(pl.id, next.trim());
+                }
+              },
+            ),
+            IconButton(
+              tooltip: 'Удалить плейлист',
+              icon: Icon(Icons.delete_outline, size: 20, color: p.danger),
+              onPressed: () async {
+                final ok = await showDialog<bool>(
+                  context: context,
+                  builder: (ctx) => AlertDialog(
+                    title: const Text('Удалить плейлист?', style: TextStyle(fontSize: 15)),
+                    content: Text('«${pl.name}» будет удалён.'),
+                    actions: [
+                      TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Отмена')),
+                      FilledButton(
+                        style: FilledButton.styleFrom(backgroundColor: ctx.palette.danger),
+                        onPressed: () => Navigator.pop(ctx, true),
+                        child: const Text('Удалить'),
+                      ),
+                    ],
+                  ),
+                );
+                if (ok == true) {
+                  await controller.deletePlaylist(pl.id);
+                  if (context.mounted) Navigator.pop(context);
+                }
+              },
+            ),
+          ],
+        ],
+      ),
+      body: tracks.isEmpty
+          ? Center(
+              child: Text('Плейлист пуст', style: TextStyle(fontSize: 13, color: p.textSecondary)),
+            )
+          : ListView.builder(
+              padding: const EdgeInsets.all(12),
+              itemCount: tracks.length,
+              itemBuilder: (_, i) {
+                final t = tracks[i];
+                return ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  onTap: () => controller.playTrack(t, queue: tracks),
+                  leading: SonaArtwork(url: t.artworkUrl, size: 42, borderRadius: 6),
+                  title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  trailing: TrackMoreButton(track: t, playlistId: playlistId),
+                );
+              },
+            ),
     );
   }
 }

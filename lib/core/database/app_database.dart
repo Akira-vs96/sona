@@ -368,16 +368,81 @@ class SonaDatabase {
   }
 
   Future<void> addTracksToPlaylist(String playlistId, List<String> trackIds) async {
+    if (trackIds.isEmpty) return;
     final now = DateTime.now().millisecondsSinceEpoch;
     await _db.transaction(() async {
-      for (var i = 0; i < trackIds.length; i++) {
+      final maxRow = await _db.customSelect(
+        'SELECT COALESCE(MAX(position), -1) AS max_pos FROM playlist_tracks WHERE playlist_id = ? AND deleted_at IS NULL',
+        variables: [Variable.withString(playlistId)],
+      ).getSingle();
+      var nextPos = maxRow.read<int>('max_pos') + 1;
+      for (final trackId in trackIds) {
         await _db.customStatement(
           '''
           INSERT INTO playlist_tracks (playlist_id, track_id, position, updated_at, deleted_at)
           VALUES (?, ?, ?, ?, NULL)
-          ON CONFLICT(playlist_id, track_id) DO UPDATE SET position = excluded.position, updated_at = excluded.updated_at, deleted_at = NULL
+          ON CONFLICT(playlist_id, track_id) DO UPDATE SET
+            position = CASE WHEN playlist_tracks.deleted_at IS NULL THEN playlist_tracks.position ELSE excluded.position END,
+            updated_at = excluded.updated_at,
+            deleted_at = NULL
           ''',
-          [playlistId, trackIds[i], i, now],
+          [playlistId, trackId, nextPos, now],
+        );
+        nextPos++;
+      }
+      await _db.customStatement(
+        'UPDATE playlists SET updated_at = ? WHERE id = ?',
+        [now, playlistId],
+      );
+    });
+  }
+
+  Future<void> renamePlaylist(String playlistId, String newName) async {
+    final trimmed = newName.trim();
+    if (trimmed.isEmpty) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _db.customStatement(
+      'UPDATE playlists SET name = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL',
+      [trimmed, now, playlistId],
+    );
+  }
+
+  Future<void> deletePlaylist(String playlistId) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _db.transaction(() async {
+      await _db.customStatement(
+        'UPDATE playlists SET deleted_at = ?, updated_at = ? WHERE id = ?',
+        [now, now, playlistId],
+      );
+      await _db.customStatement(
+        'UPDATE playlist_tracks SET deleted_at = ?, updated_at = ? WHERE playlist_id = ? AND deleted_at IS NULL',
+        [now, now, playlistId],
+      );
+    });
+  }
+
+  Future<void> removeTrackFromPlaylist(String playlistId, String trackId) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _db.transaction(() async {
+      await _db.customStatement(
+        'UPDATE playlist_tracks SET deleted_at = ?, updated_at = ? WHERE playlist_id = ? AND track_id = ?',
+        [now, now, playlistId, trackId],
+      );
+      await _db.customStatement(
+        'UPDATE playlists SET updated_at = ? WHERE id = ?',
+        [now, playlistId],
+      );
+    });
+  }
+
+  Future<void> softDeleteTracks(List<String> trackIds) async {
+    if (trackIds.isEmpty) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _db.transaction(() async {
+      for (final id in trackIds) {
+        await _db.customStatement(
+          'UPDATE tracks SET deleted_at = ?, updated_at = ? WHERE id = ?',
+          [now, now, id],
         );
       }
     });
@@ -422,8 +487,44 @@ class SonaDatabase {
     );
   }
 
-  Future<void> removeLocalFolder(String path) async {
-    await _db.customStatement('DELETE FROM local_folders WHERE path = ?', [path]);
+  Future<int> removeLocalFolder(String path) async {
+    var cleanPath = path.trim();
+    final sep = Platform.pathSeparator;
+    while (cleanPath.length > 1 && cleanPath.endsWith(sep)) {
+      cleanPath = cleanPath.substring(0, cleanPath.length - 1);
+    }
+    final prefix = cleanPath.endsWith(sep) ? cleanPath : '$cleanPath$sep';
+    final now = DateTime.now().millisecondsSinceEpoch;
+    return _db.transaction(() async {
+      final res = await _db.customSelect(
+        '''
+        SELECT COUNT(*) AS cnt FROM tracks
+        WHERE source_type = 'local' AND deleted_at IS NULL
+          AND (local_path = ? OR substr(local_path, 1, ?) = ?)
+        ''',
+        variables: [
+          Variable.withString(cleanPath),
+          Variable.withInt(prefix.length),
+          Variable.withString(prefix),
+        ],
+      ).getSingle();
+      final count = res.read<int>('cnt');
+
+      await _db.customStatement(
+        '''
+        UPDATE tracks
+        SET deleted_at = ?, updated_at = ?
+        WHERE source_type = 'local' AND deleted_at IS NULL
+          AND (local_path = ? OR substr(local_path, 1, ?) = ?)
+        ''',
+        [now, now, cleanPath, prefix.length, prefix],
+      );
+      await _db.customStatement('DELETE FROM local_folders WHERE path = ?', [path]);
+      if (cleanPath != path) {
+        await _db.customStatement('DELETE FROM local_folders WHERE path = ?', [cleanPath]);
+      }
+      return count;
+    });
   }
 
   // Lyrics cache
@@ -473,6 +574,23 @@ class SonaDatabase {
       ''',
       [key, value, now],
     );
+  }
+
+  Future<void> setSettingsBatch(Map<String, String> entries) async {
+    if (entries.isEmpty) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _db.transaction(() async {
+      for (final e in entries.entries) {
+        await _db.customStatement(
+          '''
+          INSERT INTO kv_settings (key, value, updated_at)
+          VALUES (?, ?, ?)
+          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+          ''',
+          [e.key, e.value, now],
+        );
+      }
+    });
   }
 
   Future<Map<String, String>> getAllSettings() async {

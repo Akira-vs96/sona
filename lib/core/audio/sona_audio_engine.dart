@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:media_kit/media_kit.dart';
@@ -32,7 +34,9 @@ class SonaAudioEngine {
     required this.musicSource,
     required this.lifecycle,
     bool enableNativePlayer = true,
-  }) : _enableNativePlayer = enableNativePlayer {
+    Random? random,
+  })  : _enableNativePlayer = enableNativePlayer,
+        _rng = random ?? Random() {
     lifecycle.isUiActive.addListener(_onUiActiveChanged);
     if (_enableNativePlayer) {
       _initPlayer();
@@ -42,12 +46,21 @@ class SonaAudioEngine {
   final MusicSource musicSource;
   final SonaLifecycleController lifecycle;
   final bool _enableNativePlayer;
+  final Random _rng;
 
   Player? _player;
   final List<StreamSubscription<dynamic>> _subs = [];
   Timer? _progressTimer;
   Timer? _sleepTimer;
   Timer? _crossfadeTimer;
+  Timer? _persistDebounceTimer;
+  final Map<String, String> _pendingPersist = {};
+  DateTime _lastPositionPersistAt = DateTime.fromMillisecondsSinceEpoch(0);
+  bool _isRestoring = false;
+  bool _hasOpenedCurrentInPlayer = false;
+  String? _desiredDevice;
+  List<SonaTrack> _originalQueue = const [];
+  final List<VoidCallback> _metadataListeners = [];
 
   // Exposed reactive state — fine-grained ValueNotifiers to prevent whole-screen rebuilds
   final ValueNotifier<SonaTrack?> currentTrack = ValueNotifier(null);
@@ -63,6 +76,7 @@ class SonaAudioEngine {
   final ValueNotifier<String> selectedDevice = ValueNotifier('Auto (Default)');
   final ValueNotifier<List<double>> eqGainsDb = ValueNotifier(List<double>.filled(10, 0.0));
   final ValueNotifier<double> preampDb = ValueNotifier(0.0);
+  final ValueNotifier<String> activeEqPreset = ValueNotifier('Flat');
   final ValueNotifier<bool> replayGainEnabled = ValueNotifier(true);
   final ValueNotifier<bool> gaplessEnabled = ValueNotifier(true);
   final ValueNotifier<double> crossfadeSeconds = ValueNotifier(0.0);
@@ -74,6 +88,218 @@ class SonaAudioEngine {
 
   VoidCallback? onTrackStarted;
   VoidCallback? onMetadataChanged;
+  void Function(String message)? onPlaybackError;
+  Future<void> Function(Map<String, String> batch)? onPersistSettings;
+
+  void addMetadataListener(VoidCallback listener) {
+    if (!_metadataListeners.contains(listener)) {
+      _metadataListeners.add(listener);
+    }
+  }
+
+  void removeMetadataListener(VoidCallback listener) {
+    _metadataListeners.remove(listener);
+  }
+
+  void _notifyMetadataChanged() {
+    onMetadataChanged?.call();
+    for (final l in List<VoidCallback>.from(_metadataListeners)) {
+      l();
+    }
+  }
+
+  void _schedulePersist(Map<String, String> entries, {bool immediate = false}) {
+    if (_isRestoring || onPersistSettings == null) return;
+    _pendingPersist.addAll(entries);
+    if (immediate) {
+      unawaited(flushPersistence());
+      return;
+    }
+    _persistDebounceTimer?.cancel();
+    _persistDebounceTimer = Timer(const Duration(milliseconds: 500), () {
+      unawaited(flushPersistence());
+    });
+  }
+
+  Future<void> flushPersistence() async {
+    _persistDebounceTimer?.cancel();
+    _persistDebounceTimer = null;
+    if (_pendingPersist.isEmpty || onPersistSettings == null) return;
+    final batch = Map<String, String>.from(_pendingPersist);
+    _pendingPersist.clear();
+    try {
+      await onPersistSettings!(batch);
+    } catch (e) {
+      debugPrint('SonaAudioEngine persist warning: $e');
+    }
+  }
+
+  void _persistQueueState() {
+    _schedulePersist({
+      'audio_queue_ids': jsonEncode(queue.value.map((t) => t.id).toList(growable: false)),
+      'audio_queue_index': currentIndex.value.toString(),
+      'audio_position_ms': _lastKnownPosition.inMilliseconds.toString(),
+    });
+  }
+
+  /// Restores audio engine preferences, EQ, queue, index, and position from `kv_settings`
+  /// without auto-playing on launch.
+  void restoreFromSettings(Map<String, String> settings, List<SonaTrack> allTracks) {
+    _isRestoring = true;
+    try {
+      final vol = double.tryParse(settings['audio_volume'] ?? '');
+      if (vol != null) {
+        final clamped = vol.clamp(0.0, 1.0);
+        volume.value = clamped;
+        unawaited(_player?.setVolume(clamped * 100.0));
+      }
+
+      final dev = settings['audio_device'];
+      if (dev != null && dev.isNotEmpty) {
+        _desiredDevice = dev;
+        selectedDevice.value = dev;
+        final player = _player;
+        if (player != null) {
+          final match = player.state.audioDevices.where(
+            (d) => d.description == dev || d.name == dev,
+          );
+          if (match.isNotEmpty) {
+            unawaited(player.setAudioDevice(match.first));
+          }
+        }
+      }
+
+      final eqJson = settings['audio_eq_gains'];
+      if (eqJson != null && eqJson.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(eqJson);
+          if (decoded is List && decoded.length == 10) {
+            eqGainsDb.value = List<double>.unmodifiable(
+              decoded.map((e) => (e as num).toDouble().clamp(-12.0, 12.0)),
+            );
+          }
+        } catch (_) {}
+      }
+
+      final preamp = double.tryParse(settings['audio_eq_preamp'] ?? '');
+      if (preamp != null) {
+        preampDb.value = preamp.clamp(-12.0, 12.0);
+      }
+
+      final preset = settings['audio_eq_preset'];
+      if (preset != null && preset.isNotEmpty) {
+        activeEqPreset.value = preset;
+      }
+
+      final rg = settings['audio_replay_gain'];
+      if (rg != null) {
+        final enabled = rg == '1';
+        replayGainEnabled.value = enabled;
+        final platform = _player?.platform;
+        if (platform is NativePlayer) {
+          unawaited(platform.setProperty('replaygain', enabled ? 'track' : 'no'));
+        }
+      }
+
+      final gl = settings['audio_gapless'];
+      if (gl != null) {
+        final enabled = gl == '1';
+        gaplessEnabled.value = enabled;
+        final platform = _player?.platform;
+        if (platform is NativePlayer) {
+          unawaited(platform.setProperty('gapless-audio', enabled ? 'yes' : 'no'));
+        }
+      }
+
+      final cf = double.tryParse(settings['audio_crossfade'] ?? '');
+      if (cf != null) {
+        crossfadeSeconds.value = cf.clamp(0.0, 12.0);
+      }
+
+      final qName = settings['audio_streaming_quality'];
+      if (qName != null) {
+        streamingQuality.value = StreamingQuality.values.firstWhere(
+          (q) => q.name == qName,
+          orElse: () => StreamingQuality.flac,
+        );
+      }
+
+      final repName = settings['audio_repeat_mode'];
+      if (repName != null) {
+        repeatMode.value = SonaRepeatMode.values.firstWhere(
+          (r) => r.name == repName,
+          orElse: () => SonaRepeatMode.off,
+        );
+      }
+
+      final sh = settings['audio_shuffle'];
+      if (sh != null) {
+        shuffle.value = sh == '1';
+      }
+
+      // Restore queue, index, and position (no autoplay)
+      final queueJson = settings['audio_queue_ids'];
+      if (queueJson != null && queueJson.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(queueJson);
+          if (decoded is List && decoded.isNotEmpty) {
+            final byId = {for (final t in allTracks) t.id: t};
+            final restored = <SonaTrack>[];
+            for (final rawId in decoded) {
+              final track = byId[rawId.toString()];
+              if (track != null) restored.add(track);
+            }
+            if (restored.isNotEmpty) {
+              final savedIdx = int.tryParse(settings['audio_queue_index'] ?? '') ?? 0;
+              final idx = savedIdx.clamp(0, restored.length - 1);
+              final posMs = int.tryParse(settings['audio_position_ms'] ?? '') ?? 0;
+              final track = restored[idx];
+              _originalQueue = List<SonaTrack>.unmodifiable(restored);
+              queue.value = List<SonaTrack>.unmodifiable(restored);
+              currentIndex.value = idx;
+              currentTrack.value = track;
+              _lastKnownDuration = Duration(milliseconds: track.durationMs);
+              _lastKnownPosition = Duration(
+                milliseconds: posMs.clamp(0, track.durationMs > 0 ? track.durationMs : posMs),
+              );
+              progress.value = PlaybackProgress(
+                position: _lastKnownPosition,
+                duration: _lastKnownDuration,
+              );
+              _hasOpenedCurrentInPlayer = false;
+            }
+          }
+        } catch (_) {}
+      }
+
+      _applyAudioFilters();
+    } finally {
+      _isRestoring = false;
+    }
+    _notifyMetadataChanged();
+  }
+
+  List<SonaTrack> _fisherYatesShuffle(List<SonaTrack> source, {SonaTrack? pinFirst}) {
+    if (source.length <= 1) return List<SonaTrack>.from(source);
+    final list = List<SonaTrack>.from(source);
+    SonaTrack? pinned;
+    if (pinFirst != null) {
+      final idx = list.indexWhere((t) => t.id == pinFirst.id);
+      if (idx >= 0) {
+        pinned = list.removeAt(idx);
+      }
+    }
+    for (var i = list.length - 1; i > 0; i--) {
+      final j = _rng.nextInt(i + 1);
+      final tmp = list[i];
+      list[i] = list[j];
+      list[j] = tmp;
+    }
+    if (pinned != null) {
+      list.insert(0, pinned);
+    }
+    return list;
+  }
 
   void _initPlayer() {
     try {
@@ -103,7 +329,7 @@ class SonaAudioEngine {
       _subs.add(player.stream.playing.listen((playing) {
         isPlaying.value = playing;
         _syncProgressTimer();
-        onMetadataChanged?.call();
+        _notifyMetadataChanged();
       }));
 
       _subs.add(player.stream.buffering.listen((buf) {
@@ -112,6 +338,13 @@ class SonaAudioEngine {
 
       _subs.add(player.stream.position.listen((pos) {
         _lastKnownPosition = pos;
+        if (isPlaying.value) {
+          final now = DateTime.now();
+          if (now.difference(_lastPositionPersistAt).inSeconds >= 5) {
+            _lastPositionPersistAt = now;
+            _schedulePersist({'audio_position_ms': pos.inMilliseconds.toString()});
+          }
+        }
       }));
 
       _subs.add(player.stream.duration.listen((dur) {
@@ -131,7 +364,15 @@ class SonaAudioEngine {
         final names = devices.map((d) => d.description.isNotEmpty ? d.description : d.name).toList();
         if (names.isNotEmpty) {
           audioDevices.value = names;
-          if (!names.contains(selectedDevice.value)) {
+          if (_desiredDevice != null && names.contains(_desiredDevice)) {
+            selectedDevice.value = _desiredDevice!;
+            final match = devices.where(
+              (d) => d.description == _desiredDevice || d.name == _desiredDevice,
+            );
+            if (match.isNotEmpty) {
+              unawaited(player.setAudioDevice(match.first));
+            }
+          } else if (!names.contains(selectedDevice.value)) {
             selectedDevice.value = names.first;
           }
         }
@@ -210,32 +451,46 @@ class SonaAudioEngine {
     SonaTrack track, {
     List<SonaTrack>? replaceQueue,
     int? queueIndex,
+    Duration initialPosition = Duration.zero,
   }) async {
     if (replaceQueue != null) {
-      queue.value = List<SonaTrack>.unmodifiable(replaceQueue);
-      currentIndex.value = queueIndex ?? replaceQueue.indexWhere((t) => t.id == track.id);
+      _originalQueue = List<SonaTrack>.unmodifiable(replaceQueue);
+      if (shuffle.value && replaceQueue.length > 1) {
+        final shuffled = _fisherYatesShuffle(replaceQueue, pinFirst: track);
+        queue.value = List<SonaTrack>.unmodifiable(shuffled);
+        currentIndex.value = 0;
+      } else {
+        queue.value = List<SonaTrack>.unmodifiable(replaceQueue);
+        currentIndex.value = queueIndex ?? replaceQueue.indexWhere((t) => t.id == track.id);
+      }
     } else if (queue.value.isEmpty) {
+      _originalQueue = [track];
       queue.value = [track];
       currentIndex.value = 0;
     } else {
-      final existingIdx = queue.value.indexWhere((t) => t.id == track.id);
+      final existingIdx = queueIndex != null && queueIndex >= 0 && queueIndex < queue.value.length
+          ? queueIndex
+          : queue.value.indexWhere((t) => t.id == track.id);
       if (existingIdx >= 0) {
         currentIndex.value = existingIdx;
       } else {
         final nextQueue = List<SonaTrack>.from(queue.value)..add(track);
         queue.value = List<SonaTrack>.unmodifiable(nextQueue);
+        _originalQueue = List<SonaTrack>.unmodifiable([..._originalQueue, track]);
         currentIndex.value = nextQueue.length - 1;
       }
     }
 
     currentTrack.value = track;
-    _lastKnownPosition = Duration.zero;
+    _lastKnownPosition = initialPosition;
     _lastKnownDuration = Duration(milliseconds: track.durationMs);
     progress.value = PlaybackProgress(
-      position: Duration.zero,
+      position: initialPosition,
       duration: _lastKnownDuration,
     );
-    onMetadataChanged?.call();
+    _hasOpenedCurrentInPlayer = false;
+    _persistQueueState();
+    _notifyMetadataChanged();
 
     final localUri = track.playableLocalUri;
     String? targetUri;
@@ -243,32 +498,51 @@ class SonaAudioEngine {
       targetUri = localUri;
     } else {
       isBuffering.value = true;
-      targetUri = await musicSource.resolveStreamUrl(track, streamingQuality.value);
-      isBuffering.value = false;
+      try {
+        targetUri = await musicSource.resolveStreamUrl(track, streamingQuality.value);
+      } catch (e) {
+        targetUri = null;
+        debugPrint('Stream resolution error: $e');
+      } finally {
+        isBuffering.value = false;
+      }
     }
 
     if (targetUri == null || targetUri.isEmpty) {
       isPlaying.value = false;
-      onMetadataChanged?.call();
+      onPlaybackError?.call('Не удалось загрузить поток для «${track.title}»');
+      _notifyMetadataChanged();
       return;
     }
 
     final player = _player;
     if (player != null) {
-      if (crossfadeSeconds.value > 0.2 && isPlaying.value) {
-        await _crossfadeOpen(player, targetUri);
-      } else {
-        await player.open(Media(targetUri), play: true);
+      try {
+        if (crossfadeSeconds.value > 0.2 && isPlaying.value) {
+          await _crossfadeOpen(player, targetUri);
+        } else {
+          await player.open(Media(targetUri), play: true);
+        }
+        if (initialPosition > Duration.zero) {
+          await player.seek(initialPosition);
+        }
+        _hasOpenedCurrentInPlayer = true;
+        isPlaying.value = true;
+      } catch (e) {
+        isPlaying.value = false;
+        onPlaybackError?.call('Ошибка воспроизведения «${track.title}»: $e');
+        _notifyMetadataChanged();
+        return;
       }
-      isPlaying.value = true;
     } else {
       // Headless / test mode
+      _hasOpenedCurrentInPlayer = true;
       isPlaying.value = true;
     }
 
     _syncProgressTimer();
     onTrackStarted?.call();
-    onMetadataChanged?.call();
+    _notifyMetadataChanged();
   }
 
   Future<void> _crossfadeOpen(Player player, String uri) async {
@@ -300,7 +574,8 @@ class SonaAudioEngine {
     await _player?.pause();
     isPlaying.value = false;
     _syncProgressTimer();
-    onMetadataChanged?.call();
+    _schedulePersist({'audio_position_ms': _lastKnownPosition.inMilliseconds.toString()});
+    _notifyMetadataChanged();
   }
 
   Future<void> resume() async {
@@ -308,10 +583,18 @@ class SonaAudioEngine {
       await playTrack(queue.value.first, queueIndex: 0);
       return;
     }
+    if (currentTrack.value != null && !_hasOpenedCurrentInPlayer) {
+      await playTrack(
+        currentTrack.value!,
+        queueIndex: currentIndex.value >= 0 ? currentIndex.value : null,
+        initialPosition: _lastKnownPosition,
+      );
+      return;
+    }
     await _player?.play();
     isPlaying.value = true;
     _syncProgressTimer();
-    onMetadataChanged?.call();
+    _notifyMetadataChanged();
   }
 
   Future<void> seek(Duration position) async {
@@ -319,24 +602,20 @@ class SonaAudioEngine {
     _lastKnownPosition = clamped;
     progress.value = PlaybackProgress(position: clamped, duration: _lastKnownDuration);
     await _player?.seek(clamped);
-    onMetadataChanged?.call();
+    _schedulePersist({'audio_position_ms': clamped.inMilliseconds.toString()});
+    _notifyMetadataChanged();
   }
 
   Future<void> next() async {
     final list = queue.value;
     if (list.isEmpty) return;
-    int nextIdx;
-    if (shuffle.value && list.length > 1) {
-      nextIdx = (currentIndex.value + 1 + (DateTime.now().millisecond % (list.length - 1))) % list.length;
-    } else {
-      nextIdx = currentIndex.value + 1;
-      if (nextIdx >= list.length) {
-        if (repeatMode.value == SonaRepeatMode.all) {
-          nextIdx = 0;
-        } else {
-          await pause();
-          return;
-        }
+    var nextIdx = currentIndex.value + 1;
+    if (nextIdx >= list.length) {
+      if (repeatMode.value == SonaRepeatMode.all) {
+        nextIdx = 0;
+      } else {
+        await pause();
+        return;
       }
     }
     await playTrack(list[nextIdx], queueIndex: nextIdx);
@@ -358,12 +637,41 @@ class SonaAudioEngine {
     final clamped = value.clamp(0.0, 1.0);
     volume.value = clamped;
     await _player?.setVolume(clamped * 100.0);
-    onMetadataChanged?.call();
+    _schedulePersist({'audio_volume': clamped.toStringAsFixed(3)});
+    _notifyMetadataChanged();
   }
 
   void toggleShuffle() {
-    shuffle.value = !shuffle.value;
-    onMetadataChanged?.call();
+    setShuffle(!shuffle.value);
+  }
+
+  void setShuffle(bool enabled) {
+    if (shuffle.value == enabled) return;
+    shuffle.value = enabled;
+    final current = currentTrack.value;
+    if (enabled) {
+      if (_originalQueue.isEmpty && queue.value.isNotEmpty) {
+        _originalQueue = List<SonaTrack>.unmodifiable(queue.value);
+      }
+      if (queue.value.length > 1) {
+        final shuffled = _fisherYatesShuffle(_originalQueue, pinFirst: current);
+        queue.value = List<SonaTrack>.unmodifiable(shuffled);
+        currentIndex.value = current != null ? shuffled.indexWhere((t) => t.id == current.id) : 0;
+      }
+    } else {
+      if (_originalQueue.isNotEmpty) {
+        queue.value = List<SonaTrack>.unmodifiable(_originalQueue);
+        currentIndex.value = current != null
+            ? _originalQueue.indexWhere((t) => t.id == current.id)
+            : (queue.value.isNotEmpty ? 0 : -1);
+      }
+    }
+    _schedulePersist({
+      'audio_shuffle': enabled ? '1' : '0',
+      'audio_queue_ids': jsonEncode(queue.value.map((t) => t.id).toList(growable: false)),
+      'audio_queue_index': currentIndex.value.toString(),
+    });
+    _notifyMetadataChanged();
   }
 
   void cycleRepeatMode() {
@@ -372,12 +680,15 @@ class SonaAudioEngine {
       SonaRepeatMode.all => SonaRepeatMode.one,
       SonaRepeatMode.one => SonaRepeatMode.off,
     };
-    onMetadataChanged?.call();
+    _schedulePersist({'audio_repeat_mode': repeatMode.value.name});
+    _notifyMetadataChanged();
   }
 
   void addToQueue(SonaTrack track) {
     final next = List<SonaTrack>.from(queue.value)..add(track);
     queue.value = List<SonaTrack>.unmodifiable(next);
+    _originalQueue = List<SonaTrack>.unmodifiable([..._originalQueue, track]);
+    _persistQueueState();
   }
 
   void reorderQueue(int oldIndex, int newIndex) {
@@ -387,15 +698,22 @@ class SonaAudioEngine {
     final item = list.removeAt(oldIndex);
     list.insert(newIndex.clamp(0, list.length), item);
     queue.value = List<SonaTrack>.unmodifiable(list);
+    if (!shuffle.value) {
+      _originalQueue = List<SonaTrack>.unmodifiable(list);
+    }
     final curId = currentTrack.value?.id;
     if (curId != null) {
       currentIndex.value = list.indexWhere((t) => t.id == curId);
     }
+    _persistQueueState();
   }
 
   void clearQueue() {
-    queue.value = currentTrack.value != null ? [currentTrack.value!] : const [];
+    final keep = currentTrack.value != null ? [currentTrack.value!] : const <SonaTrack>[];
+    queue.value = List<SonaTrack>.unmodifiable(keep);
+    _originalQueue = List<SonaTrack>.unmodifiable(keep);
     currentIndex.value = currentTrack.value != null ? 0 : -1;
+    _persistQueueState();
   }
 
   void setEqBand(int bandIndex, double gainDb) {
@@ -403,17 +721,28 @@ class SonaAudioEngine {
     final next = List<double>.from(eqGainsDb.value);
     next[bandIndex] = gainDb.clamp(-12.0, 12.0);
     eqGainsDb.value = List<double>.unmodifiable(next);
+    activeEqPreset.value = 'Custom';
     _applyAudioFilters();
+    _schedulePersist({
+      'audio_eq_gains': jsonEncode(eqGainsDb.value),
+      'audio_eq_preset': 'Custom',
+    });
   }
 
   void applyEqPreset(EqPreset preset) {
     eqGainsDb.value = List<double>.unmodifiable(preset.gainsDb);
+    activeEqPreset.value = preset.name;
     _applyAudioFilters();
+    _schedulePersist({
+      'audio_eq_gains': jsonEncode(eqGainsDb.value),
+      'audio_eq_preset': preset.name,
+    });
   }
 
   void setPreamp(double db) {
     preampDb.value = db.clamp(-12.0, 12.0);
     _applyAudioFilters();
+    _schedulePersist({'audio_eq_preamp': preampDb.value.toStringAsFixed(1)});
   }
 
   void setReplayGain(bool enabled) {
@@ -422,6 +751,7 @@ class SonaAudioEngine {
     if (platform is NativePlayer) {
       unawaited(platform.setProperty('replaygain', enabled ? 'track' : 'no'));
     }
+    _schedulePersist({'audio_replay_gain': enabled ? '1' : '0'});
   }
 
   void setGapless(bool enabled) {
@@ -430,18 +760,23 @@ class SonaAudioEngine {
     if (platform is NativePlayer) {
       unawaited(platform.setProperty('gapless-audio', enabled ? 'yes' : 'no'));
     }
+    _schedulePersist({'audio_gapless': enabled ? '1' : '0'});
   }
 
   void setCrossfade(double seconds) {
     crossfadeSeconds.value = seconds.clamp(0.0, 12.0);
+    _schedulePersist({'audio_crossfade': crossfadeSeconds.value.toStringAsFixed(1)});
   }
 
   void setStreamingQuality(StreamingQuality q) {
     streamingQuality.value = q;
+    _schedulePersist({'audio_streaming_quality': q.name});
   }
 
   Future<void> setAudioDevice(String deviceDescription) async {
+    _desiredDevice = deviceDescription;
     selectedDevice.value = deviceDescription;
+    _schedulePersist({'audio_device': deviceDescription});
     final player = _player;
     if (player == null) return;
     final match = player.state.audioDevices.where(
@@ -497,10 +832,14 @@ class SonaAudioEngine {
   }
 
   Future<void> dispose() async {
+    _pendingPersist['audio_position_ms'] = _lastKnownPosition.inMilliseconds.toString();
+    await flushPersistence();
     lifecycle.isUiActive.removeListener(_onUiActiveChanged);
     _progressTimer?.cancel();
     _sleepTimer?.cancel();
     _crossfadeTimer?.cancel();
+    _persistDebounceTimer?.cancel();
+    _metadataListeners.clear();
     for (final s in _subs) {
       await s.cancel();
     }
@@ -518,6 +857,7 @@ class SonaAudioEngine {
     selectedDevice.dispose();
     eqGainsDb.dispose();
     preampDb.dispose();
+    activeEqPreset.dispose();
     replayGainEnabled.dispose();
     gaplessEnabled.dispose();
     crossfadeSeconds.dispose();

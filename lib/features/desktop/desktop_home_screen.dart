@@ -5,6 +5,7 @@ import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
 import 'package:sona/shared/widgets/sona_artwork.dart';
 import 'package:sona/shared/widgets/studio_badges.dart';
+import 'package:sona/shared/widgets/track_context_menu.dart';
 
 class DesktopHomeScreen extends ConsumerWidget {
   const DesktopHomeScreen({super.key});
@@ -152,14 +153,14 @@ class _TrackTableHeader extends StatelessWidget {
           Expanded(flex: 3, child: Text('АЛЬБОМ', style: style)),
           SizedBox(width: 96, child: Text('ФОРМАТ', style: style)),
           SizedBox(width: 56, child: Text('ВРЕМЯ', textAlign: TextAlign.right, style: style)),
-          const SizedBox(width: 72),
+          const SizedBox(width: 100),
         ],
       ),
     );
   }
 }
 
-class _DenseTrackRow extends StatelessWidget {
+class _DenseTrackRow extends ConsumerWidget {
   const _DenseTrackRow({
     required this.index,
     required this.track,
@@ -175,11 +176,13 @@ class _DenseTrackRow extends StatelessWidget {
   final VoidCallback onDownload;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final p = context.palette;
-    return InkWell(
-      onTap: onTap,
-      child: Container(
+    return GestureDetector(
+      onSecondaryTapDown: (d) => showTrackContextMenu(context, ref, d.globalPosition, track),
+      child: InkWell(
+        onTap: onTap,
+        child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 10),
         decoration: BoxDecoration(
           border: Border(bottom: BorderSide(color: p.border.withAlpha(110), width: 1)),
@@ -234,7 +237,7 @@ class _DenseTrackRow extends StatelessWidget {
               ),
             ),
             SizedBox(
-              width: 72,
+              width: 100,
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.end,
                 children: [
@@ -255,12 +258,14 @@ class _DenseTrackRow extends StatelessWidget {
                     ),
                     visualDensity: VisualDensity.compact,
                   ),
+                  TrackMoreButton(track: track),
                 ],
               ),
             ),
           ],
         ),
       ),
+    ),
     );
   }
 }
