@@ -1,0 +1,388 @@
+/**
+ * Sona Delta-Sync API — Cloudflare Workers + D1 (100% Free Tier, zero cold starts)
+ * Zero external dependencies: uses pure Web Crypto (PBKDF2-SHA256 + HMAC-SHA256 JWT).
+ */
+
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization",
+};
+
+function jsonResponse(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "Content-Type": "application/json", ...CORS_HEADERS },
+  });
+}
+
+function errResponse(msg, status = 400) {
+  return jsonResponse({ error: msg }, status);
+}
+
+function toBase64Url(bytes) {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function fromBase64Url(str) {
+  const pad = "=".repeat((4 - (str.length % 4)) % 4);
+  const b64 = (str + pad).replace(/-/g, "+").replace(/_/g, "/");
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function hashPassword(password) {
+  const enc = new TextEncoder();
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const key = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", salt, iterations: 100000, hash: "SHA-256" },
+    key,
+    256,
+  );
+  return `pbkdf2$${toBase64Url(salt)}$${toBase64Url(new Uint8Array(bits))}`;
+}
+
+async function verifyPassword(password, stored) {
+  const parts = String(stored || "").split("$");
+  if (parts.length !== 3 || parts[0] !== "pbkdf2") return false;
+  const enc = new TextEncoder();
+  const salt = fromBase64Url(parts[1]);
+  const expected = parts[2];
+  const key = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", salt, iterations: 100000, hash: "SHA-256" },
+    key,
+    256,
+  );
+  const actual = toBase64Url(new Uint8Array(bits));
+  if (actual.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < actual.length; i++) diff |= actual.charCodeAt(i) ^ expected.charCodeAt(i);
+  return diff === 0;
+}
+
+async function signJwt(payload, secret) {
+  const enc = new TextEncoder();
+  const header = toBase64Url(enc.encode(JSON.stringify({ alg: "HS256", typ: "JWT" })));
+  const now = Math.floor(Date.now() / 1000);
+  const full = { ...payload, iat: now, exp: now + 60 * 60 * 24 * 30 };
+  const body = toBase64Url(enc.encode(JSON.stringify(full)));
+  const data = `${header}.${body}`;
+  const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(data));
+  return `${data}.${toBase64Url(new Uint8Array(sig))}`;
+}
+
+async function verifyJwt(token, secret) {
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3) return null;
+    const enc = new TextEncoder();
+    const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+    const ok = await crypto.subtle.verify("HMAC", key, fromBase64Url(parts[2]), enc.encode(`${parts[0]}.${parts[1]}`));
+    if (!ok) return null;
+    const claims = JSON.parse(new TextDecoder().decode(fromBase64Url(parts[1])));
+    if (!claims.exp || claims.exp < Math.floor(Date.now() / 1000)) return null;
+    return claims;
+  } catch {
+    return null;
+  }
+}
+
+async function getAuthUserId(request, env) {
+  const header = request.headers.get("authorization") || "";
+  const token = header.replace(/^Bearer\s+/i, "").trim();
+  if (!token) return null;
+  const claims = await verifyJwt(token, env.JWT_SECRET || "sona-dev-secret-change-in-production");
+  return claims?.sub || null;
+}
+
+async function fetchDevices(db, userId) {
+  const res = await db
+    .prepare("SELECT id, platform, device_name, last_seen_at FROM devices WHERE user_id = ? ORDER BY last_seen_at DESC")
+    .bind(userId)
+    .all();
+  return res.results || [];
+}
+
+async function handleRegister(request, env) {
+  const body = await request.json().catch(() => ({}));
+  const email = String(body.email || "").trim().toLowerCase();
+  const password = String(body.password || "");
+  if (!email.includes("@") || password.length < 6) {
+    return errResponse("Valid email and password (6+ chars) are required", 400);
+  }
+  const displayName = String(body.display_name || "").trim() || email.split("@")[0];
+  const userId = crypto.randomUUID();
+  const now = new Date().toISOString();
+  const pwHash = await hashPassword(password);
+
+  try {
+    await env.DB.prepare(
+      "INSERT INTO users (id, email, display_name, password_hash, created_at) VALUES (?, ?, ?, ?, ?)",
+    )
+      .bind(userId, email, displayName, pwHash, now)
+      .run();
+  } catch (e) {
+    if (String(e).includes("UNIQUE")) return errResponse("Email already registered", 409);
+    return errResponse("Database error", 500);
+  }
+
+  const deviceId = crypto.randomUUID();
+  const platform = String(body.platform || "unknown");
+  const deviceName = String(body.device_name || `Sona ${platform}`);
+  await env.DB.prepare(
+    "INSERT INTO devices (id, user_id, platform, device_name, last_seen_at) VALUES (?, ?, ?, ?, ?)",
+  )
+    .bind(deviceId, userId, platform, deviceName, now)
+    .run();
+
+  const token = await signJwt({ sub: userId, email }, env.JWT_SECRET || "sona-dev-secret-change-in-production");
+  const devices = await fetchDevices(env.DB, userId);
+
+  return jsonResponse(
+    {
+      token,
+      user: { id: userId, email, display_name: displayName, created_at: now },
+      device_id: deviceId,
+      devices,
+    },
+    201,
+  );
+}
+
+async function handleLogin(request, env) {
+  const body = await request.json().catch(() => ({}));
+  const email = String(body.email || "").trim().toLowerCase();
+  const password = String(body.password || "");
+  const user = await env.DB.prepare(
+    "SELECT id, email, display_name, password_hash, created_at FROM users WHERE email = ?",
+  )
+    .bind(email)
+    .first();
+
+  if (!user || !(await verifyPassword(password, user.password_hash))) {
+    return errResponse("Invalid email or password", 401);
+  }
+
+  const now = new Date().toISOString();
+  const deviceId = crypto.randomUUID();
+  const platform = String(body.platform || "unknown");
+  const deviceName = String(body.device_name || `Sona ${platform}`);
+  await env.DB.prepare(
+    "INSERT INTO devices (id, user_id, platform, device_name, last_seen_at) VALUES (?, ?, ?, ?, ?)",
+  )
+    .bind(deviceId, user.id, platform, deviceName, now)
+    .run();
+
+  const token = await signJwt({ sub: user.id, email: user.email }, env.JWT_SECRET || "sona-dev-secret-change-in-production");
+  const devices = await fetchDevices(env.DB, user.id);
+
+  return jsonResponse({
+    token,
+    user: { id: user.id, email: user.email, display_name: user.display_name, created_at: user.created_at },
+    device_id: deviceId,
+    devices,
+  });
+}
+
+async function handleRefresh(request, env) {
+  const userId = await getAuthUserId(request, env);
+  if (!userId) return errResponse("Unauthorized", 401);
+  const user = await env.DB.prepare("SELECT email FROM users WHERE id = ?").bind(userId).first();
+  if (!user) return errResponse("User not found", 401);
+  const token = await signJwt({ sub: userId, email: user.email }, env.JWT_SECRET || "sona-dev-secret-change-in-production");
+  return jsonResponse({ token });
+}
+
+async function handleMe(request, env) {
+  const userId = await getAuthUserId(request, env);
+  if (!userId) return errResponse("Unauthorized", 401);
+  const user = await env.DB.prepare("SELECT id, email, display_name, created_at FROM users WHERE id = ?")
+    .bind(userId)
+    .first();
+  if (!user) return errResponse("User not found", 401);
+  const devices = await fetchDevices(env.DB, userId);
+  return jsonResponse({ user, devices });
+}
+
+async function handleDeltaSync(request, env) {
+  const userId = await getAuthUserId(request, env);
+  if (!userId) return errResponse("Unauthorized", 401);
+
+  const body = await request.json().catch(() => ({}));
+  const since = body.since || "1970-01-01T00:00:00.000Z";
+  const now = new Date().toISOString();
+  const stmts = [];
+
+  if (body.device_id && body.platform) {
+    stmts.push(
+      env.DB.prepare(
+        `INSERT INTO devices (id, user_id, platform, device_name, last_seen_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET platform = excluded.platform, device_name = excluded.device_name, last_seen_at = excluded.last_seen_at`,
+      ).bind(body.device_id, userId, body.platform, body.device_name || `Sona ${body.platform}`, now),
+    );
+  }
+
+  for (const fav of body.favorites || []) {
+    stmts.push(
+      env.DB.prepare(
+        `INSERT INTO favorites (user_id, track_id, title, artist, album, duration_ms, format, artwork_url, updated_at, deleted_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(user_id, track_id) DO UPDATE SET
+           title = excluded.title, artist = excluded.artist, album = excluded.album,
+           duration_ms = excluded.duration_ms, format = excluded.format,
+           artwork_url = excluded.artwork_url, updated_at = excluded.updated_at,
+           deleted_at = excluded.deleted_at
+         WHERE excluded.updated_at >= favorites.updated_at`,
+      ).bind(
+        userId,
+        fav.track_id,
+        fav.title || "",
+        fav.artist || "",
+        fav.album || "",
+        fav.duration_ms || 0,
+        fav.format || "OPUS",
+        fav.artwork_url || null,
+        fav.updated_at || now,
+        fav.deleted_at || null,
+      ),
+    );
+  }
+
+  for (const pl of body.playlists || []) {
+    stmts.push(
+      env.DB.prepare(
+        `INSERT INTO playlists (id, user_id, name, updated_at, deleted_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(user_id, id) DO UPDATE SET
+           name = excluded.name, updated_at = excluded.updated_at, deleted_at = excluded.deleted_at
+         WHERE excluded.updated_at >= playlists.updated_at`,
+      ).bind(pl.id, userId, pl.name, pl.updated_at || now, pl.deleted_at || null),
+    );
+  }
+
+  for (const pt of body.playlist_tracks || []) {
+    stmts.push(
+      env.DB.prepare(
+        `INSERT INTO playlist_tracks (playlist_id, track_id, user_id, position, updated_at, deleted_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(user_id, playlist_id, track_id) DO UPDATE SET
+           position = excluded.position, updated_at = excluded.updated_at, deleted_at = excluded.deleted_at
+         WHERE excluded.updated_at >= playlist_tracks.updated_at`,
+      ).bind(pt.playlist_id, pt.track_id, userId, pt.position || 0, pt.updated_at || now, pt.deleted_at || null),
+    );
+  }
+
+  for (const h of body.play_history || []) {
+    stmts.push(
+      env.DB.prepare(
+        `INSERT INTO play_history (id, user_id, track_id, played_at, position_ms, updated_at, deleted_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(user_id, id) DO UPDATE SET
+           played_at = excluded.played_at, position_ms = excluded.position_ms,
+           updated_at = excluded.updated_at, deleted_at = excluded.deleted_at
+         WHERE excluded.updated_at >= play_history.updated_at`,
+      ).bind(h.id, userId, h.track_id, h.played_at || now, h.position_ms || 0, h.updated_at || now, h.deleted_at || null),
+    );
+  }
+
+  if (body.playback_state) {
+    const ps = body.playback_state;
+    stmts.push(
+      env.DB.prepare(
+        `INSERT INTO playback_state (user_id, track_id, position_ms, queue_json, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET
+           track_id = excluded.track_id, position_ms = excluded.position_ms,
+           queue_json = excluded.queue_json, updated_at = excluded.updated_at
+         WHERE excluded.updated_at >= playback_state.updated_at`,
+      ).bind(userId, ps.track_id || null, ps.position_ms || 0, ps.queue_json || "[]", ps.updated_at || now),
+    );
+  }
+
+  for (const s of body.settings || []) {
+    stmts.push(
+      env.DB.prepare(
+        `INSERT INTO user_settings (user_id, key, value, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+         WHERE excluded.updated_at >= user_settings.updated_at`,
+      ).bind(userId, s.key, String(s.value ?? ""), s.updated_at || now),
+    );
+  }
+
+  if (stmts.length > 0) {
+    await env.DB.batch(stmts);
+  }
+
+  const [favorites, playlists, playlistTracks, playHistory, playbackState, settings, devices] = await Promise.all([
+    env.DB.prepare("SELECT track_id, title, artist, album, duration_ms, format, artwork_url, updated_at, deleted_at FROM favorites WHERE user_id = ? AND updated_at > ?")
+      .bind(userId, since)
+      .all(),
+    env.DB.prepare("SELECT id, name, updated_at, deleted_at FROM playlists WHERE user_id = ? AND updated_at > ?")
+      .bind(userId, since)
+      .all(),
+    env.DB.prepare("SELECT playlist_id, track_id, position, updated_at, deleted_at FROM playlist_tracks WHERE user_id = ? AND updated_at > ?")
+      .bind(userId, since)
+      .all(),
+    env.DB.prepare("SELECT id, track_id, played_at, position_ms, updated_at, deleted_at FROM play_history WHERE user_id = ? AND updated_at > ? ORDER BY played_at DESC LIMIT 200")
+      .bind(userId, since)
+      .all(),
+    env.DB.prepare("SELECT track_id, position_ms, queue_json, updated_at FROM playback_state WHERE user_id = ? AND updated_at > ?")
+      .bind(userId, since)
+      .first(),
+    env.DB.prepare("SELECT key, value, updated_at FROM user_settings WHERE user_id = ? AND updated_at > ?")
+      .bind(userId, since)
+      .all(),
+    fetchDevices(env.DB, userId),
+  ]);
+
+  return jsonResponse({
+    server_time: now,
+    favorites: favorites.results || [],
+    playlists: playlists.results || [],
+    playlist_tracks: playlistTracks.results || [],
+    play_history: playHistory.results || [],
+    playback_state: playbackState || null,
+    settings: settings.results || [],
+    devices,
+  });
+}
+
+export default {
+  async fetch(request, env) {
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+    const url = new URL(request.url);
+    const path = url.pathname;
+
+    if (request.method === "GET" && path === "/health") {
+      return jsonResponse({
+        status: "ok",
+        service: "sona-sync",
+        runtime: "cloudflare-workers-d1",
+        version: "0.1.0",
+      });
+    }
+
+    try {
+      if (request.method === "POST" && path === "/api/v1/auth/register") return await handleRegister(request, env);
+      if (request.method === "POST" && path === "/api/v1/auth/login") return await handleLogin(request, env);
+      if (request.method === "POST" && path === "/api/v1/auth/refresh") return await handleRefresh(request, env);
+      if (request.method === "GET" && path === "/api/v1/auth/me") return await handleMe(request, env);
+      if (request.method === "POST" && path === "/api/v1/sync/delta") return await handleDeltaSync(request, env);
+      return errResponse("Not found", 404);
+    } catch (e) {
+      console.error(JSON.stringify({ level: "error", path, message: String(e) }));
+      return errResponse("Internal server error", 500);
+    }
+  },
+};

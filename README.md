@@ -60,9 +60,10 @@ Strict minimalist studio aesthetic — no neon glows, no gradients, no blurred g
   - Hybrid `InnerTubeMusicSource` (YouTube Music InnerTube + Piped fallback) + `LocalMusicSource`.
   - Synced LRC lyrics via [LRCLIB](https://lrclib.net) with local SQLite cache.
   - One-click track/album downloads with cache limit management and auto-cache option.
-- **Sync Server (`server/`):**
-  - Lightweight Rust (`Axum` + `SQLx`) delta-sync API designed for free-tier **Render** + **Neon PostgreSQL**.
-  - Zero-DB `GET /health` endpoint so Neon stays asleep when idle.
+- **Sync Server (Live Free Tier on Cloudflare Workers + D1, plus Rust self-host):**
+  - Default live endpoint: `https://sona-sync.a-nurasyl-78.workers.dev` (zero cold starts, Cloudflare D1 SQLite, pure Web Crypto PBKDF2 + HMAC-SHA256 JWT).
+  - Self-hosting option in `server/`: lightweight Rust (`Axum` + `SQLx`) delta-sync API designed for free-tier **Render** + **Neon PostgreSQL**.
+  - Zero-DB `GET /health` endpoint on both backends.
   - Bidirectional `updated_at` delta-sync with tombstones for favorites, playlists, play history, playback state, and settings.
 
 ---

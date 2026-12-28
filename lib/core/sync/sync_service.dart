@@ -11,7 +11,7 @@ class SyncState {
     this.isAuthenticated = false,
     this.email,
     this.displayName,
-    this.serverUrl = 'https://sona-sync.onrender.com',
+    this.serverUrl = 'https://sona-sync.a-nurasyl-78.workers.dev',
     this.lastSyncedAt,
     this.isSyncing = false,
     this.error,
@@ -115,7 +115,7 @@ class SyncService {
 
   Future<SyncState> loadInitialState() async {
     final token = await _readSecret(_kTokenKey);
-    final serverUrl = await db.getSetting(_kServerUrlKey) ?? 'https://sona-sync.onrender.com';
+    final serverUrl = await db.getSetting(_kServerUrlKey) ?? 'https://sona-sync.a-nurasyl-78.workers.dev';
     final email = await db.getSetting(_kEmailKey);
     final name = await db.getSetting(_kNameKey);
     final lastStr = await db.getSetting(_kLastSyncKey);
