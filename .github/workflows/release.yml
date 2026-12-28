@@ -1,0 +1,170 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: false
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    name: Linux (.deb + .AppImage)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkg-config file \
+            libgtk-3-dev libmpv-dev libmpv2 \
+            libayatana-appindicator3-dev libsecret-1-dev \
+            libjsoncpp-dev libsqlite3-dev
+      - name: Build rust_core
+        working-directory: rust_core
+        run: cargo build --release
+      - name: Build Flutter Linux release
+        run: |
+          flutter pub get
+          flutter build linux --release
+      - name: Package .deb and .AppImage
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION="${{ inputs.tag }}"
+            VERSION="${VERSION#v}"
+          fi
+          chmod +x packaging/linux/build_deb.sh packaging/linux/build_appimage.sh
+          ./packaging/linux/build_deb.sh "$VERSION"
+          ./packaging/linux/build_appimage.sh "$VERSION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-artifacts
+          path: |
+            dist/*.deb
+            dist/*.AppImage
+
+  build-windows:
+    name: Windows (.exe + portable .zip)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Build rust_core
+        working-directory: rust_core
+        run: cargo build --release
+      - name: Build Flutter Windows release
+        run: |
+          flutter pub get
+          flutter build windows --release
+          if (Test-Path "rust_core/target/release/sona_core.dll") {
+            Copy-Item "rust_core/target/release/sona_core.dll" "build/windows/x64/runner/Release/" -Force
+          }
+      - name: Build portable ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path "build/windows/x64/runner/Release/*" -DestinationPath "dist/Sona-Windows-x64-portable.zip" -Force
+      - name: Build Inno Setup installer (.exe)
+        shell: pwsh
+        run: |
+          $env:SONA_VERSION = "${{ github.ref_name }}".TrimStart('v')
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $env:SONA_VERSION = "${{ inputs.tag }}".TrimStart('v')
+          }
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc packaging\windows\sona.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: |
+            dist/Sona-Setup-x64.exe
+            dist/Sona-Windows-x64-portable.zip
+
+  build-android:
+    name: Android (.apk arm64-v8a + universal)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Build APKs
+        run: |
+          flutter pub get
+          mkdir -p dist
+          flutter build apk --release --split-per-abi --tree-shake-icons
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk dist/sona-arm64-v8a-release.apk
+          flutter build apk --release --tree-shake-icons
+          cp build/app/outputs/flutter-apk/app-release.apk dist/sona-universal-release.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-artifacts
+          path: dist/*.apk
+
+  build-ios:
+    name: iOS (unsigned .ipa / optional signed)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Build unsigned IPA (AltStore / SideStore / Sideloadly)
+        run: |
+          flutter pub get
+          flutter build ios --release --no-codesign --tree-shake-icons
+          mkdir -p dist/Payload
+          cp -r build/ios/iphoneos/Runner.app dist/Payload/
+          cd dist
+          zip -r -q Sona-iOS-unsigned.ipa Payload
+          rm -rf Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-artifacts
+          path: dist/*.ipa
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-linux, build-windows, build-android, build-ios]
+    runs-on: ubuntu-24.04
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          name: Sona ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            artifacts/*
