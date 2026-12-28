@@ -1,0 +1,227 @@
+import 'package:sona/core/models/sona_models.dart';
+import 'package:sona/core/sources/innertube_music_source.dart';
+import 'package:sona/core/sources/music_source.dart';
+import 'package:sona/core/sources/soundcloud_music_source.dart';
+
+/// Aggregates YouTube / YouTube Music, SoundCloud, and local tracks with
+/// smart deduplication and relevance ranking.
+class CompositeMusicSource implements MusicSource {
+  CompositeMusicSource({
+    required this.innerTube,
+    required this.soundCloud,
+    this.localSearch,
+  });
+
+  final InnerTubeMusicSource innerTube;
+  final SoundCloudMusicSource soundCloud;
+  final Future<List<SonaTrack>> Function(String query)? localSearch;
+
+  @override
+  String get id => 'composite';
+
+  @override
+  String get displayName => 'YouTube + SoundCloud + Local';
+
+  @override
+  bool supportsTrack(SonaTrack track) => true;
+
+  @override
+  Future<SearchResults> search(String query, {int limit = 20}) {
+    return searchFiltered(query, filter: SearchSourceFilter.all, limit: limit);
+  }
+
+  Future<SearchResults> searchFiltered(
+    String query, {
+    SearchSourceFilter filter = SearchSourceFilter.all,
+    int limit = 25,
+    bool allowOnline = true,
+  }) async {
+    final trimmed = query.trim();
+    if (trimmed.isEmpty) return const SearchResults();
+
+    if (filter == SearchSourceFilter.local || !allowOnline) {
+      final locals = localSearch != null ? await localSearch!(trimmed) : const <SonaTrack>[];
+      return SearchResults(tracks: deduplicateAndRankTracks(locals, trimmed));
+    }
+
+    switch (filter) {
+      case SearchSourceFilter.youtubeMusic:
+        final yt = await _safe(() => innerTube.searchMusic(trimmed, limit: limit));
+        return SearchResults(
+          tracks: deduplicateAndRankTracks(yt.tracks, trimmed),
+          albums: yt.albums,
+          artists: yt.artists,
+          playlists: yt.playlists,
+        );
+      case SearchSourceFilter.youtubeVideos:
+        final ytv = await _safe(() => innerTube.searchVideos(trimmed, limit: limit));
+        return SearchResults(tracks: deduplicateAndRankTracks(ytv.tracks, trimmed));
+      case SearchSourceFilter.soundcloud:
+        final sc = await _safe(() => soundCloud.search(trimmed, limit: limit));
+        return SearchResults(
+          tracks: deduplicateAndRankTracks(sc.tracks, trimmed),
+          playlists: sc.playlists,
+        );
+      case SearchSourceFilter.local:
+        return const SearchResults();
+      case SearchSourceFilter.all:
+        final futures = await Future.wait([
+          localSearch != null ? localSearch!(trimmed) : Future.value(const <SonaTrack>[]),
+          _safe(() => innerTube.searchWithMode(trimmed, limit: limit)),
+          _safe(() => soundCloud.search(trimmed, limit: (limit ~/ 2).clamp(8, 15))),
+        ]);
+        final locals = futures[0] as List<SonaTrack>;
+        final yt = futures[1] as SearchResults;
+        final sc = futures[2] as SearchResults;
+
+        final ranked = deduplicateAndRankTracks(
+          [...locals, ...yt.tracks, ...sc.tracks],
+          trimmed,
+        );
+        return SearchResults(
+          tracks: ranked,
+          albums: yt.albums,
+          artists: yt.artists,
+          playlists: [...yt.playlists, ...sc.playlists],
+        );
+    }
+  }
+
+  Future<SearchResults> _safe(Future<SearchResults> Function() fn) async {
+    try {
+      return await fn();
+    } catch (_) {
+      return const SearchResults();
+    }
+  }
+
+  @override
+  Future<String?> resolveStreamUrl(SonaTrack track, StreamingQuality quality) async {
+    return (await resolveStream(track, quality))?.url;
+  }
+
+  @override
+  Future<ResolvedStream?> resolveStream(SonaTrack track, StreamingQuality quality) {
+    if (soundCloud.supportsTrack(track)) {
+      return soundCloud.resolveStream(track, quality);
+    }
+    return innerTube.resolveStream(track, quality);
+  }
+
+  @override
+  Future<List<SonaTrack>> getAlbumTracks(String albumId) {
+    if (albumId.startsWith('sc_pl_')) {
+      return soundCloud.getAlbumTracks(albumId);
+    }
+    return innerTube.getAlbumTracks(albumId);
+  }
+}
+
+/// Normalizes track titles/artists for deduplication and fuzzy matching.
+String normalizeTrackText(String text) {
+  var s = text.toLowerCase();
+  s = s.replaceAll(RegExp(r'\b(feat|ft|featuring)\.?\b.*'), '');
+  s = s.replaceAll(
+    RegExp(
+      r'[\(\[\{]\s*(official\s+(music\s+)?(audio|video|visualizer|lyric\s+video|lyrics?)|lyric\s+video|lyrics?|audio|video|music\s+video|visualizer|hd|hq|4k|prod\.?[^)\]]*)\s*[\)\]\}]',
+    ),
+    '',
+  );
+  s = s.replaceAll(RegExp(r'[^\p{L}\p{N}\s]+', unicode: true), ' ');
+  s = s.replaceAll(RegExp(r'\s+'), ' ').trim();
+  return s;
+}
+
+/// Preserves distinct remix/slowed/cover/live variants during deduplication.
+String _variantSignature(String title) {
+  final lower = title.toLowerCase();
+  final tags = <String>[];
+  for (final k in const [
+    'remix',
+    'slowed',
+    'reverb',
+    'sped up',
+    'nightcore',
+    'acoustic',
+    'live',
+    'cover',
+    'instrumental',
+    'karaoke',
+    'extended',
+    'vip',
+    'edit',
+    'flip',
+    'bootleg',
+    'ремикс',
+    'кавер',
+    'лайв',
+  ]) {
+    if (lower.contains(k)) tags.add(k);
+  }
+  return tags.join(',');
+}
+
+/// Deduplicates tracks by exact ID and normalized (artist, title, variant),
+/// then ranks exact matches and high token-overlap hits first.
+List<SonaTrack> deduplicateAndRankTracks(List<SonaTrack> tracks, String query) {
+  final seenIds = <String>{};
+  final seenKeys = <String>{};
+  final deduped = <SonaTrack>[];
+
+  for (final t in tracks) {
+    if (!seenIds.add(t.id)) continue;
+    final normTitle = normalizeTrackText(t.title);
+    final normArtist = normalizeTrackText(t.artist);
+    final variant = _variantSignature(t.title);
+    final key = '$normArtist|$normTitle|$variant';
+    if (normTitle.isNotEmpty && !seenKeys.add(key)) {
+      continue;
+    }
+    deduped.add(t);
+  }
+
+  final normQuery = normalizeTrackText(query);
+  if (normQuery.isEmpty) return deduped;
+  final queryTokens = normQuery.split(' ').where((w) => w.length > 1).toSet();
+
+  int score(SonaTrack t) {
+    var s = 0;
+    final nt = normalizeTrackText(t.title);
+    final na = normalizeTrackText(t.artist);
+    final combined = '$na $nt';
+
+    if (nt == normQuery) {
+      s += 120;
+    } else if (na == normQuery) {
+      s += 100;
+    } else if (combined == normQuery) {
+      s += 130;
+    } else if (nt.contains(normQuery) || normQuery.contains(nt) && nt.length >= 3) {
+      s += 70;
+    } else if (combined.contains(normQuery)) {
+      s += 55;
+    }
+
+    if (queryTokens.isNotEmpty) {
+      final trackTokens = combined.split(' ').where((w) => w.length > 1).toSet();
+      final overlap = queryTokens.intersection(trackTokens).length;
+      s += (overlap * 25) ~/ queryTokens.length;
+    }
+
+    if (t.sourceType == TrackSourceType.local) s += 12;
+    if (!t.isVideoTrack && t.id.startsWith('yt_')) s += 8;
+    if (t.isFavorite) s += 5;
+    if (t.isOfflineAvailable) s += 4;
+    return s;
+  }
+
+  final indexed = List<(int, int, SonaTrack)>.generate(
+    deduped.length,
+    (i) => (score(deduped[i]), i, deduped[i]),
+  );
+  indexed.sort((a, b) {
+    final cmp = b.$1.compareTo(a.$1);
+    return cmp != 0 ? cmp : a.$2.compareTo(b.$2);
+  });
+  return indexed.map((e) => e.$3).toList(growable: false);
+}

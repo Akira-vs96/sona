@@ -8,6 +8,8 @@ enum StreamingQuality { flac, kbps320, kbps192 }
 
 enum SourceFilter { all, online, offline, local }
 
+enum SearchSourceFilter { all, youtubeMusic, youtubeVideos, soundcloud, local }
+
 enum SonaThemeMode { dark, light, system }
 
 class SonaTrack {
@@ -31,6 +33,7 @@ class SonaTrack {
     this.waveform = const [],
     this.fileSizeBytes = 0,
     this.addedAt,
+    this.isVideoTrack = false,
   });
 
   final String id;
@@ -52,6 +55,14 @@ class SonaTrack {
   final List<double> waveform;
   final int fileSizeBytes;
   final DateTime? addedAt;
+  final bool isVideoTrack;
+
+  String get sourceTag {
+    if (sourceType == TrackSourceType.local) return 'LOCAL';
+    if (id.startsWith('sc_')) return 'SC';
+    if (id.startsWith('yt_')) return 'YT';
+    return 'ONLINE';
+  }
 
   bool get isOfflineAvailable =>
       sourceType == TrackSourceType.local || (isDownloaded && cachedPath != null);
@@ -115,6 +126,7 @@ class SonaTrack {
     List<double>? waveform,
     int? fileSizeBytes,
     DateTime? addedAt,
+    bool? isVideoTrack,
   }) {
     return SonaTrack(
       id: id,
@@ -136,6 +148,7 @@ class SonaTrack {
       waveform: waveform ?? this.waveform,
       fileSizeBytes: fileSizeBytes ?? this.fileSizeBytes,
       addedAt: addedAt ?? this.addedAt,
+      isVideoTrack: isVideoTrack ?? this.isVideoTrack,
     );
   }
 

@@ -5,6 +5,7 @@ import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
 import 'package:sona/shared/widgets/eq_panel.dart';
+import 'package:sona/shared/widgets/playlist_import_dialog.dart';
 import 'package:sona/shared/widgets/sona_artwork.dart';
 import 'package:sona/shared/widgets/studio_badges.dart';
 import 'package:sona/shared/widgets/track_context_menu.dart';
@@ -126,6 +127,9 @@ class _MobileSearchScreenState extends ConsumerState<MobileSearchScreen> {
     final state = ref.watch(sonaControllerProvider);
     final controller = ref.read(sonaControllerProvider.notifier);
     final p = context.palette;
+    if (state.searchQuery.isNotEmpty && _ctrl.text != state.searchQuery) {
+      _ctrl.text = state.searchQuery;
+    }
 
     return Padding(
       padding: const EdgeInsets.all(16),
@@ -145,17 +149,18 @@ class _MobileSearchScreenState extends ConsumerState<MobileSearchScreen> {
             child: Row(
               children: [
                 for (final (f, label) in const [
-                  (SourceFilter.all, 'Всё'),
-                  (SourceFilter.online, 'Онлайн'),
-                  (SourceFilter.offline, 'Оффлайн'),
-                  (SourceFilter.local, 'Локальные'),
+                  (SearchSourceFilter.all, 'Все'),
+                  (SearchSourceFilter.youtubeMusic, 'YouTube Music'),
+                  (SearchSourceFilter.youtubeVideos, 'YouTube (ремиксы)'),
+                  (SearchSourceFilter.soundcloud, 'SoundCloud'),
+                  (SearchSourceFilter.local, 'Локальные'),
                 ])
                   Padding(
                     padding: const EdgeInsets.only(right: 6),
                     child: ChoiceChip(
                       label: Text(label, style: const TextStyle(fontSize: 12)),
-                      selected: state.sourceFilter == f,
-                      onSelected: (_) => controller.setSourceFilter(f),
+                      selected: state.searchSourceFilter == f,
+                      onSelected: (_) => controller.setSearchSourceFilter(f),
                     ),
                   ),
               ],
@@ -272,6 +277,15 @@ class _MobileSearchScreenState extends ConsumerState<MobileSearchScreen> {
                                       trailing: Row(
                                         mainAxisSize: MainAxisSize.min,
                                         children: [
+                                          FormatBadge(label: t.sourceTag),
+                                          IconButton(
+                                            icon: Icon(
+                                              t.isFavorite ? Icons.favorite : Icons.favorite_border,
+                                              size: 18,
+                                              color: t.isFavorite ? p.accent : p.textSecondary,
+                                            ),
+                                            onPressed: () => controller.toggleFavorite(t),
+                                          ),
                                           IconButton(
                                             icon: Icon(
                                               t.isOfflineAvailable ? Icons.check_circle : Icons.download_outlined,
@@ -348,39 +362,47 @@ class _MobileLibraryScreenState extends ConsumerState<MobileLibraryScreen> {
             child: switch (_tab) {
               0 => Column(
                   children: [
-                    Align(
-                      alignment: Alignment.centerRight,
-                      child: OutlinedButton.icon(
-                        onPressed: () async {
-                          final ctrl = TextEditingController();
-                          final name = await showDialog<String>(
-                            context: context,
-                            builder: (ctx) => AlertDialog(
-                              title: const Text('Новый плейлист', style: TextStyle(fontSize: 15)),
-                              content: TextField(
-                                controller: ctrl,
-                                autofocus: true,
-                                decoration: const InputDecoration(hintText: 'Название плейлиста'),
-                                onSubmitted: (v) => Navigator.pop(ctx, v),
-                              ),
-                              actions: [
-                                TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Отмена')),
-                                FilledButton(
-                                  style: FilledButton.styleFrom(backgroundColor: ctx.palette.accent),
-                                  onPressed: () => Navigator.pop(ctx, ctrl.text),
-                                  child: const Text('Создать'),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [
+                        OutlinedButton.icon(
+                          onPressed: () => showPlaylistImportModal(context, ref),
+                          icon: const Icon(Icons.file_download_outlined, size: 16),
+                          label: const Text('Импорт'),
+                        ),
+                        const SizedBox(width: 8),
+                        OutlinedButton.icon(
+                          onPressed: () async {
+                            final ctrl = TextEditingController();
+                            final name = await showDialog<String>(
+                              context: context,
+                              builder: (ctx) => AlertDialog(
+                                title: const Text('Новый плейлист', style: TextStyle(fontSize: 15)),
+                                content: TextField(
+                                  controller: ctrl,
+                                  autofocus: true,
+                                  decoration: const InputDecoration(hintText: 'Название плейлиста'),
+                                  onSubmitted: (v) => Navigator.pop(ctx, v),
                                 ),
-                              ],
-                            ),
-                          );
-                          ctrl.dispose();
-                          if (name != null && name.trim().isNotEmpty) {
-                            await controller.createPlaylist(name.trim());
-                          }
-                        },
-                        icon: const Icon(Icons.add, size: 16),
-                        label: const Text('Новый плейлист'),
-                      ),
+                                actions: [
+                                  TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Отмена')),
+                                  FilledButton(
+                                    style: FilledButton.styleFrom(backgroundColor: ctx.palette.accent),
+                                    onPressed: () => Navigator.pop(ctx, ctrl.text),
+                                    child: const Text('Создать'),
+                                  ),
+                                ],
+                              ),
+                            );
+                            ctrl.dispose();
+                            if (name != null && name.trim().isNotEmpty) {
+                              await controller.createPlaylist(name.trim());
+                            }
+                          },
+                          icon: const Icon(Icons.add, size: 16),
+                          label: const Text('Новый'),
+                        ),
+                      ],
                     ),
                     Expanded(
                       child: state.playlists.isEmpty
@@ -494,6 +516,16 @@ class MobilePlaylistDetailScreen extends ConsumerWidget {
               tooltip: 'Скачать плейлист',
               icon: const Icon(Icons.download_outlined, size: 20),
               onPressed: tracks.isEmpty ? null : () => controller.downloadPlaylist(pl.id),
+            ),
+            PopupMenuButton<bool>(
+              tooltip: 'Экспортировать плейлист',
+              enabled: tracks.isNotEmpty,
+              icon: const Icon(Icons.file_upload_outlined, size: 20),
+              onSelected: (asJson) => controller.exportPlaylist(pl, asJson: asJson),
+              itemBuilder: (_) => const [
+                PopupMenuItem(value: false, child: Text('Экспорт в .m3u8')),
+                PopupMenuItem(value: true, child: Text('Экспорт в .json')),
+              ],
             ),
             IconButton(
               tooltip: 'Переименовать',

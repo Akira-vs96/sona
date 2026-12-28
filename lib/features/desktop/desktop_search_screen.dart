@@ -73,19 +73,20 @@ class _DesktopSearchScreenState extends ConsumerState<DesktopSearchScreen> {
                   }),
                 ),
               ),
-              DropdownButton<SourceFilter>(
-                value: state.sourceFilter,
+              DropdownButton<SearchSourceFilter>(
+                value: state.searchSourceFilter,
                 underline: const SizedBox.shrink(),
                 dropdownColor: p.surface,
                 style: TextStyle(fontSize: 12, color: p.textPrimary),
                 items: const [
-                  DropdownMenuItem(value: SourceFilter.all, child: Text('Онлайн + Оффлайн')),
-                  DropdownMenuItem(value: SourceFilter.online, child: Text('Онлайн')),
-                  DropdownMenuItem(value: SourceFilter.offline, child: Text('Оффлайн')),
-                  DropdownMenuItem(value: SourceFilter.local, child: Text('Локальные')),
+                  DropdownMenuItem(value: SearchSourceFilter.all, child: Text('Все')),
+                  DropdownMenuItem(value: SearchSourceFilter.youtubeMusic, child: Text('YouTube Music')),
+                  DropdownMenuItem(value: SearchSourceFilter.youtubeVideos, child: Text('YouTube (ремиксы)')),
+                  DropdownMenuItem(value: SearchSourceFilter.soundcloud, child: Text('SoundCloud')),
+                  DropdownMenuItem(value: SearchSourceFilter.local, child: Text('Локальные')),
                 ],
                 onChanged: (v) {
-                  if (v != null) controller.setSourceFilter(v);
+                  if (v != null) controller.setSearchSourceFilter(v);
                 },
               ),
             ],
@@ -224,6 +225,8 @@ class _DesktopSearchScreenState extends ConsumerState<DesktopSearchScreen> {
                           trailing: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
+                              FormatBadge(label: t.sourceTag),
+                              const SizedBox(width: 4),
                               FormatBadge(label: t.formatBadge),
                               const SizedBox(width: 4),
                               IconButton(
@@ -313,6 +316,8 @@ class _DesktopSearchScreenState extends ConsumerState<DesktopSearchScreen> {
             trailing: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
+                FormatBadge(label: t.sourceTag),
+                const SizedBox(width: 4),
                 FormatBadge(label: t.formatBadge),
                 const SizedBox(width: 8),
                 Text(t.durationLabel, style: TextStyle(fontSize: 12, color: p.textSecondary)),

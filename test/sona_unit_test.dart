@@ -21,6 +21,8 @@ class _FakeMusicSource implements MusicSource {
   @override
   String get displayName => 'Fake';
   @override
+  bool supportsTrack(SonaTrack track) => true;
+  @override
   Future<List<SonaTrack>> getAlbumTracks(String albumId) async => const [];
   @override
   Future<String?> resolveStreamUrl(SonaTrack track, StreamingQuality quality) async =>
