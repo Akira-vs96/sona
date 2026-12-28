@@ -1,0 +1,494 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:drift/drift.dart';
+import 'package:drift/native.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+import 'package:sona/core/models/sona_models.dart';
+
+/// Fast, offline-first SQLite database with WAL mode and indexed queries.
+/// Uses Drift's raw SQLite executor in a background isolate to avoid codegen drift
+/// while preserving full type safety and zero main-thread I/O.
+class SonaDatabase {
+  SonaDatabase(this._executor);
+
+  final QueryExecutor _executor;
+  late final _SonaDriftDb _db = _SonaDriftDb(_executor);
+
+  static Future<SonaDatabase> openPersistent({String? customPath}) async {
+    final String dbPath;
+    if (customPath != null && customPath.isNotEmpty) {
+      dbPath = customPath;
+    } else {
+      final dir = await getApplicationSupportDirectory();
+      await dir.create(recursive: true);
+      dbPath = p.join(dir.path, 'sona.sqlite');
+    }
+    final executor = NativeDatabase.createInBackground(
+      File(dbPath),
+      setup: (rawDb) {
+        rawDb.execute('PRAGMA journal_mode = WAL;');
+        rawDb.execute('PRAGMA synchronous = NORMAL;');
+        rawDb.execute('PRAGMA cache_size = -8000;');
+        rawDb.execute('PRAGMA temp_store = MEMORY;');
+        rawDb.execute('PRAGMA foreign_keys = ON;');
+      },
+    );
+    final db = SonaDatabase(executor);
+    await db.initSchema();
+    return db;
+  }
+
+  static Future<SonaDatabase> openInMemory() async {
+    final executor = NativeDatabase.memory(
+      setup: (rawDb) {
+        rawDb.execute('PRAGMA foreign_keys = ON;');
+      },
+    );
+    final db = SonaDatabase(executor);
+    await db.initSchema();
+    return db;
+  }
+
+  Future<void> initSchema() async {
+    await _db.customStatement('''
+      CREATE TABLE IF NOT EXISTS tracks (
+        id TEXT PRIMARY KEY,
+        source_type TEXT NOT NULL,
+        title TEXT NOT NULL,
+        artist TEXT NOT NULL,
+        album TEXT NOT NULL,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        format TEXT NOT NULL DEFAULT 'OPUS',
+        sample_rate INTEGER,
+        bit_depth INTEGER,
+        bitrate_kbps INTEGER,
+        artwork_url TEXT,
+        local_path TEXT,
+        cached_path TEXT,
+        is_downloaded INTEGER NOT NULL DEFAULT 0,
+        is_favorite INTEGER NOT NULL DEFAULT 0,
+        waveform_json TEXT,
+        file_size_bytes INTEGER NOT NULL DEFAULT 0,
+        added_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        deleted_at INTEGER
+      );
+    ''');
+    await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_tracks_title ON tracks(title);');
+    await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist);');
+    await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks(album);');
+    await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_tracks_downloaded ON tracks(is_downloaded);');
+    await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_tracks_favorite ON tracks(is_favorite);');
+    await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_tracks_updated ON tracks(updated_at);');
+
+    await _db.customStatement('''
+      CREATE TABLE IF NOT EXISTS playlists (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        deleted_at INTEGER
+      );
+    ''');
+    await _db.customStatement('''
+      CREATE TABLE IF NOT EXISTS playlist_tracks (
+        playlist_id TEXT NOT NULL,
+        track_id TEXT NOT NULL,
+        position INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        deleted_at INTEGER,
+        PRIMARY KEY (playlist_id, track_id)
+      );
+    ''');
+    await _db.customStatement('''
+      CREATE TABLE IF NOT EXISTS play_history (
+        id TEXT PRIMARY KEY,
+        track_id TEXT NOT NULL,
+        played_at INTEGER NOT NULL,
+        position_ms INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+      );
+    ''');
+    await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_history_played ON play_history(played_at DESC);');
+
+    await _db.customStatement('''
+      CREATE TABLE IF NOT EXISTS local_folders (
+        path TEXT PRIMARY KEY,
+        track_count INTEGER NOT NULL DEFAULT 0,
+        last_scanned_at INTEGER
+      );
+    ''');
+    await _db.customStatement('''
+      CREATE TABLE IF NOT EXISTS lyrics_cache (
+        track_key TEXT PRIMARY KEY,
+        synced_lrc TEXT,
+        plain_lyrics TEXT,
+        cached_at INTEGER NOT NULL
+      );
+    ''');
+    await _db.customStatement('''
+      CREATE TABLE IF NOT EXISTS kv_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    ''');
+  }
+
+  SonaTrack _rowToTrack(QueryRow r) {
+    final sourceStr = r.read<String>('source_type');
+    return SonaTrack(
+      id: r.read<String>('id'),
+      sourceType: sourceStr == 'local' ? TrackSourceType.local : TrackSourceType.online,
+      title: r.read<String>('title'),
+      artist: r.read<String>('artist'),
+      album: r.read<String>('album'),
+      durationMs: r.read<int>('duration_ms'),
+      format: r.read<String>('format'),
+      sampleRate: r.readNullable<int>('sample_rate'),
+      bitDepth: r.readNullable<int>('bit_depth'),
+      bitrateKbps: r.readNullable<int>('bitrate_kbps'),
+      artworkUrl: r.readNullable<String>('artwork_url'),
+      localPath: r.readNullable<String>('local_path'),
+      cachedPath: r.readNullable<String>('cached_path'),
+      isDownloaded: r.read<int>('is_downloaded') == 1,
+      isFavorite: r.read<int>('is_favorite') == 1,
+      waveform: SonaTrack.parseWaveformJson(r.readNullable<String>('waveform_json')),
+      fileSizeBytes: r.read<int>('file_size_bytes'),
+      addedAt: DateTime.fromMillisecondsSinceEpoch(r.read<int>('added_at')),
+    );
+  }
+
+  Future<void> upsertTrack(SonaTrack t) async {
+    await upsertTracksBatch([t]);
+  }
+
+  Future<void> upsertTracksBatch(List<SonaTrack> tracks) async {
+    if (tracks.isEmpty) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _db.transaction(() async {
+      for (final t in tracks) {
+        final added = (t.addedAt ?? DateTime.now()).millisecondsSinceEpoch;
+        final wfJson = t.waveform.isNotEmpty ? jsonEncode(t.waveform) : null;
+        await _db.customStatement(
+          '''
+          INSERT INTO tracks (
+            id, source_type, title, artist, album, duration_ms, format,
+            sample_rate, bit_depth, bitrate_kbps, artwork_url, local_path,
+            cached_path, is_downloaded, is_favorite, waveform_json,
+            file_size_bytes, added_at, updated_at, deleted_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+          ON CONFLICT(id) DO UPDATE SET
+            title = excluded.title,
+            artist = excluded.artist,
+            album = excluded.album,
+            duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE tracks.duration_ms END,
+            format = excluded.format,
+            sample_rate = COALESCE(excluded.sample_rate, tracks.sample_rate),
+            bit_depth = COALESCE(excluded.bit_depth, tracks.bit_depth),
+            bitrate_kbps = COALESCE(excluded.bitrate_kbps, tracks.bitrate_kbps),
+            artwork_url = COALESCE(excluded.artwork_url, tracks.artwork_url),
+            local_path = COALESCE(excluded.local_path, tracks.local_path),
+            cached_path = COALESCE(excluded.cached_path, tracks.cached_path),
+            is_downloaded = MAX(tracks.is_downloaded, excluded.is_downloaded),
+            waveform_json = COALESCE(excluded.waveform_json, tracks.waveform_json),
+            file_size_bytes = CASE WHEN excluded.file_size_bytes > 0 THEN excluded.file_size_bytes ELSE tracks.file_size_bytes END,
+            updated_at = excluded.updated_at,
+            deleted_at = NULL
+          ''',
+          [
+            t.id,
+            t.sourceType == TrackSourceType.local ? 'local' : 'online',
+            t.title,
+            t.artist,
+            t.album,
+            t.durationMs,
+            t.format,
+            t.sampleRate,
+            t.bitDepth,
+            t.bitrateKbps,
+            t.artworkUrl,
+            t.localPath,
+            t.cachedPath,
+            t.isDownloaded ? 1 : 0,
+            t.isFavorite ? 1 : 0,
+            wfJson,
+            t.fileSizeBytes,
+            added,
+            now,
+          ],
+        );
+      }
+    });
+  }
+
+  Future<List<SonaTrack>> getAllTracks({int limit = 1000}) async {
+    final rows = await _db.customSelect(
+      'SELECT * FROM tracks WHERE deleted_at IS NULL ORDER BY added_at DESC LIMIT ?',
+      variables: [Variable.withInt(limit)],
+    ).get();
+    return rows.map(_rowToTrack).toList(growable: false);
+  }
+
+  Future<List<SonaTrack>> getDownloadedTracks() async {
+    final rows = await _db.customSelect(
+      "SELECT * FROM tracks WHERE deleted_at IS NULL AND (is_downloaded = 1 OR source_type = 'local') ORDER BY added_at DESC",
+    ).get();
+    return rows.map(_rowToTrack).toList(growable: false);
+  }
+
+  Future<List<SonaTrack>> getFavoriteTracks() async {
+    final rows = await _db.customSelect(
+      'SELECT * FROM tracks WHERE deleted_at IS NULL AND is_favorite = 1 ORDER BY updated_at DESC',
+    ).get();
+    return rows.map(_rowToTrack).toList(growable: false);
+  }
+
+  Future<List<SonaTrack>> searchLocalTracks(String query, {SourceFilter filter = SourceFilter.all}) async {
+    final q = '%${query.trim()}%';
+    String filterSql = '';
+    if (filter == SourceFilter.offline) {
+      filterSql = "AND (is_downloaded = 1 OR source_type = 'local')";
+    } else if (filter == SourceFilter.local) {
+      filterSql = "AND source_type = 'local'";
+    } else if (filter == SourceFilter.online) {
+      filterSql = "AND source_type = 'online'";
+    }
+    final rows = await _db.customSelect(
+      '''
+      SELECT * FROM tracks
+      WHERE deleted_at IS NULL
+      $filterSql
+      AND (title LIKE ? OR artist LIKE ? OR album LIKE ?)
+      ORDER BY is_favorite DESC, added_at DESC
+      LIMIT 200
+      ''',
+      variables: [
+        Variable.withString(q),
+        Variable.withString(q),
+        Variable.withString(q),
+      ],
+    ).get();
+    return rows.map(_rowToTrack).toList(growable: false);
+  }
+
+  Future<void> setFavorite(String trackId, bool favorite) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _db.customStatement(
+      'UPDATE tracks SET is_favorite = ?, updated_at = ? WHERE id = ?',
+      [favorite ? 1 : 0, now, trackId],
+    );
+  }
+
+  Future<void> markDownloaded(String trackId, String cachedPath, int sizeBytes) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _db.customStatement(
+      'UPDATE tracks SET cached_path = ?, is_downloaded = 1, file_size_bytes = ?, updated_at = ? WHERE id = ?',
+      [cachedPath, sizeBytes, now, trackId],
+    );
+  }
+
+  Future<void> clearCachedTrack(String trackId) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _db.customStatement(
+      "UPDATE tracks SET cached_path = NULL, is_downloaded = CASE WHEN source_type = 'local' THEN 1 ELSE 0 END, updated_at = ? WHERE id = ?",
+      [now, trackId],
+    );
+  }
+
+  Future<void> saveWaveform(String trackId, List<double> waveform) async {
+    await _db.customStatement(
+      'UPDATE tracks SET waveform_json = ? WHERE id = ?',
+      [jsonEncode(waveform), trackId],
+    );
+  }
+
+  Future<int> getCachedBytesTotal() async {
+    final row = await _db.customSelect(
+      "SELECT COALESCE(SUM(file_size_bytes), 0) AS total FROM tracks WHERE source_type = 'online' AND is_downloaded = 1 AND deleted_at IS NULL",
+    ).getSingle();
+    return row.read<int>('total');
+  }
+
+  Future<void> recordPlay(String trackId, {int positionMs = 0}) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final id = 'hist_${trackId}_$now';
+    await _db.customStatement(
+      'INSERT INTO play_history (id, track_id, played_at, position_ms, updated_at) VALUES (?, ?, ?, ?, ?)',
+      [id, trackId, now, positionMs, now],
+    );
+  }
+
+  Future<List<SonaTrack>> getRecentlyPlayed({int limit = 12}) async {
+    final rows = await _db.customSelect(
+      '''
+      SELECT t.* FROM tracks t
+      INNER JOIN (
+        SELECT track_id, MAX(played_at) AS last_play
+        FROM play_history
+        GROUP BY track_id
+      ) h ON h.track_id = t.id
+      WHERE t.deleted_at IS NULL
+      ORDER BY h.last_play DESC
+      LIMIT ?
+      ''',
+      variables: [Variable.withInt(limit)],
+    ).get();
+    return rows.map(_rowToTrack).toList(growable: false);
+  }
+
+  // Playlists
+  Future<List<SonaPlaylist>> getPlaylists() async {
+    final rows = await _db.customSelect(
+      '''
+      SELECT p.id, p.name, p.updated_at,
+        (SELECT COUNT(*) FROM playlist_tracks pt WHERE pt.playlist_id = p.id AND pt.deleted_at IS NULL) AS track_count
+      FROM playlists p
+      WHERE p.deleted_at IS NULL
+      ORDER BY p.updated_at DESC
+      ''',
+    ).get();
+    return rows
+        .map((r) => SonaPlaylist(
+              id: r.read<String>('id'),
+              name: r.read<String>('name'),
+              trackCount: r.read<int>('track_count'),
+              updatedAt: DateTime.fromMillisecondsSinceEpoch(r.read<int>('updated_at')),
+            ))
+        .toList(growable: false);
+  }
+
+  Future<void> createPlaylist(String id, String name) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _db.customStatement(
+      'INSERT INTO playlists (id, name, updated_at, deleted_at) VALUES (?, ?, ?, NULL) ON CONFLICT(id) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at, deleted_at = NULL',
+      [id, name, now],
+    );
+  }
+
+  Future<void> addTracksToPlaylist(String playlistId, List<String> trackIds) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _db.transaction(() async {
+      for (var i = 0; i < trackIds.length; i++) {
+        await _db.customStatement(
+          '''
+          INSERT INTO playlist_tracks (playlist_id, track_id, position, updated_at, deleted_at)
+          VALUES (?, ?, ?, ?, NULL)
+          ON CONFLICT(playlist_id, track_id) DO UPDATE SET position = excluded.position, updated_at = excluded.updated_at, deleted_at = NULL
+          ''',
+          [playlistId, trackIds[i], i, now],
+        );
+      }
+    });
+  }
+
+  Future<List<SonaTrack>> getPlaylistTracks(String playlistId) async {
+    final rows = await _db.customSelect(
+      '''
+      SELECT t.* FROM tracks t
+      INNER JOIN playlist_tracks pt ON pt.track_id = t.id
+      WHERE pt.playlist_id = ? AND pt.deleted_at IS NULL AND t.deleted_at IS NULL
+      ORDER BY pt.position ASC
+      ''',
+      variables: [Variable.withString(playlistId)],
+    ).get();
+    return rows.map(_rowToTrack).toList(growable: false);
+  }
+
+  // Local folders
+  Future<List<LocalFolderInfo>> getLocalFolders() async {
+    final rows = await _db.customSelect('SELECT * FROM local_folders ORDER BY path ASC').get();
+    return rows
+        .map((r) => LocalFolderInfo(
+              path: r.read<String>('path'),
+              trackCount: r.read<int>('track_count'),
+              lastScannedAt: r.readNullable<int>('last_scanned_at') != null
+                  ? DateTime.fromMillisecondsSinceEpoch(r.read<int>('last_scanned_at'))
+                  : null,
+            ))
+        .toList(growable: false);
+  }
+
+  Future<void> upsertLocalFolder(String path, int trackCount) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _db.customStatement(
+      '''
+      INSERT INTO local_folders (path, track_count, last_scanned_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(path) DO UPDATE SET track_count = excluded.track_count, last_scanned_at = excluded.last_scanned_at
+      ''',
+      [path, trackCount, now],
+    );
+  }
+
+  Future<void> removeLocalFolder(String path) async {
+    await _db.customStatement('DELETE FROM local_folders WHERE path = ?', [path]);
+  }
+
+  // Lyrics cache
+  Future<({String? syncedLrc, String? plainLyrics})?> getCachedLyrics(String trackKey) async {
+    final row = await _db.customSelect(
+      'SELECT synced_lrc, plain_lyrics FROM lyrics_cache WHERE track_key = ?',
+      variables: [Variable.withString(trackKey)],
+    ).getSingleOrNull();
+    if (row == null) return null;
+    return (
+      syncedLrc: row.readNullable<String>('synced_lrc'),
+      plainLyrics: row.readNullable<String>('plain_lyrics'),
+    );
+  }
+
+  Future<void> saveLyricsCache(String trackKey, String? syncedLrc, String? plainLyrics) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _db.customStatement(
+      '''
+      INSERT INTO lyrics_cache (track_key, synced_lrc, plain_lyrics, cached_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(track_key) DO UPDATE SET
+        synced_lrc = excluded.synced_lrc,
+        plain_lyrics = excluded.plain_lyrics,
+        cached_at = excluded.cached_at
+      ''',
+      [trackKey, syncedLrc, plainLyrics, now],
+    );
+  }
+
+  // Settings
+  Future<String?> getSetting(String key) async {
+    final row = await _db.customSelect(
+      'SELECT value FROM kv_settings WHERE key = ?',
+      variables: [Variable.withString(key)],
+    ).getSingleOrNull();
+    return row?.read<String>('value');
+  }
+
+  Future<void> setSetting(String key, String value) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _db.customStatement(
+      '''
+      INSERT INTO kv_settings (key, value, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+      ''',
+      [key, value, now],
+    );
+  }
+
+  Future<Map<String, String>> getAllSettings() async {
+    final rows = await _db.customSelect('SELECT key, value FROM kv_settings').get();
+    return {for (final r in rows) r.read<String>('key'): r.read<String>('value')};
+  }
+
+  Future<void> close() => _db.close();
+}
+
+class _SonaDriftDb extends GeneratedDatabase {
+  _SonaDriftDb(super.e);
+
+  @override
+  int get schemaVersion => 1;
+
+  @override
+  Iterable<TableInfo<Table, dynamic>> get allTables => const [];
+}
