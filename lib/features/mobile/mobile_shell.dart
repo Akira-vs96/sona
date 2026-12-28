@@ -1,0 +1,168 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:sona/core/models/sona_models.dart';
+import 'package:sona/core/providers/sona_providers.dart';
+import 'package:sona/core/theme/sona_theme.dart';
+import 'package:sona/features/mobile/mobile_player_sheet.dart';
+import 'package:sona/features/mobile/mobile_screens.dart';
+import 'package:sona/shared/widgets/lifecycle_ticker_gate.dart';
+import 'package:sona/shared/widgets/sona_artwork.dart';
+
+class MobileShell extends ConsumerWidget {
+  const MobileShell({super.key});
+
+  void _openPlayer(BuildContext context) {
+    Navigator.of(context).push(
+      PageRouteBuilder<void>(
+        pageBuilder: (_, _, _) => const MobilePlayerScreen(),
+        transitionsBuilder: (_, anim, _, child) => SlideTransition(
+          position: Tween<Offset>(begin: const Offset(0, 1), end: Offset.zero).animate(anim),
+          child: child,
+        ),
+        transitionDuration: const Duration(milliseconds: 220),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final state = ref.watch(sonaControllerProvider);
+    final controller = ref.read(sonaControllerProvider.notifier);
+    final services = ref.read(sonaServicesProvider);
+    final p = context.palette;
+
+    final body = switch (state.mobileTab) {
+      MobileTab.home => const MobileHomeScreen(),
+      MobileTab.search => const MobileSearchScreen(),
+      MobileTab.library => const MobileLibraryScreen(),
+      MobileTab.settings => const MobileSettingsScreen(),
+    };
+
+    return LifecycleTickerGate(
+      isActiveListenable: services.lifecycle.isUiActive,
+      child: Scaffold(
+        backgroundColor: p.bg,
+        body: SafeArea(child: body),
+        bottomNavigationBar: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            // Compact swipeable MiniPlayer directly above bottom navigation
+            ValueListenableBuilder<SonaTrack?>(
+              valueListenable: services.audio.currentTrack,
+              builder: (ctx, track, _) {
+                if (track == null) return const SizedBox.shrink();
+                return GestureDetector(
+                  onTap: () => _openPlayer(context),
+                  onVerticalDragEnd: (d) {
+                    if ((d.primaryVelocity ?? 0) < -180) _openPlayer(context);
+                  },
+                  onHorizontalDragEnd: (d) {
+                    final v = d.primaryVelocity ?? 0;
+                    if (v < -250) {
+                      services.audio.next();
+                    } else if (v > 250) {
+                      services.audio.previous();
+                    }
+                  },
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: p.shell,
+                      border: Border(top: BorderSide(color: p.border, width: 1)),
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        ValueListenableBuilder<PlaybackProgress>(
+                          valueListenable: services.audio.progress,
+                          builder: (_, prog, _) => LinearProgressIndicator(
+                            value: prog.ratio,
+                            minHeight: 2,
+                            backgroundColor: p.border,
+                            color: p.accent,
+                          ),
+                        ),
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                          child: Row(
+                            children: [
+                              SonaArtwork(url: track.artworkUrl, size: 40, borderRadius: 6),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(track.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500)),
+                                    Text(track.artist, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: p.textSecondary)),
+                                  ],
+                                ),
+                              ),
+                              ValueListenableBuilder<bool>(
+                                valueListenable: services.audio.isPlaying,
+                                builder: (_, playing, _) => IconButton(
+                                  onPressed: services.audio.togglePlayPause,
+                                  icon: Icon(playing ? Icons.pause : Icons.play_arrow, color: p.textPrimary),
+                                ),
+                              ),
+                              IconButton(
+                                onPressed: services.audio.next,
+                                icon: Icon(Icons.skip_next, color: p.textPrimary),
+                              ),
+                              IconButton(
+                                onPressed: () => controller.toggleFavorite(track),
+                                icon: Icon(
+                                  track.isFavorite ? Icons.favorite : Icons.favorite_border,
+                                  size: 19,
+                                  color: track.isFavorite ? p.accent : p.textSecondary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+            // 4-tab bottom navigation
+            Container(
+              decoration: BoxDecoration(
+                color: p.shell,
+                border: Border(top: BorderSide(color: p.border, width: 1)),
+              ),
+              child: NavigationBarTheme(
+                data: NavigationBarThemeData(
+                  indicatorColor: Colors.transparent,
+                  iconTheme: WidgetStateProperty.resolveWith((states) {
+                    final sel = states.contains(WidgetState.selected);
+                    return IconThemeData(color: sel ? p.accent : p.textSecondary, size: 22);
+                  }),
+                  labelTextStyle: WidgetStateProperty.resolveWith((states) {
+                    final sel = states.contains(WidgetState.selected);
+                    return TextStyle(
+                      fontSize: 11,
+                      fontWeight: sel ? FontWeight.w600 : FontWeight.w400,
+                      color: sel ? p.accent : p.textSecondary,
+                    );
+                  }),
+                ),
+                child: NavigationBar(
+                  height: 60,
+                  backgroundColor: p.shell,
+                  selectedIndex: state.mobileTab.index,
+                  onDestinationSelected: (i) => controller.setMobileTab(MobileTab.values[i]),
+                  destinations: const [
+                    NavigationDestination(icon: Icon(Icons.home_outlined), selectedIcon: Icon(Icons.home), label: 'Главная'),
+                    NavigationDestination(icon: Icon(Icons.search), label: 'Поиск'),
+                    NavigationDestination(icon: Icon(Icons.library_music_outlined), selectedIcon: Icon(Icons.library_music), label: 'Медиатека'),
+                    NavigationDestination(icon: Icon(Icons.settings_outlined), selectedIcon: Icon(Icons.settings), label: 'Настройки'),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

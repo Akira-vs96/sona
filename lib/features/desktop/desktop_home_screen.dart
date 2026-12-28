@@ -1,0 +1,266 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:sona/core/models/sona_models.dart';
+import 'package:sona/core/providers/sona_providers.dart';
+import 'package:sona/core/theme/sona_theme.dart';
+import 'package:sona/shared/widgets/sona_artwork.dart';
+import 'package:sona/shared/widgets/studio_badges.dart';
+
+class DesktopHomeScreen extends ConsumerWidget {
+  const DesktopHomeScreen({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final state = ref.watch(sonaControllerProvider);
+    final controller = ref.read(sonaControllerProvider.notifier);
+    final p = context.palette;
+
+    final continueTracks = state.recentlyPlayed.isNotEmpty
+        ? state.recentlyPlayed.take(6).toList()
+        : state.tracks.take(6).toList();
+
+    return CustomScrollView(
+      slivers: [
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(24, 22, 24, 12),
+          sliver: SliverToBoxAdapter(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Text('Продолжить прослушивание', style: Theme.of(context).textTheme.headlineSmall),
+                    const Spacer(),
+                    TextButton(
+                      onPressed: () => controller.navigateDesktop(DesktopRoute.library),
+                      child: Text('Показать все', style: TextStyle(fontSize: 12, color: p.textSecondary)),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                if (continueTracks.isEmpty)
+                  StudioCard(
+                    child: Row(
+                      children: [
+                        Icon(Icons.library_music_outlined, size: 22, color: p.textSecondary),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Text(
+                            'Медиатека пуста. Добавьте локальную папку или найдите треки через поиск (Ctrl+K).',
+                            style: TextStyle(fontSize: 13, color: p.textSecondary),
+                          ),
+                        ),
+                        FilledButton(
+                          style: FilledButton.styleFrom(backgroundColor: p.accent),
+                          onPressed: () => controller.navigateDesktop(DesktopRoute.search),
+                          child: const Text('Поиск'),
+                        ),
+                      ],
+                    ),
+                  )
+                else
+                  SizedBox(
+                    height: 196,
+                    child: ListView.separated(
+                      scrollDirection: Axis.horizontal,
+                      itemCount: continueTracks.length,
+                      separatorBuilder: (_, _) => const SizedBox(width: 14),
+                      itemBuilder: (ctx, i) {
+                        final t = continueTracks[i];
+                        return InkWell(
+                          onTap: () => controller.playTrack(t, queue: continueTracks),
+                          borderRadius: BorderRadius.circular(8),
+                          child: SizedBox(
+                            width: 144,
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                SonaArtwork(url: t.artworkUrl, size: 144, borderRadius: 8),
+                                const SizedBox(height: 8),
+                                Text(
+                                  t.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w500,
+                                    color: p.textPrimary,
+                                  ),
+                                ),
+                                Text(
+                                  t.artist,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontSize: 11, color: p.textSecondary),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                const SizedBox(height: 24),
+                Text('Недавно добавленные', style: Theme.of(context).textTheme.headlineSmall),
+                const SizedBox(height: 10),
+                _TrackTableHeader(),
+              ],
+            ),
+          ),
+        ),
+        // Virtualized dense track table with fixed itemExtent for steady 60-120 FPS
+        SliverFixedExtentList(
+          itemExtent: 44,
+          delegate: SliverChildBuilderDelegate(
+            (ctx, index) {
+              final track = state.tracks[index];
+              return Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 24),
+                child: _DenseTrackRow(
+                  index: index + 1,
+                  track: track,
+                  onTap: () => controller.playTrack(track, queue: state.tracks),
+                  onFavorite: () => controller.toggleFavorite(track),
+                  onDownload: () => controller.downloadTrack(track),
+                ),
+              );
+            },
+            childCount: state.tracks.length,
+          ),
+        ),
+        const SliverToBoxAdapter(child: SizedBox(height: 24)),
+      ],
+    );
+  }
+}
+
+class _TrackTableHeader extends StatelessWidget {
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    final style = TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: p.textSecondary);
+    return Container(
+      height: 32,
+      padding: const EdgeInsets.symmetric(horizontal: 10),
+      decoration: BoxDecoration(
+        border: Border(bottom: BorderSide(color: p.border, width: 1)),
+      ),
+      child: Row(
+        children: [
+          SizedBox(width: 34, child: Text('#', style: style)),
+          Expanded(flex: 4, child: Text('НАЗВАНИЕ', style: style)),
+          Expanded(flex: 3, child: Text('АЛЬБОМ', style: style)),
+          SizedBox(width: 96, child: Text('ФОРМАТ', style: style)),
+          SizedBox(width: 56, child: Text('ВРЕМЯ', textAlign: TextAlign.right, style: style)),
+          const SizedBox(width: 72),
+        ],
+      ),
+    );
+  }
+}
+
+class _DenseTrackRow extends StatelessWidget {
+  const _DenseTrackRow({
+    required this.index,
+    required this.track,
+    required this.onTap,
+    required this.onFavorite,
+    required this.onDownload,
+  });
+
+  final int index;
+  final SonaTrack track;
+  final VoidCallback onTap;
+  final VoidCallback onFavorite;
+  final VoidCallback onDownload;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    return InkWell(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        decoration: BoxDecoration(
+          border: Border(bottom: BorderSide(color: p.border.withAlpha(110), width: 1)),
+        ),
+        child: Row(
+          children: [
+            SizedBox(
+              width: 34,
+              child: Text('$index', style: TextStyle(fontSize: 12, color: p.textSecondary)),
+            ),
+            Expanded(
+              flex: 4,
+              child: Text.rich(
+                TextSpan(
+                  children: [
+                    TextSpan(
+                      text: track.title,
+                      style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: p.textPrimary),
+                    ),
+                    TextSpan(
+                      text: '  ·  ${track.artist}',
+                      style: TextStyle(fontSize: 12, color: p.textSecondary),
+                    ),
+                  ],
+                ),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            Expanded(
+              flex: 3,
+              child: Text(
+                track.album,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 12, color: p.textSecondary),
+              ),
+            ),
+            SizedBox(
+              width: 96,
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: FormatBadge(label: track.format),
+              ),
+            ),
+            SizedBox(
+              width: 56,
+              child: Text(
+                track.durationLabel,
+                textAlign: TextAlign.right,
+                style: TextStyle(fontSize: 12, color: p.textSecondary),
+              ),
+            ),
+            SizedBox(
+              width: 72,
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  if (track.isOfflineAvailable)
+                    Icon(Icons.check_circle, size: 16, color: p.statusGreen)
+                  else
+                    IconButton(
+                      onPressed: onDownload,
+                      icon: Icon(Icons.download_outlined, size: 16, color: p.textSecondary),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                  IconButton(
+                    onPressed: onFavorite,
+                    icon: Icon(
+                      track.isFavorite ? Icons.favorite : Icons.favorite_border,
+                      size: 16,
+                      color: track.isFavorite ? p.accent : p.textSecondary,
+                    ),
+                    visualDensity: VisualDensity.compact,
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

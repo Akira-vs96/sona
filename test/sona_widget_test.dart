@@ -1,0 +1,81 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:sona/core/database/app_database.dart';
+import 'package:sona/core/models/sona_models.dart';
+import 'package:sona/core/providers/sona_providers.dart';
+import 'package:sona/main.dart';
+
+void main() {
+  testWidgets('renders desktop studio shell and navigates to settings', (tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final db = await SonaDatabase.openInMemory();
+    await db.upsertTrack(const SonaTrack(
+      id: 'demo_1',
+      sourceType: TrackSourceType.local,
+      title: 'Graphite Pulse',
+      artist: 'Sona Studio',
+      album: 'Reference One',
+      durationMs: 215000,
+      format: 'FLAC',
+      sampleRate: 44100,
+      bitDepth: 16,
+      isDownloaded: true,
+    ));
+
+    final services = await SonaServices.bootstrap(
+      overrideDb: db,
+      enableNativePlayer: false,
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [sonaServicesProvider.overrideWithValue(services)],
+        child: const SonaApp(),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Sona'), findsOneWidget);
+    expect(find.text('Продолжить прослушивание'), findsOneWidget);
+    expect(find.text('Недавно добавленные'), findsOneWidget);
+    expect(find.text('Оффлайн-режим'), findsOneWidget);
+
+    await tester.tap(find.text('Настройки'));
+    await tester.pumpAndSettle();
+    expect(find.text('10-полосный эквалайзер'), findsOneWidget);
+    expect(find.text('Аудиодвижок (libmpv)'), findsOneWidget);
+
+    await services.dispose();
+  });
+
+  testWidgets('renders mobile shell below 900px width', (tester) async {
+    tester.view.physicalSize = const Size(412, 892);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final db = await SonaDatabase.openInMemory();
+    final services = await SonaServices.bootstrap(
+      overrideDb: db,
+      enableNativePlayer: false,
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [sonaServicesProvider.overrideWithValue(services)],
+        child: const SonaApp(),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Главная'), findsOneWidget);
+    expect(find.text('Поиск'), findsOneWidget);
+    expect(find.text('Медиатека'), findsOneWidget);
+    expect(find.text('Настройки'), findsOneWidget);
+
+    await services.dispose();
+  });
+}
