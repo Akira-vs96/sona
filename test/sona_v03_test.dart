@@ -461,7 +461,7 @@ Radiohead - Creep
       expect(first?.url, 'https://cdn.example.com/audio.opus');
       expect(first?.codec, 'OPUS');
       expect(source.cachedStreamRouteName, 'tvEmbedded');
-      expect(calledClients, ['IOS', 'ANDROID_VR', 'TVHTML5_SIMPLY_EMBEDDED_PLAYER']);
+      expect(calledClients, ['IOS', 'ANDROID', 'ANDROID_VR', 'TVHTML5_SIMPLY_EMBEDDED_PLAYER']);
 
       // Next call should try the cached working route FIRST (1 request total)
       calledClients.clear();

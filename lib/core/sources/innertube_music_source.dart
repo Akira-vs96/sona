@@ -4,16 +4,18 @@ import 'dart:isolate';
 import 'package:dio/dio.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/sources/music_source.dart';
+import 'package:sona/core/sources/native_http_post.dart';
 
-enum _StreamRoute { androidVr, ios, tvEmbedded, piped, invidious }
+enum _StreamRoute { ios, android, androidVr, tvEmbedded, piped, invidious }
 
 /// Hybrid online provider using YouTube Music InnerTube (WEB_REMIX) + standard
 /// YouTube InnerTube (WEB) video/remix search, multi-tier stream resolution
-/// (ANDROID_VR -> IOS -> TV_EMBEDDED -> Piped -> Invidious) with session route
-/// caching, and paginated playlist browsing.
+/// (IOS -> ANDROID -> ANDROID_VR -> TV_EMBEDDED -> Piped -> Invidious) via the
+/// OS native TLS stack with session route caching and paginated playlists.
 class InnerTubeMusicSource implements MusicSource {
   InnerTubeMusicSource({Dio? dio})
-      : _dio = dio ??
+      : _useNativeHttp = dio == null,
+        _dio = dio ??
             Dio(BaseOptions(
               connectTimeout: const Duration(seconds: 7),
               receiveTimeout: const Duration(seconds: 10),
@@ -23,6 +25,7 @@ class InnerTubeMusicSource implements MusicSource {
               },
             ));
 
+  final bool _useNativeHttp;
   final Dio _dio;
   _StreamRoute? _preferredStreamRoute;
   String? _workingPipedInstance;
@@ -41,6 +44,7 @@ class InnerTubeMusicSource implements MusicSource {
   ];
 
   static const _invidiousInstances = [
+    'https://yt.chocolatemoo53.com',
     'https://inv.nadeko.net',
     'https://invidious.nerdvpn.de',
     'https://yewtu.be',
@@ -64,6 +68,7 @@ class InnerTubeMusicSource implements MusicSource {
   List<_StreamRoute> _orderedStreamRoutes() {
     const defaults = [
       _StreamRoute.ios,
+      _StreamRoute.android,
       _StreamRoute.androidVr,
       _StreamRoute.tvEmbedded,
       _StreamRoute.piped,
@@ -74,6 +79,25 @@ class InnerTubeMusicSource implements MusicSource {
     return [pinned, ...defaults.where((r) => r != pinned)];
   }
 
+  /// Sends player/visitor POST JSON using the OS native TLS stack when enabled
+  /// (avoiding Dart BoringSSL bot-checks), falling back to Dio otherwise.
+  Future<Map<String, dynamic>?> _postPlayerJson(
+    String url,
+    Map<String, dynamic> body,
+    Map<String, String> headers,
+  ) async {
+    if (_useNativeHttp) {
+      final nativeRes = await nativePostJson(url, body, headers);
+      if (nativeRes != null) return nativeRes;
+    }
+    final resp = await _dio.post<Map<String, dynamic>>(
+      url,
+      data: body,
+      options: Options(headers: headers, receiveTimeout: const Duration(seconds: 6)),
+    );
+    return resp.data;
+  }
+
   /// Fetches and caches a native IOS `visitorData` token from YouTube's
   /// `/youtubei/v1/visitor_id` endpoint so IOS player requests match the token's
   /// client family and avoid `LOGIN_REQUIRED` bot checks in Dart `Dio`.
@@ -82,9 +106,9 @@ class InnerTubeMusicSource implements MusicSource {
       return _iosVisitorData;
     }
     try {
-      final resp = await _dio.post<Map<String, dynamic>>(
+      final data = await _postPlayerJson(
         'https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false',
-        data: const {
+        const {
           'context': {
             'client': {
               'clientName': 'IOS',
@@ -98,17 +122,14 @@ class InnerTubeMusicSource implements MusicSource {
             },
           },
         },
-        options: Options(
-          receiveTimeout: const Duration(seconds: 4),
-          headers: const {
-            'Content-Type': 'application/json',
-            'User-Agent': 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)',
-            'X-YouTube-Client-Name': '5',
-            'X-YouTube-Client-Version': '20.10.4',
-          },
-        ),
+        const {
+          'Content-Type': 'application/json',
+          'User-Agent': 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)',
+          'X-YouTube-Client-Name': '5',
+          'X-YouTube-Client-Version': '20.10.4',
+        },
       );
-      final vd = resp.data?['responseContext']?['visitorData'] as String?;
+      final vd = data?['responseContext']?['visitorData'] as String?;
       if (vd != null && vd.isNotEmpty) {
         _iosVisitorData = vd;
         return vd;
@@ -326,8 +347,9 @@ class InnerTubeMusicSource implements MusicSource {
       ResolvedStream? resolved;
       try {
         resolved = switch (route) {
-          _StreamRoute.androidVr => await _resolveViaAndroidVr(videoId, quality),
           _StreamRoute.ios => await _resolveViaIos(videoId, quality),
+          _StreamRoute.android => await _resolveViaAndroid(videoId, quality),
+          _StreamRoute.androidVr => await _resolveViaAndroidVr(videoId, quality),
           _StreamRoute.tvEmbedded => await _resolveViaTvEmbedded(videoId, quality),
           _StreamRoute.piped => await _resolveViaPiped(videoId, quality),
           _StreamRoute.invidious => await _resolveViaInvidious(videoId, quality),
@@ -347,10 +369,39 @@ class InnerTubeMusicSource implements MusicSource {
     return null;
   }
 
-  Future<ResolvedStream?> _resolveViaAndroidVr(String videoId, StreamingQuality quality) async {
-    final resp = await _dio.post<Map<String, dynamic>>(
+  Future<ResolvedStream?> _resolveViaAndroid(String videoId, StreamingQuality quality) async {
+    final data = await _postPlayerJson(
       'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
-      data: {
+      {
+        'context': {
+          'client': {
+            'clientName': 'ANDROID',
+            'clientVersion': '20.10.38',
+            'androidSdkVersion': 35,
+            'hl': 'en',
+            'gl': 'US',
+          },
+        },
+        'videoId': videoId,
+        'contentCheckOk': true,
+        'racyCheckOk': true,
+      },
+      const {
+        'Content-Type': 'application/json',
+        'User-Agent': 'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip',
+        'X-YouTube-Client-Name': '3',
+        'X-YouTube-Client-Version': '20.10.38',
+      },
+    );
+    final formats = data?['streamingData']?['adaptiveFormats'];
+    if (formats is List) return pickBestAudioFormat(formats, quality);
+    return null;
+  }
+
+  Future<ResolvedStream?> _resolveViaAndroidVr(String videoId, StreamingQuality quality) async {
+    final data = await _postPlayerJson(
+      'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+      {
         'context': {
           'client': {
             'clientName': 'ANDROID_VR',
@@ -368,15 +419,15 @@ class InnerTubeMusicSource implements MusicSource {
         'contentCheckOk': true,
         'racyCheckOk': true,
       },
-      options: Options(headers: const {
+      const {
         'Content-Type': 'application/json',
         'User-Agent':
             'com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
         'X-YouTube-Client-Name': '28',
         'X-YouTube-Client-Version': '1.61.48',
-      }),
+      },
     );
-    final formats = resp.data?['streamingData']?['adaptiveFormats'];
+    final formats = data?['streamingData']?['adaptiveFormats'];
     if (formats is List) return pickBestAudioFormat(formats, quality);
     return null;
   }
@@ -384,9 +435,9 @@ class InnerTubeMusicSource implements MusicSource {
   Future<ResolvedStream?> _resolveViaIos(String videoId, StreamingQuality quality) async {
     for (var attempt = 0; attempt < 2; attempt++) {
       final vd = await _ensureIosVisitorData(forceRefresh: attempt > 0);
-      final resp = await _dio.post<Map<String, dynamic>>(
+      final data = await _postPlayerJson(
         'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
-        data: {
+        {
           'context': {
             'client': {
               'clientName': 'IOS',
@@ -404,16 +455,16 @@ class InnerTubeMusicSource implements MusicSource {
           'contentCheckOk': true,
           'racyCheckOk': true,
         },
-        options: Options(headers: {
+        {
           'Content-Type': 'application/json',
           'User-Agent': 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)',
           'X-YouTube-Client-Name': '5',
           'X-YouTube-Client-Version': '20.10.4',
           if (vd != null && vd.isNotEmpty) 'X-Goog-Visitor-Id': vd,
-        }),
+        },
       );
-      final status = resp.data?['playabilityStatus']?['status'] as String?;
-      final formats = resp.data?['streamingData']?['adaptiveFormats'];
+      final status = data?['playabilityStatus']?['status'] as String?;
+      final formats = data?['streamingData']?['adaptiveFormats'];
       if (formats is List) {
         final resolved = pickBestAudioFormat(formats, quality);
         if (resolved != null) return resolved;
@@ -427,9 +478,9 @@ class InnerTubeMusicSource implements MusicSource {
   }
 
   Future<ResolvedStream?> _resolveViaTvEmbedded(String videoId, StreamingQuality quality) async {
-    final resp = await _dio.post<Map<String, dynamic>>(
+    final data = await _postPlayerJson(
       'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
-      data: {
+      {
         'context': {
           'client': {
             'clientName': 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
@@ -443,9 +494,9 @@ class InnerTubeMusicSource implements MusicSource {
         },
         'videoId': videoId,
       },
-      options: Options(headers: const {'Content-Type': 'application/json'}),
+      const {'Content-Type': 'application/json'},
     );
-    final formats = resp.data?['streamingData']?['adaptiveFormats'];
+    final formats = data?['streamingData']?['adaptiveFormats'];
     if (formats is List) return pickBestAudioFormat(formats, quality);
     return null;
   }
@@ -1058,8 +1109,13 @@ List<SonaTrack> parseInnerTubeAlbumTracksJson(String rawJson, String albumId) {
       if (tRuns != null && tRuns.isNotEmpty) {
         albumTitle = (tRuns.first['text'] as String?) ?? albumTitle;
       }
+      final strapRuns = header['straplineTextOne']?['runs'] as List?;
+      if (strapRuns != null && strapRuns.isNotEmpty) {
+        final joined = strapRuns.map((e) => e['text'] as String? ?? '').join('').trim();
+        if (joined.isNotEmpty) albumArtist = joined;
+      }
       final sRuns = header['subtitle']?['runs'] as List?;
-      if (sRuns != null && sRuns.isNotEmpty) {
+      if (sRuns != null && sRuns.isNotEmpty && albumArtist == 'Unknown Artist') {
         final joined = sRuns.map((e) => e['text'] as String? ?? '').join('');
         albumArtist = _extractArtistFromSubtitle(joined);
       }
