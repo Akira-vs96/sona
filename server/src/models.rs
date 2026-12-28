@@ -23,6 +23,7 @@ pub struct RegisterRequest {
     pub email: String,
     pub display_name: String,
     pub password: String,
+    pub device_id: Option<Uuid>,
     pub platform: Option<String>,
     pub device_name: Option<String>,
 }
@@ -31,6 +32,7 @@ pub struct RegisterRequest {
 pub struct LoginRequest {
     pub email: String,
     pub password: String,
+    pub device_id: Option<Uuid>,
     pub platform: Option<String>,
     pub device_name: Option<String>,
 }

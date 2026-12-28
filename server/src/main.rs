@@ -4,7 +4,7 @@ mod models;
 mod routes;
 
 use axum::{
-    routing::{get, post},
+    routing::{delete, get, post},
     Router,
 };
 use config::AppConfig;
@@ -47,6 +47,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/auth/login", post(routes::auth::login))
         .route("/api/v1/auth/refresh", post(routes::auth::refresh))
         .route("/api/v1/auth/me", get(routes::auth::me))
+        .route("/api/v1/devices/:id", delete(routes::auth::delete_device))
         .route("/api/v1/sync/delta", post(routes::sync::delta_sync))
         .layer(CompressionLayer::new())
         .layer(CorsLayer::permissive())

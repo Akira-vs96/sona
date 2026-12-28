@@ -475,11 +475,41 @@ class MobilePlaylistDetailScreen extends ConsumerWidget {
   }
 }
 
-class MobileSettingsScreen extends ConsumerWidget {
+class MobileSettingsScreen extends ConsumerStatefulWidget {
   const MobileSettingsScreen({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<MobileSettingsScreen> createState() => _MobileSettingsScreenState();
+}
+
+class _MobileSettingsScreenState extends ConsumerState<MobileSettingsScreen> {
+  final _serverCtrl = TextEditingController();
+  final _emailCtrl = TextEditingController();
+  final _passCtrl = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    _serverCtrl.text = ref.read(sonaControllerProvider).sync.serverUrl;
+  }
+
+  @override
+  void dispose() {
+    _serverCtrl.dispose();
+    _emailCtrl.dispose();
+    _passCtrl.dispose();
+    super.dispose();
+  }
+
+  IconData _platformIcon(String platform) {
+    final lower = platform.toLowerCase();
+    if (lower.contains('android')) return Icons.phone_android;
+    if (lower.contains('ios')) return Icons.phone_iphone;
+    return Icons.computer;
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final state = ref.watch(sonaControllerProvider);
     final controller = ref.read(sonaControllerProvider.notifier);
     final audio = ref.read(sonaServicesProvider).audio;
@@ -492,14 +522,99 @@ class MobileSettingsScreen extends ConsumerWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text('Аккаунт и устройства', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
-              const SizedBox(height: 6),
-              const Text('Windows • Linux • Android • iOS', style: TextStyle(fontSize: 12)),
+              const Text('Аккаунт и синхронизация', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
               const SizedBox(height: 8),
-              StatusDotBadge(
-                label: state.sync.isAuthenticated ? 'Синхронизировано' : 'Локальный режим',
-                isActive: state.sync.isAuthenticated && !state.offlineMode,
-              ),
+              if (state.sync.isAuthenticated) ...[
+                StatusDotBadge(
+                  label: state.sync.isSyncing ? 'Синхронизация...' : 'Синхронизировано',
+                  isActive: !state.offlineMode,
+                ),
+                const SizedBox(height: 6),
+                Text(state.sync.email ?? '', style: TextStyle(fontSize: 13, color: p.textPrimary)),
+                const SizedBox(height: 10),
+                if (state.sync.devices.isNotEmpty) ...[
+                  ...state.sync.devices.map((d) {
+                    final isCurrent = d.id == state.sync.currentDeviceId;
+                    return ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(_platformIcon(d.platform), size: 18, color: isCurrent ? p.accent : p.textSecondary),
+                      title: Text(d.deviceName, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500)),
+                      subtitle: Text(isCurrent ? '${d.platform} • Это устройство' : d.platform,
+                          style: TextStyle(fontSize: 10, color: p.textSecondary)),
+                      trailing: isCurrent
+                          ? null
+                          : IconButton(
+                              icon: Icon(Icons.close, size: 16, color: p.danger),
+                              onPressed: () => controller.revokeDevice(d.id),
+                            ),
+                    );
+                  }),
+                  const SizedBox(height: 8),
+                ],
+                Row(
+                  children: [
+                    Expanded(
+                      child: FilledButton(
+                        style: FilledButton.styleFrom(backgroundColor: p.accent),
+                        onPressed: state.sync.isSyncing ? null : controller.syncNow,
+                        child: const Text('Синхронизировать сейчас'),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    TextButton(onPressed: controller.logout, child: const Text('Выйти')),
+                  ],
+                ),
+              ] else ...[
+                TextField(
+                  controller: _serverCtrl,
+                  decoration: const InputDecoration(labelText: 'URL сервера'),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _emailCtrl,
+                  keyboardType: TextInputType.emailAddress,
+                  decoration: const InputDecoration(labelText: 'Email'),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _passCtrl,
+                  obscureText: true,
+                  decoration: const InputDecoration(labelText: 'Пароль'),
+                ),
+                if (state.sync.error != null) ...[
+                  const SizedBox(height: 6),
+                  Text(state.sync.error!, style: TextStyle(fontSize: 11, color: p.danger)),
+                ],
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: FilledButton(
+                        style: FilledButton.styleFrom(backgroundColor: p.accent),
+                        onPressed: () => controller.login(
+                          serverUrl: _serverCtrl.text,
+                          email: _emailCtrl.text,
+                          password: _passCtrl.text,
+                        ),
+                        child: const Text('Войти'),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: OutlinedButton(
+                        onPressed: () => controller.login(
+                          serverUrl: _serverCtrl.text,
+                          email: _emailCtrl.text,
+                          password: _passCtrl.text,
+                          register: true,
+                        ),
+                        child: const Text('Регистрация'),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
             ],
           ),
         ),

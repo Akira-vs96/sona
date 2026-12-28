@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -776,8 +777,26 @@ class SonaController extends StateNotifier<SonaAppState> {
     if (state.offlineMode || !state.sync.isAuthenticated) return;
     state = state.copyWith(sync: state.sync.copyWith(isSyncing: true, error: null));
     try {
-      final next = await services.sync.syncDelta(state.sync);
-      state = state.copyWith(sync: next);
+      final curTrack = services.audio.currentTrack.value;
+      final localPs = {
+        'track_id': curTrack?.id,
+        'position_ms': services.audio.progress.value.position.inMilliseconds,
+        'queue_json': jsonEncode(services.audio.queue.value.map((t) => t.id).toList(growable: false)),
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
+      };
+      final next = await services.sync.syncDelta(state.sync, localPlaybackState: localPs);
+      final settings = await services.db.getAllSettings();
+      final themeStr = settings['theme_mode'] ?? state.themeMode.name;
+      final themeMode = SonaThemeMode.values.firstWhere(
+        (m) => m.name == themeStr,
+        orElse: () => state.themeMode,
+      );
+      state = state.copyWith(
+        sync: next,
+        themeMode: themeMode,
+        autoCachePlayed: settings['auto_cache'] == '1',
+        cacheLimitGb: double.tryParse(settings['cache_limit_gb'] ?? '') ?? state.cacheLimitGb,
+      );
       await refreshLibrary();
       showToast('Синхронизация завершена', isSuccess: true);
     } catch (e) {
@@ -785,6 +804,17 @@ class SonaController extends StateNotifier<SonaAppState> {
         sync: state.sync.copyWith(isSyncing: false, error: 'Нет связи с сервером'),
       );
       showToast('Ошибка синхронизации: нет связи с сервером', isError: true);
+    }
+  }
+
+  Future<void> revokeDevice(String deviceId) async {
+    if (!state.sync.isAuthenticated) return;
+    try {
+      final updated = await services.sync.revokeDevice(state.sync, deviceId);
+      state = state.copyWith(sync: state.sync.copyWith(devices: updated));
+      showToast('Устройство отключено');
+    } catch (e) {
+      showToast('Не удалось отключить устройство', isError: true);
     }
   }
 

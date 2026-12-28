@@ -5,14 +5,82 @@
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
 };
 
-function jsonResponse(data, status = 200) {
+const AUTH_RATE_LIMIT_MAX = 20;
+const AUTH_RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
+const memRateLimits = new Map();
+
+class ConfigError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "ConfigError";
+  }
+}
+
+function requireJwtSecret(env) {
+  const secret = String(env?.JWT_SECRET || "").trim();
+  if (!secret) {
+    throw new ConfigError("Server misconfigured: JWT_SECRET is not set");
+  }
+  return secret;
+}
+
+async function checkAuthRateLimit(request, env) {
+  const ip =
+    request.headers.get("cf-connecting-ip") ||
+    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+    "unknown";
+  const key = `auth:${ip}`;
+  const now = Date.now();
+
+  // Fast in-isolate window check
+  const local = memRateLimits.get(key);
+  if (local && now - local.windowStart < AUTH_RATE_LIMIT_WINDOW_MS) {
+    if (local.count >= AUTH_RATE_LIMIT_MAX) {
+      const retrySec = Math.ceil((AUTH_RATE_LIMIT_WINDOW_MS - (now - local.windowStart)) / 1000);
+      return { allowed: false, retryAfter: retrySec };
+    }
+    local.count += 1;
+  } else {
+    memRateLimits.set(key, { count: 1, windowStart: now });
+  }
+
+  // Persistent D1 counter (best-effort if table exists)
+  if (env?.DB) {
+    try {
+      const row = await env.DB.prepare("SELECT count, window_start FROM auth_rate_limits WHERE key = ?")
+        .bind(key)
+        .first();
+      if (row && now - Number(row.window_start) < AUTH_RATE_LIMIT_WINDOW_MS) {
+        const nextCount = Number(row.count) + 1;
+        await env.DB.prepare("UPDATE auth_rate_limits SET count = ? WHERE key = ?")
+          .bind(nextCount, key)
+          .run();
+        if (nextCount > AUTH_RATE_LIMIT_MAX) {
+          const retrySec = Math.ceil((AUTH_RATE_LIMIT_WINDOW_MS - (now - Number(row.window_start))) / 1000);
+          return { allowed: false, retryAfter: retrySec };
+        }
+      } else {
+        await env.DB.prepare(
+          "INSERT INTO auth_rate_limits (key, count, window_start) VALUES (?, 1, ?) ON CONFLICT(key) DO UPDATE SET count = 1, window_start = excluded.window_start",
+        )
+          .bind(key, now)
+          .run();
+      }
+    } catch {
+      // Ignore if migration 0002 hasn't been applied yet; memory limiter still enforces limit
+    }
+  }
+  return { allowed: true, retryAfter: 0 };
+}
+
+function jsonResponse(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json", ...CORS_HEADERS },
+    headers: { "Content-Type": "application/json", ...CORS_HEADERS, ...extraHeaders },
   });
 }
 
@@ -95,11 +163,33 @@ async function verifyJwt(token, secret) {
 }
 
 async function getAuthUserId(request, env) {
+  const secret = requireJwtSecret(env);
   const header = request.headers.get("authorization") || "";
   const token = header.replace(/^Bearer\s+/i, "").trim();
   if (!token) return null;
-  const claims = await verifyJwt(token, env.JWT_SECRET || "sona-dev-secret-change-in-production");
+  const claims = await verifyJwt(token, secret);
   return claims?.sub || null;
+}
+
+async function upsertDevice(db, userId, requestedId, platform, deviceName, now) {
+  let deviceId = String(requestedId || "").trim() || crypto.randomUUID();
+  const existing = await db.prepare("SELECT user_id FROM devices WHERE id = ?").bind(deviceId).first();
+  if (existing && existing.user_id !== userId) {
+    deviceId = crypto.randomUUID();
+  }
+  await db
+    .prepare(
+      `INSERT INTO devices (id, user_id, platform, device_name, last_seen_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         platform = excluded.platform,
+         device_name = excluded.device_name,
+         last_seen_at = excluded.last_seen_at
+       WHERE devices.user_id = excluded.user_id`,
+    )
+    .bind(deviceId, userId, platform, deviceName, now)
+    .run();
+  return deviceId;
 }
 
 async function fetchDevices(db, userId) {
@@ -111,6 +201,7 @@ async function fetchDevices(db, userId) {
 }
 
 async function handleRegister(request, env) {
+  const secret = requireJwtSecret(env);
   const body = await request.json().catch(() => ({}));
   const email = String(body.email || "").trim().toLowerCase();
   const password = String(body.password || "");
@@ -133,16 +224,11 @@ async function handleRegister(request, env) {
     return errResponse("Database error", 500);
   }
 
-  const deviceId = crypto.randomUUID();
   const platform = String(body.platform || "unknown");
   const deviceName = String(body.device_name || `Sona ${platform}`);
-  await env.DB.prepare(
-    "INSERT INTO devices (id, user_id, platform, device_name, last_seen_at) VALUES (?, ?, ?, ?, ?)",
-  )
-    .bind(deviceId, userId, platform, deviceName, now)
-    .run();
+  const deviceId = await upsertDevice(env.DB, userId, body.device_id, platform, deviceName, now);
 
-  const token = await signJwt({ sub: userId, email }, env.JWT_SECRET || "sona-dev-secret-change-in-production");
+  const token = await signJwt({ sub: userId, email }, secret);
   const devices = await fetchDevices(env.DB, userId);
 
   return jsonResponse(
@@ -157,6 +243,7 @@ async function handleRegister(request, env) {
 }
 
 async function handleLogin(request, env) {
+  const secret = requireJwtSecret(env);
   const body = await request.json().catch(() => ({}));
   const email = String(body.email || "").trim().toLowerCase();
   const password = String(body.password || "");
@@ -171,16 +258,11 @@ async function handleLogin(request, env) {
   }
 
   const now = new Date().toISOString();
-  const deviceId = crypto.randomUUID();
   const platform = String(body.platform || "unknown");
   const deviceName = String(body.device_name || `Sona ${platform}`);
-  await env.DB.prepare(
-    "INSERT INTO devices (id, user_id, platform, device_name, last_seen_at) VALUES (?, ?, ?, ?, ?)",
-  )
-    .bind(deviceId, user.id, platform, deviceName, now)
-    .run();
+  const deviceId = await upsertDevice(env.DB, user.id, body.device_id, platform, deviceName, now);
 
-  const token = await signJwt({ sub: user.id, email: user.email }, env.JWT_SECRET || "sona-dev-secret-change-in-production");
+  const token = await signJwt({ sub: user.id, email: user.email }, secret);
   const devices = await fetchDevices(env.DB, user.id);
 
   return jsonResponse({
@@ -192,12 +274,21 @@ async function handleLogin(request, env) {
 }
 
 async function handleRefresh(request, env) {
+  const secret = requireJwtSecret(env);
   const userId = await getAuthUserId(request, env);
   if (!userId) return errResponse("Unauthorized", 401);
   const user = await env.DB.prepare("SELECT email FROM users WHERE id = ?").bind(userId).first();
   if (!user) return errResponse("User not found", 401);
-  const token = await signJwt({ sub: userId, email: user.email }, env.JWT_SECRET || "sona-dev-secret-change-in-production");
+  const token = await signJwt({ sub: userId, email: user.email }, secret);
   return jsonResponse({ token });
+}
+
+async function handleDeleteDevice(request, env, deviceId) {
+  const userId = await getAuthUserId(request, env);
+  if (!userId) return errResponse("Unauthorized", 401);
+  await env.DB.prepare("DELETE FROM devices WHERE id = ? AND user_id = ?").bind(deviceId, userId).run();
+  const devices = await fetchDevices(env.DB, userId);
+  return jsonResponse({ deleted: true, devices });
 }
 
 async function handleMe(request, env) {
@@ -369,18 +460,33 @@ export default {
         status: "ok",
         service: "sona-sync",
         runtime: "cloudflare-workers-d1",
-        version: "0.1.0",
+        version: "0.2.0",
       });
     }
 
     try {
+      if (path.startsWith("/api/v1/auth/")) {
+        const rl = await checkAuthRateLimit(request, env);
+        if (!rl.allowed) {
+          return jsonResponse(
+            { error: "Too many authentication requests. Please retry later." },
+            429,
+            { "Retry-After": String(rl.retryAfter) },
+          );
+        }
+      }
       if (request.method === "POST" && path === "/api/v1/auth/register") return await handleRegister(request, env);
       if (request.method === "POST" && path === "/api/v1/auth/login") return await handleLogin(request, env);
       if (request.method === "POST" && path === "/api/v1/auth/refresh") return await handleRefresh(request, env);
       if (request.method === "GET" && path === "/api/v1/auth/me") return await handleMe(request, env);
       if (request.method === "POST" && path === "/api/v1/sync/delta") return await handleDeltaSync(request, env);
+      const delMatch = path.match(/^\/api\/v1\/devices\/([^/]+)$/);
+      if (request.method === "DELETE" && delMatch) return await handleDeleteDevice(request, env, decodeURIComponent(delMatch[1]));
       return errResponse("Not found", 404);
     } catch (e) {
+      if (e instanceof ConfigError) {
+        return errResponse(e.message, 500);
+      }
       console.error(JSON.stringify({ level: "error", path, message: String(e) }));
       return errResponse("Internal server error", 500);
     }
