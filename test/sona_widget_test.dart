@@ -78,4 +78,35 @@ void main() {
 
     await services.dispose();
   });
+
+  testWidgets('opens playlist import dialog from desktop sidebar', (tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final db = await SonaDatabase.openInMemory();
+    final services = await SonaServices.bootstrap(
+      overrideDb: db,
+      enableNativePlayer: false,
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [sonaServicesProvider.overrideWithValue(services)],
+        child: const SonaApp(),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('Импорт плейлиста'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Импорт плейлиста'), findsOneWidget);
+    expect(find.text('По ссылке'), findsOneWidget);
+    expect(find.text('Из файла'), findsOneWidget);
+    expect(find.text('Списком текста'), findsOneWidget);
+    expect(find.text('Сразу скачать все треки в оффлайн'), findsOneWidget);
+
+    await services.dispose();
+  });
 }

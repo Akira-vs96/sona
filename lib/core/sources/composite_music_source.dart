@@ -121,7 +121,12 @@ class CompositeMusicSource implements MusicSource {
 String normalizeTrackText(String text) {
   var s = text.toLowerCase();
   s = s.replaceAll(RegExp(r'\b(feat|ft|featuring)\.?\b.*'), '');
-  s = s.replaceAll(RegExp(r'[\(\[\{](official|audio|video|music video|lyric|lyrics|visualizer|hd|hq|4k|prod\.?[^)\]]*)[\)\]\}]'), '');
+  s = s.replaceAll(
+    RegExp(
+      r'[\(\[\{]\s*(official\s+(music\s+)?(audio|video|visualizer|lyric\s+video|lyrics?)|lyric\s+video|lyrics?|audio|video|music\s+video|visualizer|hd|hq|4k|prod\.?[^)\]]*)\s*[\)\]\}]',
+    ),
+    '',
+  );
   s = s.replaceAll(RegExp(r'[^\p{L}\p{N}\s]+', unicode: true), ' ');
   s = s.replaceAll(RegExp(r'\s+'), ' ').trim();
   return s;

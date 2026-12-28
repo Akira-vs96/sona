@@ -206,12 +206,15 @@ class _PlaylistImportViewState extends ConsumerState<_PlaylistImportView>
     final state = ref.watch(sonaControllerProvider);
     final controller = ref.read(sonaControllerProvider.notifier);
 
-    return Container(
-      decoration: BoxDecoration(
-        color: p.shell,
-        borderRadius: widget.isFullScreen ? BorderRadius.zero : BorderRadius.circular(10),
-        border: widget.isFullScreen ? null : Border.all(color: p.border, width: 1),
-      ),
+    return Material(
+      color: p.shell,
+      shape: widget.isFullScreen
+          ? null
+          : RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(10),
+              side: BorderSide(color: p.border, width: 1),
+            ),
+      clipBehavior: Clip.antiAlias,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
