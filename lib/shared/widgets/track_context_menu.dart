@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
+import 'package:sona/features/mobile/mobile_screens.dart';
 
 enum _TrackMenuAction {
   addToPlaylist,
@@ -199,6 +200,13 @@ Future<void> _handleTrackMenuAction(
     case _TrackMenuAction.goToAlbum:
       if (onGoToAlbum != null) {
         onGoToAlbum();
+      } else if (MediaQuery.of(context).size.width < 900) {
+        await controller.openAlbumForTrack(track, navigateDesktopRoute: false);
+        if (context.mounted) {
+          await Navigator.of(context).push(
+            MaterialPageRoute<void>(builder: (_) => const MobileAlbumDetailScreen()),
+          );
+        }
       } else {
         await controller.openAlbumForTrack(track);
       }

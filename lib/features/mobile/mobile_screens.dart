@@ -810,11 +810,131 @@ class _MobileSettingsScreenState extends ConsumerState<MobileSettingsScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              const Text('Аудиодвижок', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 10),
+              ValueListenableBuilder<StreamingQuality>(
+                valueListenable: audio.streamingQuality,
+                builder: (_, q, _) => Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('Качество стриминга', style: TextStyle(fontSize: 12, color: p.textSecondary)),
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        for (final (val, label) in const [
+                          (StreamingQuality.flac, 'Макс.'),
+                          (StreamingQuality.kbps320, '320k'),
+                          (StreamingQuality.kbps192, '192k'),
+                        ])
+                          Expanded(
+                            child: Padding(
+                              padding: EdgeInsets.only(right: val == StreamingQuality.kbps192 ? 0 : 6),
+                              child: InkWell(
+                                onTap: () => audio.setStreamingQuality(val),
+                                borderRadius: BorderRadius.circular(6),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(vertical: 8),
+                                  alignment: Alignment.center,
+                                  decoration: BoxDecoration(
+                                    color: q == val ? p.surfaceHover : p.bg,
+                                    borderRadius: BorderRadius.circular(6),
+                                    border: Border.all(color: q == val ? p.accent : p.border, width: 1),
+                                  ),
+                                  child: Text(
+                                    label,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: q == val ? FontWeight.w600 : FontWeight.w400,
+                                      color: q == val ? p.textPrimary : p.textSecondary,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 8),
+              ValueListenableBuilder<bool>(
+                valueListenable: audio.gaplessEnabled,
+                builder: (_, g, _) => SwitchListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Gapless воспроизведение', style: TextStyle(fontSize: 13)),
+                  value: g,
+                  onChanged: audio.setGapless,
+                ),
+              ),
+              ValueListenableBuilder<bool>(
+                valueListenable: audio.replayGainEnabled,
+                builder: (_, rg, _) => SwitchListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('ReplayGain', style: TextStyle(fontSize: 13)),
+                  value: rg,
+                  onChanged: audio.setReplayGain,
+                ),
+              ),
+              ValueListenableBuilder<double>(
+                valueListenable: audio.crossfadeSeconds,
+                builder: (_, cf, _) => Row(
+                  children: [
+                    Text('Crossfade: ${cf.toStringAsFixed(0)} сек',
+                        style: TextStyle(fontSize: 12, color: p.textSecondary)),
+                    Expanded(
+                      child: Slider(min: 0, max: 12, divisions: 12, value: cf, onChanged: audio.setCrossfade),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        StudioCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
               const Text('Оффлайн-кэш', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
               const SizedBox(height: 6),
               Text('${state.cacheUsedGb.toStringAsFixed(2)} / ${state.cacheLimitGb.toStringAsFixed(1)} ГБ'),
+              const SizedBox(height: 6),
+              LinearProgressIndicator(
+                value: (state.cacheUsedGb / state.cacheLimitGb).clamp(0.0, 1.0),
+                backgroundColor: p.border,
+                color: p.accent,
+                minHeight: 3,
+              ),
               const SizedBox(height: 8),
-              OutlinedButton(onPressed: controller.clearCache, child: const Text('Очистить кэш')),
+              SwitchListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Автокэш прослушанных', style: TextStyle(fontSize: 13)),
+                value: state.autoCachePlayed,
+                onChanged: controller.setAutoCache,
+              ),
+              Row(
+                children: [
+                  Text('Лимит: ${state.cacheLimitGb.toStringAsFixed(1)} ГБ',
+                      style: TextStyle(fontSize: 12, color: p.textSecondary)),
+                  Expanded(
+                    child: Slider(
+                      min: 0.5,
+                      max: 32.0,
+                      value: state.cacheLimitGb,
+                      onChanged: controller.setCacheLimitGb,
+                    ),
+                  ),
+                ],
+              ),
+              OutlinedButton.icon(
+                onPressed: controller.clearCache,
+                icon: Icon(Icons.delete_sweep_outlined, size: 16, color: p.danger),
+                label: const Text('Очистить кэш'),
+              ),
             ],
           ),
         ),

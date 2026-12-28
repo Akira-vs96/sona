@@ -129,4 +129,26 @@ mod tests {
         assert_eq!(body["status"], "ok");
         assert_eq!(body["service"], "sona-sync");
     }
+
+    #[test]
+    fn auth_requests_deserialize_optional_device_id() {
+        let dev = Uuid::new_v4();
+        let reg_json = serde_json::json!({
+            "email": "a@b.dev",
+            "display_name": "A",
+            "password": "secret",
+            "device_id": dev,
+            "platform": "Linux",
+            "device_name": "Sona Linux"
+        });
+        let reg: models::RegisterRequest = serde_json::from_value(reg_json).unwrap();
+        assert_eq!(reg.device_id, Some(dev));
+
+        let login_json = serde_json::json!({
+            "email": "a@b.dev",
+            "password": "secret"
+        });
+        let login: models::LoginRequest = serde_json::from_value(login_json).unwrap();
+        assert!(login.device_id.is_none());
+    }
 }

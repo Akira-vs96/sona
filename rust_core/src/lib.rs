@@ -8,6 +8,13 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::raw::c_char;
 use std::path::Path;
+use symphonia::core::audio::SampleBuffer;
+use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::FormatOptions;
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::probe::Hint;
 use walkdir::WalkDir;
 
 const AUDIO_EXTENSIONS: &[&str] = &["flac", "mp3", "opus", "ogg", "m4a", "aac", "wav"];
@@ -180,11 +187,140 @@ pub fn scan_directory_internal(dir_path: &str, cover_cache_dir: Option<&str>) ->
     results
 }
 
-/// Computes a fast normalized waveform envelope (0.05..1.0) without spawning external tools.
-/// For PCM WAV files it reads real 16-bit samples; for compressed formats it computes a
-/// deterministic energy-weighted byte envelope across evenly spaced chunks.
+/// Decodes real PCM samples via Symphonia (FLAC, MP3, OGG/Vorbis, AAC/M4A, WAV)
+/// into a normalized waveform envelope (`0.08..1.0`) using O(1) bounded memory.
+pub fn compute_waveform_symphonia(file_path: &str, num_bars: usize) -> Option<Vec<f32>> {
+    let bars = num_bars.clamp(16, 512);
+    let path = Path::new(file_path);
+    let file = File::open(path).ok()?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let probed = symphonia::default::get_probe()
+        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+        .ok()?;
+    let mut format = probed.format;
+
+    let track = format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)?;
+    let track_id = track.id;
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .ok()?;
+
+    const MAX_BUCKETS: usize = 2048;
+    let mut raw_rms: Vec<f32> = Vec::with_capacity(512);
+    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(SymphoniaError::IoError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(_) => break,
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(d) => d,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(_) => break,
+        };
+
+        let spec = *decoded.spec();
+        let channels = spec.channels.count().max(1);
+        let frames = decoded.frames();
+        if frames == 0 {
+            continue;
+        }
+
+        let buf = sample_buf.get_or_insert_with(|| {
+            SampleBuffer::<f32>::new(decoded.capacity() as u64, spec)
+        });
+        if buf.capacity() < frames * channels {
+            *buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+        }
+        buf.copy_interleaved_ref(decoded);
+        let samples = buf.samples();
+        if samples.is_empty() {
+            continue;
+        }
+
+        let mut sum_sq: f64 = 0.0;
+        for &s in samples {
+            let v = s as f64;
+            sum_sq += v * v;
+        }
+        let rms = (sum_sq / samples.len() as f64).sqrt() as f32;
+        raw_rms.push(rms);
+
+        // Keep memory strictly bounded by coalescing pairs when exceeding MAX_BUCKETS
+        if raw_rms.len() >= MAX_BUCKETS {
+            let mut merged = Vec::with_capacity(MAX_BUCKETS / 2);
+            for pair in raw_rms.chunks(2) {
+                let avg = if pair.len() == 2 {
+                    ((pair[0] * pair[0] + pair[1] * pair[1]) * 0.5).sqrt()
+                } else {
+                    pair[0]
+                };
+                merged.push(avg);
+            }
+            raw_rms = merged;
+        }
+    }
+
+    if raw_rms.is_empty() {
+        return None;
+    }
+
+    let mut peaks = Vec::with_capacity(bars);
+    let len = raw_rms.len();
+    for i in 0..bars {
+        let start = (i * len) / bars;
+        let end = (((i + 1) * len) / bars).max(start + 1).min(len);
+        let mut sum_sq: f64 = 0.0;
+        let count = end - start;
+        for &v in &raw_rms[start..end] {
+            let d = v as f64;
+            sum_sq += d * d;
+        }
+        peaks.push((sum_sq / count as f64).sqrt() as f32);
+    }
+
+    let max_val = peaks.iter().copied().fold(0.0_f32, f32::max);
+    if max_val <= 0.00001 {
+        return Some(vec![0.10; bars]);
+    }
+
+    Some(
+        peaks
+            .into_iter()
+            .map(|v| (v / max_val).powf(0.85).clamp(0.08, 1.0))
+            .collect(),
+    )
+}
+
+/// Computes a normalized waveform envelope (`0.08..1.0`) without spawning external tools.
+/// Prefers real PCM decoding via Symphonia, falling back to WAV PCM / byte-energy envelope
+/// for codecs not decoded by Symphonia (e.g. Opus in WebM/Ogg).
 pub fn compute_waveform_internal(file_path: &str, num_bars: usize) -> Vec<f32> {
     let bars = num_bars.clamp(16, 512);
+    if let Some(real_peaks) = compute_waveform_symphonia(file_path, bars) {
+        return real_peaks;
+    }
     let mut file = match File::open(file_path) {
         Ok(f) => f,
         Err(_) => return vec![0.25; bars],
@@ -364,6 +500,43 @@ mod tests {
         assert!(peaks.iter().all(|v| *v >= 0.08 && *v <= 1.0));
         // Middle of sine-envelope WAV should be louder than the edges
         assert!(peaks[32] > peaks[0]);
+
+        let symphonia_peaks = compute_waveform_symphonia(wav_path.to_str().unwrap(), 48)
+            .expect("symphonia should decode PCM WAV");
+        assert_eq!(symphonia_peaks.len(), 48);
+        assert!(symphonia_peaks[24] > symphonia_peaks[0]);
+
+        // Dynamic range test: first half quiet, second half loud
+        let dyn_path = dir.join("dynamic_test.wav");
+        {
+            let sample_rate: u32 = 44100;
+            let num_samples = sample_rate * 2; // 2 seconds
+            let data_size = num_samples * 2;
+            let mut f = File::create(&dyn_path).unwrap();
+            f.write_all(b"RIFF").unwrap();
+            f.write_all(&(36 + data_size).to_le_bytes()).unwrap();
+            f.write_all(b"WAVEfmt ").unwrap();
+            f.write_all(&16u32.to_le_bytes()).unwrap();
+            f.write_all(&1u16.to_le_bytes()).unwrap();
+            f.write_all(&1u16.to_le_bytes()).unwrap();
+            f.write_all(&sample_rate.to_le_bytes()).unwrap();
+            f.write_all(&(sample_rate * 2).to_le_bytes()).unwrap();
+            f.write_all(&2u16.to_le_bytes()).unwrap();
+            f.write_all(&16u16.to_le_bytes()).unwrap();
+            f.write_all(b"data").unwrap();
+            f.write_all(&data_size.to_le_bytes()).unwrap();
+            for i in 0..num_samples {
+                let t = i as f32 / sample_rate as f32;
+                let amp = if i < sample_rate { 1200.0 } else { 28000.0 };
+                let sample = (amp * (2.0 * PI * 440.0 * t).sin()) as i16;
+                f.write_all(&sample.to_le_bytes()).unwrap();
+            }
+        }
+        let dyn_peaks = compute_waveform_symphonia(dyn_path.to_str().unwrap(), 32)
+            .expect("symphonia should decode dynamic WAV");
+        let quiet_avg: f32 = dyn_peaks[..14].iter().sum::<f32>() / 14.0;
+        let loud_avg: f32 = dyn_peaks[18..].iter().sum::<f32>() / 14.0;
+        assert!(loud_avg > quiet_avg * 4.0, "expected loud ({loud_avg}) >> quiet ({quiet_avg})");
 
         let _ = fs::remove_dir_all(&dir);
     }

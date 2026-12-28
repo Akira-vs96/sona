@@ -11,6 +11,7 @@ import 'package:sona/core/audio/lifecycle_controller.dart';
 import 'package:sona/core/audio/linux_mpris_service.dart';
 import 'package:sona/core/audio/sona_audio_engine.dart';
 import 'package:sona/core/audio/sona_audio_handler.dart';
+import 'package:sona/core/audio/windows_smtc_service.dart';
 import 'package:sona/core/database/app_database.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/rust/sona_rust_bridge.dart';
@@ -207,6 +208,7 @@ class SonaServices {
     required this.sync,
     this.tray,
     this.mpris,
+    this.smtc,
   });
 
   final SonaDatabase db;
@@ -218,6 +220,7 @@ class SonaServices {
   final SyncService sync;
   final DesktopTrayService? tray;
   final LinuxMprisService? mpris;
+  final WindowsSmtcService? smtc;
 
   static Future<SonaServices> bootstrap({
     SonaDatabase? overrideDb,
@@ -238,6 +241,7 @@ class SonaServices {
 
     DesktopTrayService? tray;
     LinuxMprisService? mpris;
+    WindowsSmtcService? smtc;
     if (enableNativePlayer) {
       if (Platform.isLinux || Platform.isWindows) {
         tray = DesktopTrayService(engine: audio, lifecycle: lifecycle);
@@ -250,6 +254,10 @@ class SonaServices {
           onQuitApp: () => tray?.quitApp(),
         );
         unawaited(mpris.start());
+      }
+      if (Platform.isWindows) {
+        smtc = WindowsSmtcService(engine: audio);
+        unawaited(smtc.start());
       }
       unawaited(SonaAudioHandler.initIfMobile(audio));
     }
@@ -264,12 +272,14 @@ class SonaServices {
       sync: sync,
       tray: tray,
       mpris: mpris,
+      smtc: smtc,
     );
   }
 
   Future<void> dispose() async {
     tray?.dispose();
     await mpris?.dispose();
+    await smtc?.dispose();
     downloads.dispose();
     await audio.dispose();
     lifecycle.dispose();
@@ -392,7 +402,7 @@ class SonaController extends StateNotifier<SonaAppState> {
     unawaited(services.db.recordPlay(track.id));
     unawaited(loadLyricsFor(track));
 
-    // Compute real waveform in background if local file lacks cached peaks
+    // Compute real waveform in background once per track if missing cached peaks
     if (track.waveform.isEmpty && track.playableLocalUri != null) {
       unawaited(() async {
         final peaks = await SonaRustBridge.computeWaveform(track.playableLocalUri!, bars: 72);
@@ -401,6 +411,7 @@ class SonaController extends StateNotifier<SonaAppState> {
           services.audio.currentTrack.value =
               services.audio.currentTrack.value!.copyWith(waveform: peaks);
         }
+        await refreshLibrary();
       }());
     }
 
@@ -432,6 +443,20 @@ class SonaController extends StateNotifier<SonaAppState> {
     );
     await refreshLibrary();
     final task = services.downloads.tasks.value[track.id];
+    if (task?.status == 'completed') {
+      final downloaded = state.tracks.where((t) => t.id == track.id).firstOrNull;
+      final localUri = downloaded?.playableLocalUri;
+      if (downloaded != null && downloaded.waveform.isEmpty && localUri != null) {
+        unawaited(() async {
+          final peaks = await SonaRustBridge.computeWaveform(localUri, bars: 72);
+          await services.db.saveWaveform(track.id, peaks);
+          if (services.audio.currentTrack.value?.id == track.id) {
+            services.audio.currentTrack.value =
+                services.audio.currentTrack.value!.copyWith(waveform: peaks);
+          }
+        }());
+      }
+    }
     if (showFeedback && task != null) {
       if (task.status == 'completed') {
         showToast('Скачано: ${track.title}', isSuccess: true);
