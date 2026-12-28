@@ -149,6 +149,22 @@ class DesktopPlaylistScreen extends ConsumerWidget {
                             icon: const Icon(Icons.download_outlined, size: 16),
                             label: const Text('Скачать плейлист'),
                           ),
+                          PopupMenuButton<bool>(
+                            tooltip: 'Экспортировать плейлист',
+                            enabled: tracks.isNotEmpty,
+                            onSelected: (asJson) => controller.exportPlaylist(pl, asJson: asJson),
+                            itemBuilder: (_) => const [
+                              PopupMenuItem(value: false, child: Text('Экспорт в .m3u8')),
+                              PopupMenuItem(value: true, child: Text('Экспорт в .json')),
+                            ],
+                            child: IgnorePointer(
+                              child: OutlinedButton.icon(
+                                onPressed: tracks.isEmpty ? null : () {},
+                                icon: const Icon(Icons.file_upload_outlined, size: 16),
+                                label: const Text('Экспорт'),
+                              ),
+                            ),
+                          ),
                           OutlinedButton.icon(
                             onPressed: () => _renameDialog(context, ref, pl),
                             icon: const Icon(Icons.edit_outlined, size: 16),

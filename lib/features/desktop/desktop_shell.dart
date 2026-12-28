@@ -13,6 +13,7 @@ import 'package:sona/features/desktop/desktop_search_screen.dart';
 import 'package:sona/features/desktop/desktop_settings_screen.dart';
 import 'package:sona/shared/widgets/eq_panel.dart';
 import 'package:sona/shared/widgets/lifecycle_ticker_gate.dart';
+import 'package:sona/shared/widgets/playlist_import_dialog.dart';
 import 'package:sona/shared/widgets/sona_artwork.dart';
 import 'package:sona/shared/widgets/sona_logo.dart';
 import 'package:sona/shared/widgets/sona_toast.dart';
@@ -89,6 +90,12 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
     final controller = ref.read(sonaControllerProvider.notifier);
     final services = ref.read(sonaServicesProvider);
     final p = context.palette;
+
+    if (state.searchQuery.isNotEmpty &&
+        !_searchFocus.hasFocus &&
+        _searchCtrl.text != state.searchQuery) {
+      _searchCtrl.text = state.searchQuery;
+    }
 
     final body = switch (state.desktopRoute) {
       DesktopRoute.home => const DesktopHomeScreen(),
@@ -235,9 +242,22 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
                                         ),
                                         const Spacer(),
                                         InkWell(
+                                          onTap: () => showPlaylistImportModal(context, ref),
+                                          borderRadius: BorderRadius.circular(4),
+                                          child: Tooltip(
+                                            message: 'Импорт плейлиста',
+                                            child: Icon(Icons.file_download_outlined,
+                                                size: 16, color: p.textSecondary),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 8),
+                                        InkWell(
                                           onTap: _showCreatePlaylistDialog,
                                           borderRadius: BorderRadius.circular(4),
-                                          child: Icon(Icons.add, size: 16, color: p.textSecondary),
+                                          child: Tooltip(
+                                            message: 'Создать плейлист',
+                                            child: Icon(Icons.add, size: 16, color: p.textSecondary),
+                                          ),
                                         ),
                                       ],
                                     ),

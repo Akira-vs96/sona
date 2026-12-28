@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
@@ -13,6 +14,7 @@ import 'package:sona/core/audio/sona_audio_engine.dart';
 import 'package:sona/core/audio/sona_audio_handler.dart';
 import 'package:sona/core/audio/windows_smtc_service.dart';
 import 'package:sona/core/database/app_database.dart';
+import 'package:sona/core/import/playlist_import_service.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/rust/sona_rust_bridge.dart';
 import 'package:sona/core/sources/artwork_cache.dart';
@@ -208,6 +210,7 @@ class SonaServices {
   SonaServices({
     required this.db,
     required this.musicSource,
+    required this.importService,
     required this.lyricsService,
     required this.lifecycle,
     required this.audio,
@@ -220,6 +223,7 @@ class SonaServices {
 
   final SonaDatabase db;
   final MusicSource musicSource;
+  final PlaylistImportService importService;
   final LrclibLyricsService lyricsService;
   final SonaLifecycleController lifecycle;
   final SonaAudioEngine audio;
@@ -244,6 +248,7 @@ class SonaServices {
       soundCloud: soundCloud,
       localSearch: (q) => db.searchLocalTracks(q, filter: SourceFilter.local),
     );
+    final importService = PlaylistImportService(compositeSource: source);
     final lyrics = LrclibLyricsService();
     final lifecycle = SonaLifecycleController();
     final audio = SonaAudioEngine(
@@ -281,6 +286,7 @@ class SonaServices {
     return SonaServices(
       db: db,
       musicSource: source,
+      importService: importService,
       lyricsService: lyrics,
       lifecycle: lifecycle,
       audio: audio,
@@ -904,6 +910,93 @@ class SonaController extends StateNotifier<SonaAppState> {
 
   Future<void> saveQueueAsPlaylist(String name) async {
     await createPlaylist(name, tracks: services.audio.queue.value);
+  }
+
+  /// Saves imported tracks into a new or existing playlist, optionally queues
+  /// offline downloads, and triggers delta sync when authenticated and online.
+  Future<String?> commitImportedPlaylist({
+    String? existingPlaylistId,
+    required String newPlaylistName,
+    required List<SonaTrack> tracks,
+    bool downloadOffline = false,
+  }) async {
+    if (tracks.isEmpty) return existingPlaylistId;
+    String? targetId = existingPlaylistId;
+    if (targetId == null || targetId.isEmpty) {
+      final safeName = newPlaylistName.trim().isEmpty
+          ? 'Импортированный плейлист'
+          : newPlaylistName.trim();
+      targetId = await createPlaylist(safeName, tracks: tracks);
+    } else {
+      await addTracksToPlaylist(targetId, tracks);
+    }
+
+    if (targetId != null && downloadOffline) {
+      unawaited(downloadPlaylist(targetId));
+    }
+    if (!state.offlineMode && state.sync.isAuthenticated) {
+      unawaited(syncNow());
+    }
+    return targetId;
+  }
+
+  /// Exports a playlist as `.m3u8` or `.json` backup via FilePicker.
+  Future<void> exportPlaylist(SonaPlaylist playlist, {required bool asJson}) async {
+    try {
+      final tracks = await services.db.getPlaylistTracks(playlist.id);
+      if (tracks.isEmpty) {
+        showToast('Плейлист пуст — нечего экспортировать', isError: true);
+        return;
+      }
+      final ext = asJson ? 'json' : 'm3u8';
+      final content = asJson
+          ? exportPlaylistToJson(playlist.name, tracks)
+          : exportPlaylistToM3u8(playlist.name, tracks);
+      final safeFile = playlist.name
+          .replaceAll(RegExp(r'[\\/:*?"<>|]+'), '_')
+          .trim();
+      final fileName = '${safeFile.isEmpty ? 'playlist' : safeFile}.$ext';
+
+      final bytes = utf8.encode(content);
+      final isMobile = Platform.isAndroid || Platform.isIOS;
+      final savedPath = await FilePicker.platform.saveFile(
+        dialogTitle: 'Экспортировать плейлист',
+        fileName: fileName,
+        type: FileType.custom,
+        allowedExtensions: [ext],
+        bytes: isMobile ? bytes : null,
+      );
+
+      if (savedPath != null && savedPath.isNotEmpty) {
+        if (!isMobile) {
+          final targetPath = savedPath.toLowerCase().endsWith('.$ext')
+              ? savedPath
+              : '$savedPath.$ext';
+          await File(targetPath).writeAsString(content, encoding: utf8);
+        }
+        showToast('Плейлист экспортирован ($fileName)', isSuccess: true);
+      } else if (isMobile) {
+        // Fallback if mobile picker returns null after cancel or unsupported save dialog
+        final dir = await getApplicationDocumentsDirectory();
+        final fallback = File(p.join(dir.path, fileName));
+        await fallback.writeAsString(content, encoding: utf8);
+        showToast('Сохранено в документы: $fileName', isSuccess: true);
+      }
+    } catch (e) {
+      showToast('Ошибка экспорта: $e', isError: true);
+    }
+  }
+
+  /// Opens the Search screen and executes a query (used by "Найти вручную").
+  void openManualSearch(String query, {bool isMobile = false}) {
+    final trimmed = query.trim();
+    if (trimmed.isEmpty) return;
+    if (isMobile) {
+      setMobileTab(MobileTab.search);
+    } else {
+      navigateDesktop(DesktopRoute.search);
+    }
+    unawaited(search(trimmed));
   }
 
   Future<void> loadLyricsFor(SonaTrack track) async {
