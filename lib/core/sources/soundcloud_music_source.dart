@@ -403,7 +403,13 @@ SonaTrack? _parseSoundCloudTrackMap(Map<String, dynamic> item, {String? fallback
   if (rawId == null) return null;
   final title = (item['title'] as String? ?? '').trim();
   if (title.isEmpty) return null;
-  if (item['policy'] == 'BLOCK') return null;
+  if (item['policy'] == 'BLOCK' || item['policy'] == 'SNIP') return null;
+
+  final transcodings = item['media']?['transcodings'];
+  if (transcodings is List && transcodings.isNotEmpty) {
+    final hasFull = transcodings.whereType<Map<String, dynamic>>().any((t) => t['snipped'] != true);
+    if (!hasFull) return null;
+  }
 
   final durationMs = (item['duration'] as num?)?.toInt() ?? 0;
   if (durationMs <= 0) return null;

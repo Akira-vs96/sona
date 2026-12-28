@@ -338,7 +338,7 @@ Radiohead - Creep
       expect(browseCalls, 2);
     });
 
-    test('resolveStream falls back through ANDROID_VR -> IOS -> TV_EMBEDDED -> caches route', () async {
+    test('resolveStream falls back through IOS -> ANDROID_VR -> TV_EMBEDDED -> caches route', () async {
       final dio = Dio();
       final calledClients = <String>[];
       dio.httpClientAdapter = _MockHttpAdapter((opts) {
@@ -379,7 +379,7 @@ Radiohead - Creep
       expect(first?.url, 'https://cdn.example.com/audio.opus');
       expect(first?.codec, 'OPUS');
       expect(source.cachedStreamRouteName, 'tvEmbedded');
-      expect(calledClients, ['ANDROID_VR', 'IOS', 'TVHTML5_SIMPLY_EMBEDDED_PLAYER']);
+      expect(calledClients, ['IOS', 'ANDROID_VR', 'TVHTML5_SIMPLY_EMBEDDED_PLAYER']);
 
       // Next call should try the cached working route FIRST (1 request total)
       calledClients.clear();
@@ -462,6 +462,41 @@ Radiohead - Creep
       ]);
       expect(choice?.isHls, isFalse);
       expect(choice?.codec, 'MP3');
+    });
+
+    test('parseSoundCloudTracksJson skips 30s SNIP previews and keeps full ALLOW tracks', () {
+      final raw = jsonEncode({
+        'collection': [
+          {
+            'id': 1,
+            'title': 'High Enough',
+            'policy': 'SNIP',
+            'duration': 30000,
+            'user': {'username': 'K.Flay'},
+            'media': {
+              'transcodings': [
+                {'snipped': true, 'url': 'https://example.com/snip'}
+              ]
+            }
+          },
+          {
+            'id': 2,
+            'title': 'High Enough (Remix)',
+            'policy': 'ALLOW',
+            'duration': 238000,
+            'user': {'username': 'DJ Remix'},
+            'media': {
+              'transcodings': [
+                {'snipped': false, 'url': 'https://example.com/full'}
+              ]
+            }
+          },
+        ]
+      });
+      final tracks = parseSoundCloudTracksJson(raw, 10);
+      expect(tracks.length, 1);
+      expect(tracks.first.id, 'sc_2');
+      expect(tracks.first.title, 'High Enough (Remix)');
     });
 
     test('parseHlsPlaylist handles master variant and media segments with EXT-X-MAP', () {

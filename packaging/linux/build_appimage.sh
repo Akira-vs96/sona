@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-0.3.0}"
+VERSION="${1:-0.3.1}"
 VERSION="${VERSION#v}"
 BUNDLE_DIR="build/linux/x64/release/bundle"
 APPDIR="dist/Sona.AppDir"

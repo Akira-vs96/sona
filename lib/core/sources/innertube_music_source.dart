@@ -27,6 +27,8 @@ class InnerTubeMusicSource implements MusicSource {
   _StreamRoute? _preferredStreamRoute;
   String? _workingPipedInstance;
   String? _workingInvidiousInstance;
+  String? _visitorData;
+  bool _visitorDataAttempted = false;
 
   static const _pipedInstances = [
     'https://pipedapi.kavin.rocks',
@@ -62,8 +64,8 @@ class InnerTubeMusicSource implements MusicSource {
 
   List<_StreamRoute> _orderedStreamRoutes() {
     const defaults = [
-      _StreamRoute.androidVr,
       _StreamRoute.ios,
+      _StreamRoute.androidVr,
       _StreamRoute.tvEmbedded,
       _StreamRoute.piped,
       _StreamRoute.invidious,
@@ -71,6 +73,29 @@ class InnerTubeMusicSource implements MusicSource {
     final pinned = _preferredStreamRoute;
     if (pinned == null) return defaults;
     return [pinned, ...defaults.where((r) => r != pinned)];
+  }
+
+  Future<String?> _ensureVisitorData() async {
+    if (_visitorData != null && _visitorData!.isNotEmpty) return _visitorData;
+    if (_visitorDataAttempted) return null;
+    _visitorDataAttempted = true;
+    try {
+      final resp = await _dio.get<String>(
+        'https://www.youtube.com/sw.js_data',
+        options: Options(
+          responseType: ResponseType.plain,
+          receiveTimeout: const Duration(seconds: 4),
+        ),
+      );
+      final body = resp.data ?? '';
+      final match = RegExp(r'"(Cg[A-Za-z0-9_%-]{20,})"').firstMatch(body);
+      final vd = match?.group(1);
+      if (vd != null && vd.isNotEmpty) {
+        _visitorData = vd;
+        return vd;
+      }
+    } catch (_) {}
+    return null;
   }
 
   /// Exposes the currently cached stream route name for debugging/tests.
@@ -304,21 +329,35 @@ class InnerTubeMusicSource implements MusicSource {
   }
 
   Future<ResolvedStream?> _resolveViaAndroidVr(String videoId, StreamingQuality quality) async {
+    final vd = await _ensureVisitorData();
     final resp = await _dio.post<Map<String, dynamic>>(
-      'https://music.youtube.com/youtubei/v1/player?prettyPrint=false',
+      'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
       data: {
         'context': {
           'client': {
             'clientName': 'ANDROID_VR',
-            'clientVersion': '1.60.19',
+            'clientVersion': '1.61.48',
+            'deviceMake': 'Oculus',
+            'deviceModel': 'Quest 3',
+            'osName': 'Android',
+            'osVersion': '12L',
             'androidSdkVersion': 32,
+            if (vd != null && vd.isNotEmpty) 'visitorData': vd,
             'hl': 'en',
             'gl': 'US',
           },
         },
         'videoId': videoId,
+        'contentCheckOk': true,
+        'racyCheckOk': true,
       },
-      options: Options(headers: const {'Content-Type': 'application/json'}),
+      options: Options(headers: const {
+        'Content-Type': 'application/json',
+        'User-Agent':
+            'com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+        'X-YouTube-Client-Name': '28',
+        'X-YouTube-Client-Version': '1.61.48',
+      }),
     );
     final formats = resp.data?['streamingData']?['adaptiveFormats'];
     if (formats is List) return pickBestAudioFormat(formats, quality);
@@ -326,26 +365,32 @@ class InnerTubeMusicSource implements MusicSource {
   }
 
   Future<ResolvedStream?> _resolveViaIos(String videoId, StreamingQuality quality) async {
+    final vd = await _ensureVisitorData();
     final resp = await _dio.post<Map<String, dynamic>>(
       'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
       data: {
         'context': {
           'client': {
             'clientName': 'IOS',
-            'clientVersion': '19.45.4',
+            'clientVersion': '20.10.4',
             'deviceMake': 'Apple',
             'deviceModel': 'iPhone16,2',
             'osName': 'iPhone',
-            'osVersion': '18.1.0.22B83',
+            'osVersion': '18.3.2.22D82',
+            if (vd != null && vd.isNotEmpty) 'visitorData': vd,
             'hl': 'en',
             'gl': 'US',
           },
         },
         'videoId': videoId,
+        'contentCheckOk': true,
+        'racyCheckOk': true,
       },
       options: Options(headers: const {
         'Content-Type': 'application/json',
-        'User-Agent': 'com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X)',
+        'User-Agent': 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)',
+        'X-YouTube-Client-Name': '5',
+        'X-YouTube-Client-Version': '20.10.4',
       }),
     );
     final formats = resp.data?['streamingData']?['adaptiveFormats'];
@@ -378,9 +423,15 @@ class InnerTubeMusicSource implements MusicSource {
   }
 
   Future<ResolvedStream?> _resolveViaPiped(String videoId, StreamingQuality quality) async {
-    for (final base in _orderedPipedInstances()) {
+    for (final base in _orderedPipedInstances().take(3)) {
       try {
-        final resp = await _dio.get<Map<String, dynamic>>('$base/streams/$videoId');
+        final resp = await _dio.get<Map<String, dynamic>>(
+          '$base/streams/$videoId',
+          options: Options(
+            sendTimeout: const Duration(seconds: 4),
+            receiveTimeout: const Duration(seconds: 4),
+          ),
+        );
         final streams = resp.data?['audioStreams'];
         if (streams is List) {
           final resolved = pickBestPipedAudioFormat(streams, quality);
@@ -397,9 +448,15 @@ class InnerTubeMusicSource implements MusicSource {
   }
 
   Future<ResolvedStream?> _resolveViaInvidious(String videoId, StreamingQuality quality) async {
-    for (final base in _orderedInvidiousInstances()) {
+    for (final base in _orderedInvidiousInstances().take(3)) {
       try {
-        final resp = await _dio.get<Map<String, dynamic>>('$base/api/v1/videos/$videoId');
+        final resp = await _dio.get<Map<String, dynamic>>(
+          '$base/api/v1/videos/$videoId',
+          options: Options(
+            sendTimeout: const Duration(seconds: 4),
+            receiveTimeout: const Duration(seconds: 4),
+          ),
+        );
         final formats = resp.data?['adaptiveFormats'];
         if (formats is List) {
           final resolved = pickBestInvidiousAudioFormat(formats, quality);
