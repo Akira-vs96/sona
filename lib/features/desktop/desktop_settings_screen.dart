@@ -14,7 +14,7 @@ class DesktopSettingsScreen extends ConsumerStatefulWidget {
 }
 
 class _DesktopSettingsScreenState extends ConsumerState<DesktopSettingsScreen> {
-  final _serverCtrl = TextEditingController(text: 'https://sona-sync.onrender.com');
+  final _serverCtrl = TextEditingController(text: 'https://sona-sync.a-nurasyl-78.workers.dev');
   final _emailCtrl = TextEditingController();
   final _passCtrl = TextEditingController();
 

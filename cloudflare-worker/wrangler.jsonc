@@ -1,0 +1,18 @@
+{
+  "name": "sona-sync",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-28",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "sona-sync-db",
+      "database_id": "8c6afd88-fbb6-4df6-8c1d-d1138e61a707"
+    }
+  ]
+}

@@ -13,6 +13,9 @@ set(APPLICATION_ID "dev.sona.player")
 # versions of CMake.
 cmake_policy(SET CMP0063 NEW)
 
+# Avoid -Werror on plugin deprecation warnings with newer Debian/Ubuntu GTK headers
+add_compile_options(-Wno-deprecated-declarations)
+
 # Load bundled libraries from the lib/ directory relative to the binary.
 set(CMAKE_INSTALL_RPATH "$ORIGIN/lib")
 
