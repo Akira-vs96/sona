@@ -15,10 +15,13 @@ import 'package:sona/core/audio/windows_smtc_service.dart';
 import 'package:sona/core/database/app_database.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/rust/sona_rust_bridge.dart';
+import 'package:sona/core/sources/artwork_cache.dart';
+import 'package:sona/core/sources/composite_music_source.dart';
 import 'package:sona/core/sources/download_manager.dart';
 import 'package:sona/core/sources/innertube_music_source.dart';
 import 'package:sona/core/sources/lrclib_lyrics_service.dart';
 import 'package:sona/core/sources/music_source.dart';
+import 'package:sona/core/sources/soundcloud_music_source.dart';
 import 'package:sona/core/sync/sync_service.dart';
 import 'package:uuid/uuid.dart';
 
@@ -56,6 +59,7 @@ class SonaAppState {
     this.localFolders = const [],
     this.searchQuery = '',
     this.sourceFilter = SourceFilter.all,
+    this.searchSourceFilter = SearchSourceFilter.all,
     this.isSearching = false,
     this.searchResults = const SearchResults(),
     this.selectedPlaylistId,
@@ -88,6 +92,7 @@ class SonaAppState {
   final List<LocalFolderInfo> localFolders;
   final String searchQuery;
   final SourceFilter sourceFilter;
+  final SearchSourceFilter searchSourceFilter;
   final bool isSearching;
   final SearchResults searchResults;
   final String? selectedPlaylistId;
@@ -143,6 +148,7 @@ class SonaAppState {
     List<LocalFolderInfo>? localFolders,
     String? searchQuery,
     SourceFilter? sourceFilter,
+    SearchSourceFilter? searchSourceFilter,
     bool? isSearching,
     SearchResults? searchResults,
     String? selectedPlaylistId,
@@ -177,6 +183,7 @@ class SonaAppState {
       localFolders: localFolders ?? this.localFolders,
       searchQuery: searchQuery ?? this.searchQuery,
       sourceFilter: sourceFilter ?? this.sourceFilter,
+      searchSourceFilter: searchSourceFilter ?? this.searchSourceFilter,
       isSearching: isSearching ?? this.isSearching,
       searchResults: searchResults ?? this.searchResults,
       selectedPlaylistId: clearSelectedPlaylist ? null : (selectedPlaylistId ?? this.selectedPlaylistId),
@@ -227,7 +234,16 @@ class SonaServices {
     bool enableNativePlayer = true,
   }) async {
     final db = overrideDb ?? await SonaDatabase.openPersistent();
-    final source = InnerTubeMusicSource();
+    if (enableNativePlayer) {
+      unawaited(ArtworkCache.init());
+    }
+    final innerTube = InnerTubeMusicSource();
+    final soundCloud = SoundCloudMusicSource();
+    final source = CompositeMusicSource(
+      innerTube: innerTube,
+      soundCloud: soundCloud,
+      localSearch: (q) => db.searchLocalTracks(q, filter: SourceFilter.local),
+    );
     final lyrics = LrclibLyricsService();
     final lifecycle = SonaLifecycleController();
     final audio = SonaAudioEngine(
@@ -432,7 +448,22 @@ class SonaController extends StateNotifier<SonaAppState> {
       services.audio.currentTrack.value =
           services.audio.currentTrack.value!.copyWith(isFavorite: nextFav);
     }
+    _patchSearchTrack(track.id, (t) => t.copyWith(isFavorite: nextFav));
     await refreshLibrary();
+  }
+
+  void _patchSearchTrack(String trackId, SonaTrack Function(SonaTrack) patch) {
+    final sr = state.searchResults;
+    if (!sr.tracks.any((t) => t.id == trackId)) return;
+    final nextTracks = sr.tracks.map((t) => t.id == trackId ? patch(t) : t).toList(growable: false);
+    state = state.copyWith(
+      searchResults: SearchResults(
+        tracks: nextTracks,
+        albums: sr.albums,
+        artists: sr.artists,
+        playlists: sr.playlists,
+      ),
+    );
   }
 
   Future<void> downloadTrack(SonaTrack track, {bool showFeedback = true}) async {
@@ -445,6 +476,9 @@ class SonaController extends StateNotifier<SonaAppState> {
     final task = services.downloads.tasks.value[track.id];
     if (task?.status == 'completed') {
       final downloaded = state.tracks.where((t) => t.id == track.id).firstOrNull;
+      if (downloaded != null) {
+        _patchSearchTrack(track.id, (_) => downloaded);
+      }
       final localUri = downloaded?.playableLocalUri;
       if (downloaded != null && downloaded.waveform.isEmpty && localUri != null) {
         unawaited(() async {
@@ -548,31 +582,46 @@ class SonaController extends StateNotifier<SonaAppState> {
                 ))
             .toList(growable: false);
 
-    SearchResults online = const SearchResults();
+    SearchResults remote = const SearchResults();
     bool onlineFailed = false;
-    if (!state.offlineMode &&
-        trimmed.isNotEmpty &&
-        (state.sourceFilter == SourceFilter.all || state.sourceFilter == SourceFilter.online)) {
+    final allowOnline = !state.offlineMode &&
+        state.sourceFilter != SourceFilter.local &&
+        state.sourceFilter != SourceFilter.offline &&
+        state.searchSourceFilter != SearchSourceFilter.local;
+
+    if (trimmed.isNotEmpty) {
       try {
-        online = await services.musicSource.search(trimmed, limit: 25);
+        final ms = services.musicSource;
+        if (ms is CompositeMusicSource) {
+          remote = await ms.searchFiltered(
+            trimmed,
+            filter: allowOnline ? state.searchSourceFilter : SearchSourceFilter.local,
+            limit: 25,
+            allowOnline: allowOnline,
+          );
+        } else if (allowOnline) {
+          remote = await ms.search(trimmed, limit: 25);
+        }
       } catch (_) {
         onlineFailed = true;
       }
     }
 
-    final seen = <String>{};
-    final merged = <SonaTrack>[];
-    for (final t in [...localTracks, ...online.tracks]) {
-      if (seen.add(t.id)) merged.add(t);
-    }
+    final includeLocal = state.searchSourceFilter == SearchSourceFilter.all ||
+        state.searchSourceFilter == SearchSourceFilter.local;
+    final combinedTracks = [
+      if (includeLocal) ...localTracks,
+      ...remote.tracks,
+    ];
+    final merged = deduplicateAndRankTracks(combinedTracks, trimmed);
 
     // Build local album hints if user searches offline/locally
-    final albums = List<SonaAlbum>.from(online.albums);
+    final albums = List<SonaAlbum>.from(remote.albums);
     if (albums.isEmpty && merged.isNotEmpty) {
       final seenAlbums = <String>{};
       for (final t in merged) {
         final key = t.album.toLowerCase();
-        if (t.album.isNotEmpty && t.album != 'Single' && seenAlbums.add(key)) {
+        if (t.album.isNotEmpty && t.album != 'Single' && t.album != 'YouTube' && t.album != 'SoundCloud' && seenAlbums.add(key)) {
           albums.add(SonaAlbum(
             id: t.albumId ?? 'local_alb_$key',
             title: t.album,
@@ -583,7 +632,7 @@ class SonaController extends StateNotifier<SonaAppState> {
       }
     }
 
-    final artists = List<SonaArtist>.from(online.artists);
+    final artists = List<SonaArtist>.from(remote.artists);
     if (artists.isEmpty && merged.isNotEmpty) {
       final seenArtists = <String>{};
       for (final t in merged) {
@@ -604,17 +653,27 @@ class SonaController extends StateNotifier<SonaAppState> {
         tracks: merged,
         albums: albums,
         artists: artists,
-        playlists: [...localPlaylists, ...online.playlists],
+        playlists: [...localPlaylists, ...remote.playlists],
       ),
     );
 
-    if (onlineFailed || (!state.offlineMode && trimmed.isNotEmpty && online.isEmpty && state.sourceFilter == SourceFilter.online)) {
+    if (onlineFailed || (allowOnline && trimmed.isNotEmpty && remote.isEmpty && state.searchSourceFilter != SearchSourceFilter.all)) {
       showToast('Онлайн-поиск временно недоступен — показаны локальные результаты', isError: true);
     }
   }
 
   void setSourceFilter(SourceFilter filter) {
     state = state.copyWith(sourceFilter: filter);
+    if (state.searchQuery.isNotEmpty) {
+      unawaited(search(state.searchQuery));
+    }
+  }
+
+  void setSearchSourceFilter(SearchSourceFilter filter) {
+    state = state.copyWith(
+      searchSourceFilter: filter,
+      sourceFilter: filter == SearchSourceFilter.local ? SourceFilter.local : SourceFilter.all,
+    );
     if (state.searchQuery.isNotEmpty) {
       unawaited(search(state.searchQuery));
     }

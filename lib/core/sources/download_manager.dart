@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
@@ -6,7 +7,68 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:sona/core/database/app_database.dart';
 import 'package:sona/core/models/sona_models.dart';
+import 'package:sona/core/sources/artwork_cache.dart';
 import 'package:sona/core/sources/music_source.dart';
+
+/// Parsed HLS `.m3u8` playlist (either master variants or ordered media segments).
+class HlsPlaylist {
+  const HlsPlaylist({
+    this.isMaster = false,
+    this.bestVariantUrl,
+    this.segmentUrls = const [],
+  });
+
+  final bool isMaster;
+  final String? bestVariantUrl;
+  final List<String> segmentUrls;
+}
+
+/// Pure top-level parser for HLS `.m3u8` master and media playlists.
+HlsPlaylist parseHlsPlaylist(String content, Uri baseUri) {
+  final lines = content
+      .split(RegExp(r'\r?\n'))
+      .map((l) => l.trim())
+      .where((l) => l.isNotEmpty)
+      .toList();
+
+  final isMaster = lines.any((l) => l.startsWith('#EXT-X-STREAM-INF'));
+  if (isMaster) {
+    String? bestUrl;
+    var bestBw = -1;
+    for (var i = 0; i < lines.length; i++) {
+      final line = lines[i];
+      if (!line.startsWith('#EXT-X-STREAM-INF')) continue;
+      final bwMatch = RegExp(r'BANDWIDTH=(\d+)').firstMatch(line);
+      final bw = bwMatch != null ? int.tryParse(bwMatch.group(1)!) ?? 0 : 0;
+      for (var j = i + 1; j < lines.length; j++) {
+        if (!lines[j].startsWith('#')) {
+          final resolved = baseUri.resolve(lines[j]).toString();
+          if (bw >= bestBw) {
+            bestBw = bw;
+            bestUrl = resolved;
+          }
+          i = j;
+          break;
+        }
+      }
+    }
+    return HlsPlaylist(isMaster: true, bestVariantUrl: bestUrl);
+  }
+
+  final segments = <String>[];
+  for (final line in lines) {
+    if (line.startsWith('#EXT-X-MAP:')) {
+      final uriMatch = RegExp(r'URI="([^"]+)"').firstMatch(line);
+      if (uriMatch != null) {
+        segments.add(baseUri.resolve(uriMatch.group(1)!).toString());
+      }
+      continue;
+    }
+    if (line.startsWith('#')) continue;
+    segments.add(baseUri.resolve(line).toString());
+  }
+  return HlsPlaylist(isMaster: false, segmentUrls: segments);
+}
 
 class DownloadManager {
   DownloadManager({
@@ -66,49 +128,31 @@ class DownloadManager {
       await db.upsertTrack(updatedTrack);
 
       final cacheDir = await getCacheDirectory();
+      final isHls = resolved.isHls || resolved.url.toLowerCase().contains('.m3u8');
       final ext = switch (resolved.codec.toUpperCase()) {
         'FLAC' => 'flac',
         'OPUS' => 'opus',
         'AAC' => 'm4a',
         'MP3' => 'mp3',
         'OGG' => 'ogg',
-        _ => 'webm',
+        _ => isHls ? 'ts' : 'webm',
       };
       final safeId = track.id.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
       final outPath = p.join(cacheDir, '$safeId.$ext');
       final tmpPath = '$outPath.part';
 
-      final startedAt = DateTime.now();
-      var lastTick = startedAt;
-      var lastBytes = 0;
-
-      await _dio.download(
-        resolved.url,
-        tmpPath,
-        onReceiveProgress: (received, total) {
-          final now = DateTime.now();
-          if (now.difference(lastTick).inMilliseconds < 250 && received != total) return;
-          final elapsedMs = now.difference(lastTick).inMilliseconds.clamp(1, 60000);
-          final speed = (((received - lastBytes) * 1000) / elapsedMs).round().clamp(0, 1 << 30);
-          lastTick = now;
-          lastBytes = received;
-
-          _updateTask(DownloadTaskState(
-            trackId: track.id,
-            title: track.title,
-            artist: track.artist,
-            status: 'downloading',
-            progress: total > 0 ? (received / total).clamp(0.0, 1.0) : 0.0,
-            speedBytesPerSec: speed,
-            downloadedBytes: received,
-            totalBytes: total > 0 ? total : 0,
-          ));
-        },
-      );
+      if (isHls) {
+        await _downloadHlsToFile(track, resolved, tmpPath);
+      } else {
+        await _downloadProgressiveToFile(track, resolved, tmpPath);
+      }
 
       final tmpFile = File(tmpPath);
       final size = await tmpFile.length();
       await tmpFile.rename(outPath);
+
+      // Best-effort offline artwork caching (keeps original remote URL in SQLite for sync)
+      unawaited(ArtworkCache.cacheArtwork(track.artworkUrl, dio: _dio));
 
       await db.markDownloaded(track.id, outPath, size);
       await _enforceQuota(maxCacheBytes);
@@ -134,6 +178,110 @@ class DownloadManager {
     }
   }
 
+  Future<void> _downloadProgressiveToFile(
+    SonaTrack track,
+    ResolvedStream resolved,
+    String tmpPath,
+  ) async {
+    var lastTick = DateTime.now();
+    var lastBytes = 0;
+
+    await _dio.download(
+      resolved.url,
+      tmpPath,
+      options: resolved.headers.isNotEmpty ? Options(headers: resolved.headers) : null,
+      onReceiveProgress: (received, total) {
+        final now = DateTime.now();
+        if (now.difference(lastTick).inMilliseconds < 250 && received != total) return;
+        final elapsedMs = now.difference(lastTick).inMilliseconds.clamp(1, 60000);
+        final speed = (((received - lastBytes) * 1000) / elapsedMs).round().clamp(0, 1 << 30);
+        lastTick = now;
+        lastBytes = received;
+
+        _updateTask(DownloadTaskState(
+          trackId: track.id,
+          title: track.title,
+          artist: track.artist,
+          status: 'downloading',
+          progress: total > 0 ? (received / total).clamp(0.0, 1.0) : 0.0,
+          speedBytesPerSec: speed,
+          downloadedBytes: received,
+          totalBytes: total > 0 ? total : 0,
+        ));
+      },
+    );
+  }
+
+  /// Downloads HLS `.m3u8` segments with bounded concurrency (3) and streams
+  /// them in order into `tmpPath` using `IOSink` (constant low RAM, no ffmpeg).
+  Future<void> _downloadHlsToFile(
+    SonaTrack track,
+    ResolvedStream resolved,
+    String tmpPath,
+  ) async {
+    final headers = resolved.headers.isNotEmpty ? resolved.headers : null;
+    var playlistUrl = resolved.url;
+    var playlistResp = await _dio.get<String>(
+      playlistUrl,
+      options: Options(responseType: ResponseType.plain, headers: headers),
+    );
+    var parsed = parseHlsPlaylist(playlistResp.data ?? '', Uri.parse(playlistUrl));
+
+    if (parsed.isMaster && parsed.bestVariantUrl != null) {
+      playlistUrl = parsed.bestVariantUrl!;
+      playlistResp = await _dio.get<String>(
+        playlistUrl,
+        options: Options(responseType: ResponseType.plain, headers: headers),
+      );
+      parsed = parseHlsPlaylist(playlistResp.data ?? '', Uri.parse(playlistUrl));
+    }
+
+    final segments = parsed.segmentUrls;
+    if (segments.isEmpty) {
+      throw Exception('HLS playlist contains no media segments');
+    }
+
+    final sink = File(tmpPath).openWrite();
+    var totalBytes = 0;
+    var completed = 0;
+    final startedAt = DateTime.now();
+    const chunkSize = 3;
+
+    try {
+      for (var i = 0; i < segments.length; i += chunkSize) {
+        final batch = segments.sublist(i, (i + chunkSize).clamp(0, segments.length));
+        final buffers = await Future.wait(
+          batch.map((segUrl) async {
+            final resp = await _dio.get<List<int>>(
+              segUrl,
+              options: Options(responseType: ResponseType.bytes, headers: headers),
+            );
+            return resp.data ?? const <int>[];
+          }),
+        );
+        for (final buf in buffers) {
+          sink.add(buf);
+          totalBytes += buf.length;
+          completed++;
+        }
+        final elapsedSec = DateTime.now().difference(startedAt).inMilliseconds / 1000.0;
+        final speed = elapsedSec > 0.05 ? (totalBytes / elapsedSec).round() : 0;
+        _updateTask(DownloadTaskState(
+          trackId: track.id,
+          title: track.title,
+          artist: track.artist,
+          status: 'downloading',
+          progress: (completed / segments.length).clamp(0.0, 1.0),
+          speedBytesPerSec: speed,
+          downloadedBytes: totalBytes,
+        ));
+      }
+      await sink.flush();
+    } finally {
+      await sink.close();
+    }
+  }
+
   Future<void> clearCache() async {
     final cacheDir = await getCacheDirectory();
     final dir = Directory(cacheDir);
@@ -146,6 +294,7 @@ class DownloadManager {
         }
       }
     }
+    await ArtworkCache.clear();
     final tracks = await db.getDownloadedTracks();
     for (final t in tracks) {
       if (t.sourceType == TrackSourceType.online) {

@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:sona/core/sources/artwork_cache.dart';
 import 'package:sona/core/theme/sona_theme.dart';
 import 'package:sona/shared/widgets/sona_logo.dart';
 
@@ -48,7 +49,12 @@ class SonaArtwork extends StatelessWidget {
     } else if (u.startsWith('/')) {
       provider = ResizeImage(FileImage(File(u)), width: decodePx, height: decodePx);
     } else {
-      provider = ResizeImage(NetworkImage(u), width: decodePx, height: decodePx);
+      final cached = ArtworkCache.lookupSync(u);
+      if (cached != null) {
+        provider = ResizeImage(FileImage(cached), width: decodePx, height: decodePx);
+      } else {
+        provider = ResizeImage(NetworkImage(u), width: decodePx, height: decodePx);
+      }
     }
 
     return ClipRRect(

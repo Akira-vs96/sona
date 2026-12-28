@@ -145,17 +145,18 @@ class _MobileSearchScreenState extends ConsumerState<MobileSearchScreen> {
             child: Row(
               children: [
                 for (final (f, label) in const [
-                  (SourceFilter.all, 'Всё'),
-                  (SourceFilter.online, 'Онлайн'),
-                  (SourceFilter.offline, 'Оффлайн'),
-                  (SourceFilter.local, 'Локальные'),
+                  (SearchSourceFilter.all, 'Все'),
+                  (SearchSourceFilter.youtubeMusic, 'YouTube Music'),
+                  (SearchSourceFilter.youtubeVideos, 'YouTube (ремиксы)'),
+                  (SearchSourceFilter.soundcloud, 'SoundCloud'),
+                  (SearchSourceFilter.local, 'Локальные'),
                 ])
                   Padding(
                     padding: const EdgeInsets.only(right: 6),
                     child: ChoiceChip(
                       label: Text(label, style: const TextStyle(fontSize: 12)),
-                      selected: state.sourceFilter == f,
-                      onSelected: (_) => controller.setSourceFilter(f),
+                      selected: state.searchSourceFilter == f,
+                      onSelected: (_) => controller.setSearchSourceFilter(f),
                     ),
                   ),
               ],
@@ -272,6 +273,15 @@ class _MobileSearchScreenState extends ConsumerState<MobileSearchScreen> {
                                       trailing: Row(
                                         mainAxisSize: MainAxisSize.min,
                                         children: [
+                                          FormatBadge(label: t.sourceTag),
+                                          IconButton(
+                                            icon: Icon(
+                                              t.isFavorite ? Icons.favorite : Icons.favorite_border,
+                                              size: 18,
+                                              color: t.isFavorite ? p.accent : p.textSecondary,
+                                            ),
+                                            onPressed: () => controller.toggleFavorite(t),
+                                          ),
                                           IconButton(
                                             icon: Icon(
                                               t.isOfflineAvailable ? Icons.check_circle : Icons.download_outlined,

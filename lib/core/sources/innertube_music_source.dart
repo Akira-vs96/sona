@@ -5,10 +5,12 @@ import 'package:dio/dio.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/sources/music_source.dart';
 
-/// Hybrid online provider using YouTube Music InnerTube (WEB_REMIX) search
-/// with ANDROID_VR audio stream resolution and public Piped API fallback.
-/// Remembers the working Piped instance for the current session and parses
-/// honest codec/bitrate metadata from resolved streams.
+enum _StreamRoute { androidVr, ios, tvEmbedded, piped, invidious }
+
+/// Hybrid online provider using YouTube Music InnerTube (WEB_REMIX) + standard
+/// YouTube InnerTube (WEB) video/remix search, multi-tier stream resolution
+/// (ANDROID_VR -> IOS -> TV_EMBEDDED -> Piped -> Invidious) with session route
+/// caching, and paginated playlist browsing.
 class InnerTubeMusicSource implements MusicSource {
   InnerTubeMusicSource({Dio? dio})
       : _dio = dio ??
@@ -22,7 +24,9 @@ class InnerTubeMusicSource implements MusicSource {
             ));
 
   final Dio _dio;
+  _StreamRoute? _preferredStreamRoute;
   String? _workingPipedInstance;
+  String? _workingInvidiousInstance;
 
   static const _pipedInstances = [
     'https://pipedapi.kavin.rocks',
@@ -35,20 +39,97 @@ class InnerTubeMusicSource implements MusicSource {
     'https://pipedapi.owo.si',
   ];
 
+  static const _invidiousInstances = [
+    'https://inv.nadeko.net',
+    'https://invidious.nerdvpn.de',
+    'https://yewtu.be',
+    'https://invidious.jing.rocks',
+    'https://iv.ggtyler.dev',
+    'https://invidious.privacyredirect.com',
+  ];
+
   List<String> _orderedPipedInstances() {
     final pinned = _workingPipedInstance;
     if (pinned == null) return _pipedInstances;
     return [pinned, ..._pipedInstances.where((e) => e != pinned)];
   }
 
+  List<String> _orderedInvidiousInstances() {
+    final pinned = _workingInvidiousInstance;
+    if (pinned == null) return _invidiousInstances;
+    return [pinned, ..._invidiousInstances.where((e) => e != pinned)];
+  }
+
+  List<_StreamRoute> _orderedStreamRoutes() {
+    const defaults = [
+      _StreamRoute.androidVr,
+      _StreamRoute.ios,
+      _StreamRoute.tvEmbedded,
+      _StreamRoute.piped,
+      _StreamRoute.invidious,
+    ];
+    final pinned = _preferredStreamRoute;
+    if (pinned == null) return defaults;
+    return [pinned, ...defaults.where((r) => r != pinned)];
+  }
+
+  /// Exposes the currently cached stream route name for debugging/tests.
+  String? get cachedStreamRouteName => _preferredStreamRoute?.name;
+
   @override
   String get id => 'innertube';
 
   @override
-  String get displayName => 'InnerTube / Piped';
+  String get displayName => 'YouTube / YT Music';
 
   @override
-  Future<SearchResults> search(String query, {int limit = 20}) async {
+  bool supportsTrack(SonaTrack track) =>
+      track.sourceType == TrackSourceType.online && !track.id.startsWith('sc_');
+
+  @override
+  Future<SearchResults> search(String query, {int limit = 20}) {
+    return searchWithMode(query, limit: limit, includeMusic: true, includeVideos: true);
+  }
+
+  Future<SearchResults> searchWithMode(
+    String query, {
+    int limit = 20,
+    bool includeMusic = true,
+    bool includeVideos = true,
+  }) async {
+    final trimmed = query.trim();
+    if (trimmed.isEmpty) return const SearchResults();
+
+    if (includeMusic && !includeVideos) {
+      return searchMusic(trimmed, limit: limit);
+    }
+    if (!includeMusic && includeVideos) {
+      return searchVideos(trimmed, limit: limit);
+    }
+
+    final videoLimit = (limit ~/ 2).clamp(6, 15);
+    final results = await Future.wait([
+      searchMusic(trimmed, limit: limit),
+      searchVideos(trimmed, limit: videoLimit),
+    ]);
+    final music = results[0];
+    final videos = results[1];
+
+    final seenIds = <String>{};
+    final mergedTracks = <SonaTrack>[];
+    for (final t in [...music.tracks, ...videos.tracks]) {
+      if (seenIds.add(t.id)) mergedTracks.add(t);
+    }
+
+    return SearchResults(
+      tracks: mergedTracks,
+      albums: music.albums,
+      artists: music.artists,
+      playlists: music.playlists,
+    );
+  }
+
+  Future<SearchResults> searchMusic(String query, {int limit = 20}) async {
     final trimmed = query.trim();
     if (trimmed.isEmpty) return const SearchResults();
 
@@ -83,7 +164,7 @@ class InnerTubeMusicSource implements MusicSource {
       }
     } catch (_) {}
 
-    // 2. Fallback to public Piped API (pinned working instance first)
+    // 2. Fallback to public Piped API (music_songs)
     for (final base in _orderedPipedInstances()) {
       try {
         final resp = await _dio.get<String>(
@@ -107,6 +188,87 @@ class InnerTubeMusicSource implements MusicSource {
     return const SearchResults();
   }
 
+  Future<SearchResults> searchVideos(String query, {int limit = 20}) async {
+    final trimmed = query.trim();
+    if (trimmed.isEmpty) return const SearchResults();
+
+    // 1. Standard YouTube InnerTube WEB search (captures remixes, covers, phonk, live sets)
+    try {
+      final resp = await _dio.post<String>(
+        'https://www.youtube.com/youtubei/v1/search?prettyPrint=false',
+        data: jsonEncode({
+          'context': {
+            'client': {
+              'clientName': 'WEB',
+              'clientVersion': '2.20241120.01.00',
+              'hl': 'en',
+              'gl': 'US',
+            },
+          },
+          'query': trimmed,
+        }),
+        options: Options(
+          responseType: ResponseType.plain,
+          headers: const {
+            'Content-Type': 'application/json',
+            'Origin': 'https://www.youtube.com',
+            'Referer': 'https://www.youtube.com/',
+          },
+        ),
+      );
+      final body = resp.data;
+      if (body != null && body.isNotEmpty) {
+        final parsed = await Isolate.run(() => parseYouTubeVideoSearchJson(body, limit));
+        if (!parsed.isEmpty) return parsed;
+      }
+    } catch (_) {}
+
+    // 2. Piped video search fallback
+    for (final base in _orderedPipedInstances()) {
+      try {
+        final resp = await _dio.get<String>(
+          '$base/search',
+          queryParameters: {'q': trimmed, 'filter': 'videos'},
+          options: Options(responseType: ResponseType.plain),
+        );
+        final body = resp.data;
+        if (body != null && body.isNotEmpty) {
+          final parsed =
+              await Isolate.run(() => parsePipedSearchJson(body, limit, isVideo: true));
+          if (!parsed.isEmpty) {
+            _workingPipedInstance = base;
+            return parsed;
+          }
+        }
+      } catch (_) {
+        if (_workingPipedInstance == base) _workingPipedInstance = null;
+      }
+    }
+
+    // 3. Invidious search fallback
+    for (final base in _orderedInvidiousInstances()) {
+      try {
+        final resp = await _dio.get<String>(
+          '$base/api/v1/search',
+          queryParameters: {'q': trimmed, 'type': 'video'},
+          options: Options(responseType: ResponseType.plain),
+        );
+        final body = resp.data;
+        if (body != null && body.isNotEmpty) {
+          final parsed = await Isolate.run(() => parseInvidiousSearchJson(body, limit));
+          if (!parsed.isEmpty) {
+            _workingInvidiousInstance = base;
+            return parsed;
+          }
+        }
+      } catch (_) {
+        if (_workingInvidiousInstance == base) _workingInvidiousInstance = null;
+      }
+    }
+
+    return const SearchResults();
+  }
+
   @override
   Future<String?> resolveStreamUrl(SonaTrack track, StreamingQuality quality) async {
     return (await resolveStream(track, quality))?.url;
@@ -116,34 +278,106 @@ class InnerTubeMusicSource implements MusicSource {
   Future<ResolvedStream?> resolveStream(SonaTrack track, StreamingQuality quality) async {
     final videoId = track.id.startsWith('yt_') ? track.id.substring(3) : track.id;
 
-    // 1. InnerTube ANDROID_VR player request
-    try {
-      final resp = await _dio.post<Map<String, dynamic>>(
-        'https://music.youtube.com/youtubei/v1/player?prettyPrint=false',
-        data: {
-          'context': {
-            'client': {
-              'clientName': 'ANDROID_VR',
-              'clientVersion': '1.60.19',
-              'hl': 'en',
-              'gl': 'US',
-            },
-          },
-          'videoId': videoId,
-        },
-        options: Options(
-          headers: const {'Content-Type': 'application/json'},
-        ),
-      );
-      final data = resp.data;
-      final formats = data?['streamingData']?['adaptiveFormats'];
-      if (formats is List) {
-        final resolved = pickBestAudioFormat(formats, quality);
-        if (resolved != null) return resolved;
+    for (final route in _orderedStreamRoutes()) {
+      ResolvedStream? resolved;
+      try {
+        resolved = switch (route) {
+          _StreamRoute.androidVr => await _resolveViaAndroidVr(videoId, quality),
+          _StreamRoute.ios => await _resolveViaIos(videoId, quality),
+          _StreamRoute.tvEmbedded => await _resolveViaTvEmbedded(videoId, quality),
+          _StreamRoute.piped => await _resolveViaPiped(videoId, quality),
+          _StreamRoute.invidious => await _resolveViaInvidious(videoId, quality),
+        };
+      } catch (_) {
+        resolved = null;
       }
-    } catch (_) {}
 
-    // 2. Piped fallback (pinned working instance first)
+      if (resolved != null && resolved.url.isNotEmpty) {
+        _preferredStreamRoute = route;
+        return resolved;
+      }
+      if (_preferredStreamRoute == route) {
+        _preferredStreamRoute = null;
+      }
+    }
+    return null;
+  }
+
+  Future<ResolvedStream?> _resolveViaAndroidVr(String videoId, StreamingQuality quality) async {
+    final resp = await _dio.post<Map<String, dynamic>>(
+      'https://music.youtube.com/youtubei/v1/player?prettyPrint=false',
+      data: {
+        'context': {
+          'client': {
+            'clientName': 'ANDROID_VR',
+            'clientVersion': '1.60.19',
+            'androidSdkVersion': 32,
+            'hl': 'en',
+            'gl': 'US',
+          },
+        },
+        'videoId': videoId,
+      },
+      options: Options(headers: const {'Content-Type': 'application/json'}),
+    );
+    final formats = resp.data?['streamingData']?['adaptiveFormats'];
+    if (formats is List) return pickBestAudioFormat(formats, quality);
+    return null;
+  }
+
+  Future<ResolvedStream?> _resolveViaIos(String videoId, StreamingQuality quality) async {
+    final resp = await _dio.post<Map<String, dynamic>>(
+      'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+      data: {
+        'context': {
+          'client': {
+            'clientName': 'IOS',
+            'clientVersion': '19.45.4',
+            'deviceMake': 'Apple',
+            'deviceModel': 'iPhone16,2',
+            'osName': 'iPhone',
+            'osVersion': '18.1.0.22B83',
+            'hl': 'en',
+            'gl': 'US',
+          },
+        },
+        'videoId': videoId,
+      },
+      options: Options(headers: const {
+        'Content-Type': 'application/json',
+        'User-Agent': 'com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X)',
+      }),
+    );
+    final formats = resp.data?['streamingData']?['adaptiveFormats'];
+    if (formats is List) return pickBestAudioFormat(formats, quality);
+    return null;
+  }
+
+  Future<ResolvedStream?> _resolveViaTvEmbedded(String videoId, StreamingQuality quality) async {
+    final resp = await _dio.post<Map<String, dynamic>>(
+      'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+      data: {
+        'context': {
+          'client': {
+            'clientName': 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
+            'clientVersion': '2.0',
+            'hl': 'en',
+            'gl': 'US',
+          },
+          'thirdParty': {
+            'embedUrl': 'https://www.youtube.com/',
+          },
+        },
+        'videoId': videoId,
+      },
+      options: Options(headers: const {'Content-Type': 'application/json'}),
+    );
+    final formats = resp.data?['streamingData']?['adaptiveFormats'];
+    if (formats is List) return pickBestAudioFormat(formats, quality);
+    return null;
+  }
+
+  Future<ResolvedStream?> _resolveViaPiped(String videoId, StreamingQuality quality) async {
     for (final base in _orderedPipedInstances()) {
       try {
         final resp = await _dio.get<Map<String, dynamic>>('$base/streams/$videoId');
@@ -162,8 +396,31 @@ class InnerTubeMusicSource implements MusicSource {
     return null;
   }
 
+  Future<ResolvedStream?> _resolveViaInvidious(String videoId, StreamingQuality quality) async {
+    for (final base in _orderedInvidiousInstances()) {
+      try {
+        final resp = await _dio.get<Map<String, dynamic>>('$base/api/v1/videos/$videoId');
+        final formats = resp.data?['adaptiveFormats'];
+        if (formats is List) {
+          final resolved = pickBestInvidiousAudioFormat(formats, quality);
+          if (resolved != null) {
+            _workingInvidiousInstance = base;
+            return resolved;
+          }
+        }
+      } catch (_) {
+        if (_workingInvidiousInstance == base) _workingInvidiousInstance = null;
+      }
+    }
+    return null;
+  }
+
   @override
   Future<List<SonaTrack>> getAlbumTracks(String albumId) async {
+    if (albumId.startsWith('VL') || albumId.startsWith('PL') || albumId.startsWith('RDCLAK')) {
+      final fetched = await fetchPlaylist(albumId);
+      if (fetched != null && fetched.tracks.isNotEmpty) return fetched.tracks;
+    }
     try {
       final resp = await _dio.post<String>(
         'https://music.youtube.com/youtubei/v1/browse?prettyPrint=false',
@@ -190,6 +447,216 @@ class InnerTubeMusicSource implements MusicSource {
     } catch (_) {}
     return const [];
   }
+
+  /// Fetches a full YouTube / YouTube Music playlist with continuation pagination
+  /// (supports 100-500+ tracks) and Piped `/playlists/:id` fallback.
+  Future<FetchedRemotePlaylist?> fetchPlaylist(
+    String playlistId, {
+    CancelToken? cancelToken,
+    int maxTracks = 500,
+  }) async {
+    final trimmed = playlistId.trim();
+    if (trimmed.isEmpty) return null;
+    final rawId = trimmed.startsWith('VL') ? trimmed.substring(2) : trimmed;
+    final browseId = trimmed.startsWith('MPREb_') || trimmed.startsWith('VL') ? trimmed : 'VL$rawId';
+
+    // 1. InnerTube WEB_REMIX browse + continuation pagination
+    final ytMusicPlaylist = await _fetchInnerTubePlaylist(
+      endpoint: 'https://music.youtube.com/youtubei/v1/browse?prettyPrint=false',
+      client: const {
+        'clientName': 'WEB_REMIX',
+        'clientVersion': '1.20241118.01.00',
+        'hl': 'en',
+        'gl': 'US',
+      },
+      browseId: browseId,
+      fallbackId: rawId,
+      maxTracks: maxTracks,
+      cancelToken: cancelToken,
+    );
+    if (ytMusicPlaylist != null && ytMusicPlaylist.tracks.isNotEmpty) {
+      return ytMusicPlaylist;
+    }
+
+    // 2. Standard YouTube WEB browse (handles regular YT playlists reliably)
+    final ytWebPlaylist = await _fetchInnerTubePlaylist(
+      endpoint: 'https://www.youtube.com/youtubei/v1/browse?prettyPrint=false',
+      client: const {
+        'clientName': 'WEB',
+        'clientVersion': '2.20241120.01.00',
+        'hl': 'en',
+        'gl': 'US',
+      },
+      browseId: browseId,
+      fallbackId: rawId,
+      maxTracks: maxTracks,
+      cancelToken: cancelToken,
+    );
+    if (ytWebPlaylist != null && ytWebPlaylist.tracks.isNotEmpty) {
+      return ytWebPlaylist;
+    }
+
+    // 3. Fallback to Piped /playlists/:id (+ /nextpage pagination)
+    for (final base in _orderedPipedInstances()) {
+      if (cancelToken?.isCancelled == true) return null;
+      try {
+        final resp = await _dio.get<String>(
+          '$base/playlists/$rawId',
+          options: Options(responseType: ResponseType.plain),
+          cancelToken: cancelToken,
+        );
+        final body = resp.data;
+        if (body == null || body.isEmpty) continue;
+        final first = await Isolate.run(() => parsePipedPlaylistJson(body, rawId));
+        if (first.tracks.isEmpty) continue;
+
+        final allTracks = <SonaTrack>[...first.tracks];
+        final seenIds = allTracks.map((t) => t.id).toSet();
+        String? nextPage = first.continuation;
+        var pages = 1;
+        while (nextPage != null &&
+            nextPage.isNotEmpty &&
+            allTracks.length < maxTracks &&
+            pages < 25 &&
+            cancelToken?.isCancelled != true) {
+          pages++;
+          try {
+            final pageResp = await _dio.get<String>(
+              '$base/nextpage/playlists/$rawId',
+              queryParameters: {'nextpage': nextPage},
+              options: Options(responseType: ResponseType.plain),
+              cancelToken: cancelToken,
+            );
+            final pageBody = pageResp.data;
+            if (pageBody == null || pageBody.isEmpty) break;
+            final page = await Isolate.run(() => parsePipedPlaylistJson(pageBody, rawId));
+            var added = 0;
+            for (final t in page.tracks) {
+              if (allTracks.length >= maxTracks) break;
+              if (seenIds.add(t.id)) {
+                allTracks.add(t);
+                added++;
+              }
+            }
+            nextPage = added > 0 ? page.continuation : null;
+          } catch (_) {
+            break;
+          }
+        }
+
+        _workingPipedInstance = base;
+        return FetchedRemotePlaylist(
+          id: rawId,
+          title: first.title ?? 'YouTube Playlist',
+          artworkUrl: first.artworkUrl,
+          tracks: allTracks,
+        );
+      } catch (_) {
+        if (_workingPipedInstance == base) _workingPipedInstance = null;
+      }
+    }
+
+    return null;
+  }
+
+  Future<FetchedRemotePlaylist?> _fetchInnerTubePlaylist({
+    required String endpoint,
+    required Map<String, dynamic> client,
+    required String browseId,
+    required String fallbackId,
+    required int maxTracks,
+    CancelToken? cancelToken,
+  }) async {
+    try {
+      final resp = await _dio.post<String>(
+        endpoint,
+        data: jsonEncode({
+          'context': {'client': client},
+          'browseId': browseId,
+        }),
+        options: Options(
+          responseType: ResponseType.plain,
+          headers: const {'Content-Type': 'application/json'},
+        ),
+        cancelToken: cancelToken,
+      );
+      final body = resp.data;
+      if (body == null || body.isEmpty) return null;
+
+      final firstPage = await Isolate.run(() => parseInnerTubePlaylistPageJson(body));
+      final allTracks = <SonaTrack>[];
+      final seenIds = <String>{};
+      for (final t in firstPage.tracks) {
+        if (allTracks.length >= maxTracks) break;
+        if (seenIds.add(t.id)) allTracks.add(t);
+      }
+
+      final seenTokens = <String>{};
+      String? token = firstPage.continuation;
+      var pageCount = 1;
+      while (token != null &&
+          token.isNotEmpty &&
+          allTracks.length < maxTracks &&
+          pageCount < 25 &&
+          seenTokens.add(token) &&
+          cancelToken?.isCancelled != true) {
+        pageCount++;
+        try {
+          final pageResp = await _dio.post<String>(
+            endpoint,
+            data: jsonEncode({
+              'context': {'client': client},
+              'continuation': token,
+            }),
+            options: Options(
+              responseType: ResponseType.plain,
+              headers: const {'Content-Type': 'application/json'},
+            ),
+            cancelToken: cancelToken,
+          );
+          final pageBody = pageResp.data;
+          if (pageBody == null || pageBody.isEmpty) break;
+          final page = await Isolate.run(() => parseInnerTubePlaylistPageJson(pageBody));
+          var added = 0;
+          for (final t in page.tracks) {
+            if (allTracks.length >= maxTracks) break;
+            if (seenIds.add(t.id)) {
+              allTracks.add(t);
+              added++;
+            }
+          }
+          token = added > 0 ? page.continuation : null;
+        } catch (_) {
+          break;
+        }
+      }
+
+      if (allTracks.isEmpty) return null;
+      return FetchedRemotePlaylist(
+        id: fallbackId,
+        title: firstPage.title ?? 'YouTube Playlist',
+        artworkUrl: firstPage.artworkUrl,
+        tracks: allTracks,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+/// Parsed playlist page with optional continuation token.
+class PlaylistPageResult {
+  const PlaylistPageResult({
+    this.title,
+    this.artworkUrl,
+    this.tracks = const [],
+    this.continuation,
+  });
+
+  final String? title;
+  final String? artworkUrl;
+  final List<SonaTrack> tracks;
+  final String? continuation;
 }
 
 /// Top-level pure parser suitable for `Isolate.run` and unit testing.
@@ -320,6 +787,166 @@ SearchResults parseInnerTubeSearchJson(String rawJson, int limit) {
   return SearchResults(tracks: tracks, albums: albums, artists: artists, playlists: playlists);
 }
 
+/// Parses standard YouTube `WEB` search JSON (`videoRenderer` entries) for remixes/covers/phonk.
+SearchResults parseYouTubeVideoSearchJson(String rawJson, int limit) {
+  final tracks = <SonaTrack>[];
+  final seen = <String>{};
+  try {
+    final root = jsonDecode(rawJson);
+    void walk(dynamic node) {
+      if (tracks.length >= limit) return;
+      if (node is Map<String, dynamic>) {
+        final vr = node['videoRenderer'];
+        if (vr is Map<String, dynamic>) {
+          final parsed = _parseVideoRenderer(vr);
+          if (parsed != null && seen.add(parsed.id) && tracks.length < limit) {
+            tracks.add(parsed);
+          }
+        }
+        for (final v in node.values) {
+          walk(v);
+        }
+      } else if (node is List) {
+        for (final item in node) {
+          walk(item);
+        }
+      }
+    }
+
+    walk(root);
+  } catch (_) {}
+  return SearchResults(tracks: tracks);
+}
+
+/// Parses a single YouTube or YT Music playlist browse/continuation page.
+PlaylistPageResult parseInnerTubePlaylistPageJson(String rawJson) {
+  String? title;
+  String? artworkUrl;
+  String? continuation;
+  final tracks = <SonaTrack>[];
+  final seenIds = <String>{};
+
+  try {
+    final root = jsonDecode(rawJson);
+    if (root is Map<String, dynamic>) {
+      final header = root['header']?['musicDetailHeaderRenderer'] ??
+          root['header']?['musicEditablePlaylistDetailHeaderRenderer']?['header']
+              ?['musicDetailHeaderRenderer'] ??
+          root['header']?['musicResponsiveHeaderRenderer'] ??
+          root['header']?['playlistHeaderRenderer'] ??
+          root['header']?['pageHeaderRenderer'];
+      if (header is Map<String, dynamic>) {
+        title = _readTextObject(header['title']) ?? header['pageTitle'] as String?;
+        final thumbs = header['thumbnail']?['croppedSquareThumbnailRenderer']?['thumbnail']
+                ?['thumbnails'] as List? ??
+            header['thumbnail']?['musicThumbnailRenderer']?['thumbnail']?['thumbnails'] as List? ??
+            header['playlistHeaderBanner']?['heroPlaylistThumbnailRenderer']?['thumbnail']
+                ?['thumbnails'] as List?;
+        if (thumbs != null && thumbs.isNotEmpty) {
+          artworkUrl = thumbs.last['url'] as String?;
+        }
+      }
+      if (title == null || title.isEmpty) {
+        title = root['metadata']?['playlistMetadataRenderer']?['title'] as String?;
+      }
+    }
+
+    void walk(dynamic node) {
+      if (node is Map<String, dynamic>) {
+        final mrl = node['musicResponsiveListItemRenderer'];
+        if (mrl is Map<String, dynamic>) {
+          final parsed = _parseResponsiveItem(mrl);
+          if (parsed != null && seenIds.add(parsed.id)) {
+            tracks.add(parsed);
+          }
+        }
+        final pvr = node['playlistVideoRenderer'];
+        if (pvr is Map<String, dynamic>) {
+          final parsed = _parseVideoRenderer(pvr);
+          if (parsed != null && seenIds.add(parsed.id)) {
+            tracks.add(parsed);
+          }
+        }
+        if (continuation == null) {
+          final nextCont = node['nextContinuationData']?['continuation'] as String?;
+          if (nextCont != null && nextCont.isNotEmpty) {
+            continuation = nextCont;
+          } else {
+            final cir = node['continuationItemRenderer'];
+            if (cir is Map<String, dynamic>) {
+              final token = cir['continuationEndpoint']?['continuationCommand']?['token']
+                  as String?;
+              if (token != null && token.isNotEmpty) {
+                continuation = token;
+              }
+            }
+          }
+        }
+        for (final v in node.values) {
+          walk(v);
+        }
+      } else if (node is List) {
+        for (final item in node) {
+          walk(item);
+        }
+      }
+    }
+
+    walk(root);
+  } catch (_) {}
+
+  return PlaylistPageResult(
+    title: title,
+    artworkUrl: artworkUrl,
+    tracks: tracks,
+    continuation: continuation,
+  );
+}
+
+PlaylistPageResult parsePipedPlaylistJson(String rawJson, String playlistId) {
+  String? title;
+  String? artworkUrl;
+  String? continuation;
+  final tracks = <SonaTrack>[];
+  try {
+    final map = jsonDecode(rawJson) as Map<String, dynamic>;
+    title = map['name'] as String?;
+    artworkUrl = map['thumbnailUrl'] as String?;
+    continuation = map['nextpage'] as String?;
+    final items = map['relatedStreams'] as List? ?? const [];
+    for (final item in items) {
+      if (item is! Map<String, dynamic>) continue;
+      final url = item['url'] as String? ?? '';
+      final vid = RegExp(r'v=([A-Za-z0-9_-]{11})').firstMatch(url)?.group(1);
+      if (vid == null) continue;
+      final tTitle = (item['title'] as String? ?? '').trim();
+      if (tTitle.isEmpty) continue;
+      final durSec = (item['duration'] as num?)?.toInt() ?? 0;
+      if (durSec <= 0) continue;
+      final artist = _cleanChannelName((item['uploaderName'] as String?) ?? 'Unknown Artist');
+      final split = splitArtistAndTitle(tTitle, artist);
+      tracks.add(SonaTrack(
+        id: 'yt_$vid',
+        sourceType: TrackSourceType.online,
+        title: split.$2,
+        artist: split.$1,
+        album: title ?? 'YouTube Playlist',
+        albumId: playlistId,
+        durationMs: durSec * 1000,
+        format: 'STREAM',
+        artworkUrl: item['thumbnail'] as String?,
+        addedAt: DateTime.now(),
+      ));
+    }
+  } catch (_) {}
+  return PlaylistPageResult(
+    title: title,
+    artworkUrl: artworkUrl,
+    tracks: tracks,
+    continuation: continuation,
+  );
+}
+
 List<SonaTrack> parseInnerTubeAlbumTracksJson(String rawJson, String albumId) {
   String albumTitle = 'Album';
   String albumArtist = 'Unknown Artist';
@@ -356,6 +983,83 @@ List<SonaTrack> parseInnerTubeAlbumTracksJson(String rawJson, String albumId) {
             artworkUrl: t.artworkUrl ?? albumArt,
           ))
       .toList(growable: false);
+}
+
+SonaTrack? _parseVideoRenderer(Map<String, dynamic> vr) {
+  final videoId = vr['videoId'] as String?;
+  if (videoId == null || videoId.isEmpty) return null;
+  final rawTitle = _readTextObject(vr['title']) ?? '';
+  if (rawTitle.isEmpty) return null;
+
+  final durText = _readTextObject(vr['lengthText']) ?? '';
+  final durationMs = durText.isNotEmpty
+      ? _parseDurationMs(durText)
+      : ((int.tryParse(vr['lengthSeconds']?.toString() ?? '') ?? 0) * 1000);
+  if (durationMs <= 0) return null; // Skip livestreams
+
+  final rawArtist = _readTextObject(vr['ownerText']) ??
+      _readTextObject(vr['shortBylineText']) ??
+      _readTextObject(vr['longBylineText']) ??
+      'YouTube';
+  final cleanedArtist = _cleanChannelName(rawArtist);
+  final (artist, title) = splitArtistAndTitle(rawTitle, cleanedArtist);
+
+  final thumbs = vr['thumbnail']?['thumbnails'] as List?;
+  final art = thumbs?.isNotEmpty == true ? (thumbs!.last['url'] as String?) : null;
+
+  return SonaTrack(
+    id: 'yt_$videoId',
+    sourceType: TrackSourceType.online,
+    title: title,
+    artist: artist,
+    album: 'YouTube',
+    durationMs: durationMs,
+    format: 'STREAM',
+    artworkUrl: art,
+    addedAt: DateTime.now(),
+    isVideoTrack: true,
+  );
+}
+
+String? _readTextObject(dynamic obj) {
+  if (obj is String) return obj.trim();
+  if (obj is Map<String, dynamic>) {
+    final simple = obj['simpleText'] as String?;
+    if (simple != null && simple.isNotEmpty) return simple.trim();
+    final runs = obj['runs'] as List?;
+    if (runs != null && runs.isNotEmpty) {
+      return runs.map((r) => r['text'] as String? ?? '').join('').trim();
+    }
+    final content = obj['content'] as String?;
+    if (content != null && content.isNotEmpty) return content.trim();
+  }
+  return null;
+}
+
+String _cleanChannelName(String name) {
+  var out = name.trim();
+  if (out.endsWith(' - Topic')) {
+    out = out.substring(0, out.length - 8).trim();
+  }
+  if (out.endsWith('VEVO')) {
+    out = out.substring(0, out.length - 4).trim();
+  }
+  return out.isEmpty ? 'YouTube' : out;
+}
+
+/// Splits `"Artist - Title"` / `"Artist — Title"` video titles when present.
+(String artist, String title) splitArtistAndTitle(String rawTitle, String fallbackArtist) {
+  for (final sep in const [' — ', ' – ', ' - ']) {
+    final idx = rawTitle.indexOf(sep);
+    if (idx > 0 && idx < rawTitle.length - sep.length) {
+      final left = rawTitle.substring(0, idx).trim();
+      final right = rawTitle.substring(idx + sep.length).trim();
+      if (left.isNotEmpty && right.isNotEmpty && left.length <= 60) {
+        return (left, right);
+      }
+    }
+  }
+  return (fallbackArtist, rawTitle.trim());
 }
 
 String _readFlexRuns(Map<String, dynamic> item, int index) {
@@ -436,6 +1140,17 @@ SonaTrack? _parseResponsiveItem(Map<String, dynamic> item) {
     }
   }
 
+  if (durationMs == 0) {
+    final fixed = item['fixedColumns'] as List?;
+    if (fixed != null && fixed.isNotEmpty) {
+      final runs =
+          fixed[0]?['musicResponsiveListItemFixedColumnRenderer']?['text']?['runs'] as List?;
+      if (runs != null && runs.isNotEmpty) {
+        durationMs = _parseDurationMs(runs.first['text'] as String? ?? '');
+      }
+    }
+  }
+
   final thumbs =
       item['thumbnail']?['musicThumbnailRenderer']?['thumbnail']?['thumbnails'] as List?;
   final art = thumbs?.isNotEmpty == true ? (thumbs!.last['url'] as String?) : null;
@@ -454,7 +1169,7 @@ SonaTrack? _parseResponsiveItem(Map<String, dynamic> item) {
   );
 }
 
-SearchResults parsePipedSearchJson(String rawJson, int limit) {
+SearchResults parsePipedSearchJson(String rawJson, int limit, {bool isVideo = false}) {
   final tracks = <SonaTrack>[];
   try {
     final map = jsonDecode(rawJson) as Map<String, dynamic>;
@@ -466,19 +1181,58 @@ SearchResults parsePipedSearchJson(String rawJson, int limit) {
       final idMatch = RegExp(r'v=([A-Za-z0-9_-]{11})').firstMatch(url);
       final vid = idMatch?.group(1);
       if (vid == null) continue;
-      final title = item['title'] as String? ?? '';
-      if (title.isEmpty) continue;
+      final rawTitle = (item['title'] as String? ?? '').trim();
+      if (rawTitle.isEmpty) continue;
       final durSec = (item['duration'] as num?)?.toInt() ?? 0;
+      if (isVideo && durSec <= 0) continue;
+      final rawArtist = _cleanChannelName((item['uploaderName'] as String?) ?? 'Unknown Artist');
+      final (artist, title) = isVideo ? splitArtistAndTitle(rawTitle, rawArtist) : (rawArtist, rawTitle);
       tracks.add(SonaTrack(
         id: 'yt_$vid',
         sourceType: TrackSourceType.online,
         title: title,
-        artist: (item['uploaderName'] as String?) ?? 'Unknown Artist',
-        album: 'YouTube Music',
+        artist: artist,
+        album: isVideo ? 'YouTube' : 'YouTube Music',
         durationMs: durSec > 0 ? durSec * 1000 : 180000,
         format: 'STREAM',
         artworkUrl: item['thumbnail'] as String?,
         addedAt: DateTime.now(),
+        isVideoTrack: isVideo,
+      ));
+    }
+  } catch (_) {}
+  return SearchResults(tracks: tracks);
+}
+
+SearchResults parseInvidiousSearchJson(String rawJson, int limit) {
+  final tracks = <SonaTrack>[];
+  try {
+    final list = jsonDecode(rawJson);
+    if (list is! List) return const SearchResults();
+    for (final item in list) {
+      if (tracks.length >= limit) break;
+      if (item is! Map<String, dynamic>) continue;
+      final vid = item['videoId'] as String?;
+      if (vid == null || vid.isEmpty) continue;
+      final rawTitle = (item['title'] as String? ?? '').trim();
+      if (rawTitle.isEmpty) continue;
+      final durSec = (item['lengthSeconds'] as num?)?.toInt() ?? 0;
+      if (durSec <= 0) continue;
+      final rawArtist = _cleanChannelName((item['author'] as String?) ?? 'YouTube');
+      final (artist, title) = splitArtistAndTitle(rawTitle, rawArtist);
+      final thumbs = item['videoThumbnails'] as List?;
+      final art = thumbs?.isNotEmpty == true ? (thumbs!.first['url'] as String?) : null;
+      tracks.add(SonaTrack(
+        id: 'yt_$vid',
+        sourceType: TrackSourceType.online,
+        title: title,
+        artist: artist,
+        album: 'YouTube',
+        durationMs: durSec * 1000,
+        format: 'STREAM',
+        artworkUrl: art,
+        addedAt: DateTime.now(),
+        isVideoTrack: true,
       ));
     }
   } catch (_) {}
@@ -504,7 +1258,7 @@ ResolvedStream? pickBestAudioFormat(List<dynamic> adaptiveFormats, StreamingQual
     StreamingQuality.kbps192 => 128000,
   };
   for (final fmt in adaptiveFormats.whereType<Map<String, dynamic>>()) {
-    final mime = (fmt['mimeType'] as String?) ?? '';
+    final mime = (fmt['mimeType'] as String?) ?? (fmt['type'] as String?) ?? '';
     if (!mime.startsWith('audio/')) continue;
     final url = fmt['url'] as String?;
     if (url == null || url.isEmpty) continue;
@@ -512,15 +1266,15 @@ ResolvedStream? pickBestAudioFormat(List<dynamic> adaptiveFormats, StreamingQual
       best = fmt;
       continue;
     }
-    final curBr = (fmt['bitrate'] as num?)?.toInt() ?? 0;
-    final bestBr = (best['bitrate'] as num?)?.toInt() ?? 0;
+    final curBr = int.tryParse(fmt['bitrate']?.toString() ?? '') ?? 0;
+    final bestBr = int.tryParse(best['bitrate']?.toString() ?? '') ?? 0;
     if ((curBr - target).abs() < (bestBr - target).abs()) {
       best = fmt;
     }
   }
   if (best == null) return null;
-  final mime = (best['mimeType'] as String?) ?? '';
-  final bitrate = (best['bitrate'] as num?)?.toInt();
+  final mime = (best['mimeType'] as String?) ?? (best['type'] as String?) ?? '';
+  final bitrate = int.tryParse(best['bitrate']?.toString() ?? '');
   final srRaw = best['audioSampleRate'];
   final sampleRate = srRaw is int ? srRaw : int.tryParse(srRaw?.toString() ?? '');
   return ResolvedStream(
@@ -530,6 +1284,10 @@ ResolvedStream? pickBestAudioFormat(List<dynamic> adaptiveFormats, StreamingQual
     sampleRate: sampleRate,
     mimeType: mime,
   );
+}
+
+ResolvedStream? pickBestInvidiousAudioFormat(List<dynamic> formats, StreamingQuality quality) {
+  return pickBestAudioFormat(formats, quality);
 }
 
 ResolvedStream? pickBestPipedAudioFormat(List<dynamic> streams, StreamingQuality quality) {
