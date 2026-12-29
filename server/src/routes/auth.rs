@@ -9,7 +9,7 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use crate::{
-    auth::{create_jwt, extract_bearer_user_id, hash_password, verify_password},
+    auth::{create_jwt, extract_bearer_claims, extract_bearer_user_id, hash_password, verify_password},
     models::{AuthResponse, DevicePublic, LoginRequest, MeResponse, RegisterRequest, UserPublic},
     AppState,
 };
@@ -96,8 +96,14 @@ pub async fn register(
     let device_name = req.device_name.unwrap_or_else(|| format!("Sona {platform}"));
     let device_id = upsert_device(pool, user_id, req.device_id, &platform, &device_name).await;
 
-    let token = create_jwt(user_id, &email, &state.config.jwt_secret, state.config.jwt_ttl_hours)
-        .map_err(|_| err_response(StatusCode::INTERNAL_SERVER_ERROR, "JWT generation failed"))?;
+    let token = create_jwt(
+        user_id,
+        &email,
+        Some(device_id),
+        &state.config.jwt_secret,
+        state.config.jwt_ttl_hours,
+    )
+    .map_err(|_| err_response(StatusCode::INTERNAL_SERVER_ERROR, "JWT generation failed"))?;
     let devices = fetch_devices(pool, user_id).await.unwrap_or_default();
 
     Ok((
@@ -144,8 +150,14 @@ pub async fn login(
     let device_name = req.device_name.unwrap_or_else(|| format!("Sona {platform}"));
     let device_id = upsert_device(pool, user_id, req.device_id, &platform, &device_name).await;
 
-    let token = create_jwt(user_id, &email, &state.config.jwt_secret, state.config.jwt_ttl_hours)
-        .map_err(|_| err_response(StatusCode::INTERNAL_SERVER_ERROR, "JWT generation failed"))?;
+    let token = create_jwt(
+        user_id,
+        &email,
+        Some(device_id),
+        &state.config.jwt_secret,
+        state.config.jwt_ttl_hours,
+    )
+    .map_err(|_| err_response(StatusCode::INTERNAL_SERVER_ERROR, "JWT generation failed"))?;
     let devices = fetch_devices(pool, user_id).await.unwrap_or_default();
 
     Ok((
@@ -169,8 +181,28 @@ pub async fn refresh(
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let pool = ensure_db(&state).await?;
-    let user_id = extract_bearer_user_id(&headers, &state.config.jwt_secret)
+    let claims = extract_bearer_claims(&headers, &state.config.jwt_secret)
         .map_err(|e| err_response(StatusCode::UNAUTHORIZED, &e))?;
+    let user_id = Uuid::parse_str(&claims.sub)
+        .map_err(|_| err_response(StatusCode::UNAUTHORIZED, "Invalid subject UUID"))?;
+
+    let device_id_opt = claims
+        .did
+        .as_deref()
+        .or_else(|| headers.get("x-device-id").and_then(|v| v.to_str().ok()))
+        .and_then(|s| Uuid::parse_str(s.trim()).ok());
+
+    if let Some(did) = device_id_opt {
+        let active = sqlx::query("SELECT 1 FROM devices WHERE id = $1 AND user_id = $2")
+            .bind(did)
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| err_response(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+        if active.is_none() {
+            return Err(err_response(StatusCode::UNAUTHORIZED, "Device revoked"));
+        }
+    }
 
     let row = sqlx::query("SELECT email FROM users WHERE id = $1")
         .bind(user_id)
@@ -180,8 +212,14 @@ pub async fn refresh(
         .ok_or_else(|| err_response(StatusCode::UNAUTHORIZED, "User not found"))?;
 
     let email: String = row.get("email");
-    let token = create_jwt(user_id, &email, &state.config.jwt_secret, state.config.jwt_ttl_hours)
-        .map_err(|_| err_response(StatusCode::INTERNAL_SERVER_ERROR, "JWT generation failed"))?;
+    let token = create_jwt(
+        user_id,
+        &email,
+        device_id_opt,
+        &state.config.jwt_secret,
+        state.config.jwt_ttl_hours,
+    )
+    .map_err(|_| err_response(StatusCode::INTERNAL_SERVER_ERROR, "JWT generation failed"))?;
 
     Ok(Json(json!({ "token": token })))
 }

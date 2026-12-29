@@ -90,10 +90,13 @@ class SonaAudioEngine {
   Duration _lastKnownDuration = Duration.zero;
 
   VoidCallback? onTrackStarted;
+  VoidCallback? onPlaybackPaused;
   VoidCallback? onMetadataChanged;
   void Function(String message)? onPlaybackError;
   void Function(SonaTrack track)? onTrackMetadataResolved;
   Future<void> Function(Map<String, String> batch)? onPersistSettings;
+  void Function(Map<String, String> persisted)? onSettingsPersisted;
+  DateTime? lastPlaybackInteractionAt;
 
   void addMetadataListener(VoidCallback listener) {
     if (!_metadataListeners.contains(listener)) {
@@ -133,6 +136,7 @@ class SonaAudioEngine {
     _pendingPersist.clear();
     try {
       await onPersistSettings!(batch);
+      onSettingsPersisted?.call(batch);
     } catch (e) {
       debugPrint('SonaAudioEngine persist warning: $e');
     }
@@ -144,6 +148,90 @@ class SonaAudioEngine {
       'audio_queue_index': currentIndex.value.toString(),
       'audio_position_ms': _lastKnownPosition.inMilliseconds.toString(),
     });
+  }
+
+  /// Applies synced audio preferences (EQ, Crossfade, Gapless, ReplayGain, quality, repeat, shuffle)
+  /// immediately at runtime without interrupting or replacing the active queue.
+  void applySyncedAudioPreferences(Map<String, String> settings) {
+    _isRestoring = true;
+    try {
+      final eqJson = settings['audio_eq_gains'];
+      if (eqJson != null && eqJson.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(eqJson);
+          if (decoded is List && decoded.length == 10) {
+            eqGainsDb.value = List<double>.unmodifiable(
+              decoded.map((e) => (e as num).toDouble().clamp(-12.0, 12.0)),
+            );
+          }
+        } catch (_) {}
+      }
+
+      final preamp = double.tryParse(settings['audio_eq_preamp'] ?? '');
+      if (preamp != null) {
+        preampDb.value = preamp.clamp(-12.0, 12.0);
+      }
+
+      final preset = settings['audio_eq_preset'];
+      if (preset != null && preset.isNotEmpty) {
+        activeEqPreset.value = preset;
+      }
+
+      final rg = settings['audio_replay_gain'];
+      if (rg != null) {
+        final enabled = rg == '1';
+        replayGainEnabled.value = enabled;
+        final platform = _player?.platform;
+        if (platform is NativePlayer) {
+          unawaited(platform.setProperty('replaygain', enabled ? 'track' : 'no'));
+        } else if (_mpvIpc != null) {
+          unawaited(_mpvIpc!.setProperty('replaygain', enabled ? 'track' : 'no'));
+        }
+      }
+
+      final gl = settings['audio_gapless'];
+      if (gl != null) {
+        final enabled = gl == '1';
+        gaplessEnabled.value = enabled;
+        final platform = _player?.platform;
+        if (platform is NativePlayer) {
+          unawaited(platform.setProperty('gapless-audio', enabled ? 'yes' : 'no'));
+        } else if (_mpvIpc != null) {
+          unawaited(_mpvIpc!.setProperty('gapless-audio', enabled ? 'yes' : 'no'));
+        }
+      }
+
+      final cf = double.tryParse(settings['audio_crossfade'] ?? '');
+      if (cf != null) {
+        crossfadeSeconds.value = cf.clamp(0.0, 4.0);
+      }
+
+      final qName = settings['audio_streaming_quality'];
+      if (qName != null) {
+        streamingQuality.value = StreamingQuality.values.firstWhere(
+          (q) => q.name == qName,
+          orElse: () => StreamingQuality.flac,
+        );
+      }
+
+      final repName = settings['audio_repeat_mode'];
+      if (repName != null) {
+        repeatMode.value = SonaRepeatMode.values.firstWhere(
+          (r) => r.name == repName,
+          orElse: () => SonaRepeatMode.off,
+        );
+      }
+
+      final sh = settings['audio_shuffle'];
+      if (sh != null) {
+        shuffle.value = sh == '1';
+      }
+
+      _applyAudioFilters();
+    } finally {
+      _isRestoring = false;
+    }
+    _notifyMetadataChanged();
   }
 
   /// Restores audio engine preferences, EQ, queue, index, and position from `kv_settings`
@@ -552,6 +640,7 @@ class SonaAudioEngine {
     }
 
     currentTrack.value = track;
+    lastPlaybackInteractionAt = DateTime.now();
     _lastKnownPosition = initialPosition;
     _lastKnownDuration = Duration(milliseconds: track.durationMs);
     progress.value = PlaybackProgress(
@@ -686,8 +775,10 @@ class SonaAudioEngine {
     await _player?.pause();
     await _mpvIpc?.pause();
     isPlaying.value = false;
+    lastPlaybackInteractionAt = DateTime.now();
     _syncProgressTimer();
     _schedulePersist({'audio_position_ms': _lastKnownPosition.inMilliseconds.toString()});
+    onPlaybackPaused?.call();
     _notifyMetadataChanged();
   }
 
@@ -707,6 +798,7 @@ class SonaAudioEngine {
     await _player?.play();
     await _mpvIpc?.play();
     isPlaying.value = true;
+    lastPlaybackInteractionAt = DateTime.now();
     _syncProgressTimer();
     _notifyMetadataChanged();
   }
@@ -714,6 +806,7 @@ class SonaAudioEngine {
   Future<void> seek(Duration position) async {
     final clamped = position < Duration.zero ? Duration.zero : position;
     _lastKnownPosition = clamped;
+    lastPlaybackInteractionAt = DateTime.now();
     progress.value = PlaybackProgress(position: clamped, duration: _lastKnownDuration);
     await _player?.seek(clamped);
     await _mpvIpc?.seek(clamped);

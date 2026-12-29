@@ -48,6 +48,47 @@ class MobileHomeScreen extends ConsumerWidget {
           ],
         ),
         const SizedBox(height: 18),
+        if (state.remotePlaybackOffer != null) ...[
+          StudioCard(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            child: Row(
+              children: [
+                SonaArtwork(url: state.remotePlaybackOffer!.track.artworkUrl, size: 40, borderRadius: 6),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'С ${state.remotePlaybackOffer!.deviceName}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: p.accent),
+                      ),
+                      Text(
+                        state.remotePlaybackOffer!.track.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Продолжить',
+                  icon: Icon(Icons.play_arrow, color: p.accent),
+                  onPressed: controller.resumeFromRemoteDevice,
+                ),
+                IconButton(
+                  tooltip: 'Скрыть',
+                  icon: Icon(Icons.close, size: 16, color: p.textSecondary),
+                  onPressed: controller.dismissRemotePlaybackOffer,
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 14),
+        ],
         Text('Продолжить прослушивание', style: Theme.of(context).textTheme.titleMedium),
         const SizedBox(height: 10),
         if (gridTracks.isEmpty)

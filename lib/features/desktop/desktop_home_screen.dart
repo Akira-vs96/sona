@@ -19,6 +19,7 @@ class DesktopHomeScreen extends ConsumerWidget {
     final continueTracks = state.recentlyPlayed.isNotEmpty
         ? state.recentlyPlayed.take(6).toList()
         : state.tracks.take(6).toList();
+    final remoteOffer = state.remotePlaybackOffer;
 
     return CustomScrollView(
       slivers: [
@@ -28,6 +29,50 @@ class DesktopHomeScreen extends ConsumerWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                if (remoteOffer != null) ...[
+                  StudioCard(
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                    child: Row(
+                      children: [
+                        SonaArtwork(url: remoteOffer.track.artworkUrl, size: 42, borderRadius: 6),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'Продолжить с ${remoteOffer.deviceName}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: p.accent),
+                              ),
+                              Text(
+                                '${remoteOffer.track.title} — ${remoteOffer.track.artist}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: p.textPrimary),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        FilledButton.icon(
+                          style: FilledButton.styleFrom(backgroundColor: p.accent),
+                          onPressed: controller.resumeFromRemoteDevice,
+                          icon: const Icon(Icons.play_arrow, size: 16),
+                          label: const Text('Продолжить'),
+                        ),
+                        const SizedBox(width: 4),
+                        IconButton(
+                          tooltip: 'Скрыть',
+                          icon: Icon(Icons.close, size: 16, color: p.textSecondary),
+                          onPressed: controller.dismissRemotePlaybackOffer,
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                ],
                 Row(
                   children: [
                     Text('Продолжить прослушивание', style: Theme.of(context).textTheme.headlineSmall),

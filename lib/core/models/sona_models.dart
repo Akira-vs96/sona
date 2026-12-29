@@ -337,6 +337,24 @@ class ConnectedDevice {
   final DateTime lastSeenAt;
 }
 
+class RemotePlaybackOffer {
+  const RemotePlaybackOffer({
+    required this.track,
+    required this.positionMs,
+    required this.deviceName,
+    required this.deviceId,
+    required this.updatedAt,
+  });
+
+  final SonaTrack track;
+  final int positionMs;
+  final String deviceName;
+  final String deviceId;
+  final DateTime updatedAt;
+
+  String get offerKey => '${deviceId}_${track.id}_${updatedAt.millisecondsSinceEpoch}';
+}
+
 class EqPreset {
   const EqPreset({
     required this.name,
