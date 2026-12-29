@@ -122,7 +122,7 @@ class DesktopHomeScreen extends ConsumerWidget {
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                SonaArtwork(url: t.artworkUrl, size: 144, borderRadius: 8),
+                                SonaArtwork(url: t.effectiveArtworkUrl, size: 144, borderRadius: 8),
                                 const SizedBox(height: 8),
                                 Text(
                                   t.title,
@@ -241,21 +241,31 @@ class _DenseTrackRow extends ConsumerWidget {
             ),
             Expanded(
               flex: 4,
-              child: Text.rich(
-                TextSpan(
-                  children: [
-                    TextSpan(
-                      text: track.title,
-                      style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: p.textPrimary),
+              child: Row(
+                children: [
+                  Flexible(
+                    child: Text.rich(
+                      TextSpan(
+                        children: [
+                          TextSpan(
+                            text: track.title,
+                            style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: p.textPrimary),
+                          ),
+                          TextSpan(
+                            text: '  ·  ${track.artist}',
+                            style: TextStyle(fontSize: 12, color: p.textSecondary),
+                          ),
+                        ],
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                     ),
-                    TextSpan(
-                      text: '  ·  ${track.artist}',
-                      style: TextStyle(fontSize: 12, color: p.textSecondary),
-                    ),
+                  ),
+                  if (track.cloudSynced) ...[
+                    const SizedBox(width: 6),
+                    const CloudSyncBadge(size: 13),
                   ],
-                ),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
+                ],
               ),
             ),
             Expanded(

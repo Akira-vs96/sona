@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
+import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/theme/sona_theme.dart';
+import 'package:sona/core/utils/ru_plurals.dart';
 
 class FormatBadge extends StatelessWidget {
   const FormatBadge({super.key, required this.label});
@@ -93,6 +95,89 @@ class StudioCard extends StatelessWidget {
       child: Padding(
         padding: padding,
         child: child,
+      ),
+    );
+  }
+}
+
+class CloudSyncBadge extends StatelessWidget {
+  const CloudSyncBadge({super.key, this.size = 14});
+
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    return Tooltip(
+      message: 'В облаке (R2)',
+      child: Icon(
+        Icons.cloud_done_outlined,
+        size: size,
+        color: p.statusGreen,
+      ),
+    );
+  }
+}
+
+class CloudQuotaBar extends StatelessWidget {
+  const CloudQuotaBar({
+    super.key,
+    required this.quota,
+    this.onRefresh,
+    this.maxWidth = 220,
+  });
+
+  final CloudQuotaInfo? quota;
+  final VoidCallback? onRefresh;
+  final double maxWidth;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    final q = quota;
+    final usedGb = (q?.usedGb ?? 0.0).toStringAsFixed(2);
+    final limitGb = (q?.limitGb ?? 9.0).toStringAsFixed(1);
+    final countLabel = q != null ? ' • ${formatTrackCountRu(q.trackCount)}' : '';
+    final label = q != null
+        ? 'Облако (R2): $usedGb / $limitGb ГБ$countLabel'
+        : 'Облако (R2): загрузка квоты...';
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxWidth: maxWidth),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.cloud_outlined, size: 14, color: p.textSecondary),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.w500, color: p.textPrimary),
+                ),
+              ),
+              if (onRefresh != null)
+                InkWell(
+                  onTap: onRefresh,
+                  borderRadius: BorderRadius.circular(4),
+                  child: Padding(
+                    padding: const EdgeInsets.all(2),
+                    child: Icon(Icons.refresh, size: 13, color: p.textSecondary),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 5),
+          LinearProgressIndicator(
+            value: q?.ratio ?? 0.0,
+            backgroundColor: p.border,
+            color: (q?.ratio ?? 0.0) >= 0.9 ? p.danger : p.accent,
+            minHeight: 3,
+          ),
+        ],
       ),
     );
   }
