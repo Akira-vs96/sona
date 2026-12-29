@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-0.5.3}"
+VERSION="${1:-0.6.0}"
 VERSION="${VERSION#v}"
 BUNDLE_DIR="build/linux/x64/release/bundle"
 PKG_ROOT="dist/deb_pkg"
