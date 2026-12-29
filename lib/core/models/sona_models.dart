@@ -34,6 +34,10 @@ class SonaTrack {
     this.fileSizeBytes = 0,
     this.addedAt,
     this.isVideoTrack = false,
+    this.cloudSynced = false,
+    this.cloudSha256,
+    this.cloudSizeBytes = 0,
+    this.cloudArtworkUrl,
   });
 
   final String id;
@@ -56,6 +60,10 @@ class SonaTrack {
   final int fileSizeBytes;
   final DateTime? addedAt;
   final bool isVideoTrack;
+  final bool cloudSynced;
+  final String? cloudSha256;
+  final int cloudSizeBytes;
+  final String? cloudArtworkUrl;
 
   String get sourceTag {
     if (sourceType == TrackSourceType.local) return 'LOCAL';
@@ -65,10 +73,24 @@ class SonaTrack {
     return 'ONLINE';
   }
 
-  bool get isOfflineAvailable =>
-      sourceType == TrackSourceType.local || (isDownloaded && cachedPath != null);
+  bool get hasLocalFile => localPath != null && localPath!.isNotEmpty;
 
-  String? get playableLocalUri => localPath ?? cachedPath;
+  bool get isOfflineAvailable =>
+      hasLocalFile ||
+      (isDownloaded && cachedPath != null && cachedPath!.isNotEmpty) ||
+      (sourceType == TrackSourceType.local && !cloudSynced && isDownloaded);
+
+  String? get effectiveArtworkUrl {
+    final art = artworkUrl;
+    if (art != null && art.isNotEmpty) {
+      if (!art.startsWith('file://') || hasLocalFile) {
+        return art;
+      }
+    }
+    return (cloudArtworkUrl != null && cloudArtworkUrl!.isNotEmpty) ? cloudArtworkUrl : art;
+  }
+
+  String? get playableLocalUri => hasLocalFile ? localPath : cachedPath;
 
   String get formatBadge {
     final fmt = format.toUpperCase();
@@ -129,6 +151,11 @@ class SonaTrack {
     int? fileSizeBytes,
     DateTime? addedAt,
     bool? isVideoTrack,
+    bool? cloudSynced,
+    String? cloudSha256,
+    int? cloudSizeBytes,
+    String? cloudArtworkUrl,
+    bool clearCloudMeta = false,
   }) {
     return SonaTrack(
       id: id,
@@ -151,6 +178,10 @@ class SonaTrack {
       fileSizeBytes: fileSizeBytes ?? this.fileSizeBytes,
       addedAt: addedAt ?? this.addedAt,
       isVideoTrack: isVideoTrack ?? this.isVideoTrack,
+      cloudSynced: clearCloudMeta ? false : (cloudSynced ?? this.cloudSynced),
+      cloudSha256: clearCloudMeta ? null : (cloudSha256 ?? this.cloudSha256),
+      cloudSizeBytes: clearCloudMeta ? 0 : (cloudSizeBytes ?? this.cloudSizeBytes),
+      cloudArtworkUrl: clearCloudMeta ? null : (cloudArtworkUrl ?? this.cloudArtworkUrl),
     );
   }
 
@@ -408,4 +439,52 @@ class EqPreset {
     EqPreset(name: 'Acoustic', gainsDb: [3.0, 2.0, 1.0, 0.5, 1.5, 1.5, 2.0, 2.5, 2.0, 1.5]),
     EqPreset(name: 'Electronic', gainsDb: [4.5, 3.5, 1.0, 0.0, -1.0, 0.5, 1.5, 3.0, 4.0, 3.5]),
   ];
+}
+
+class CloudQuotaInfo {
+  const CloudQuotaInfo({
+    required this.usedBytes,
+    this.limitBytes = defaultLimitBytes,
+    this.trackCount = 0,
+  });
+
+  static const int defaultLimitBytes = 9663676416; // 9.0 GiB
+
+  final int usedBytes;
+  final int limitBytes;
+  final int trackCount;
+
+  double get usedGb => usedBytes / (1024 * 1024 * 1024);
+  double get limitGb => limitBytes / (1024 * 1024 * 1024);
+  double get ratio => limitBytes <= 0 ? 0.0 : (usedBytes / limitBytes).clamp(0.0, 1.0);
+
+  factory CloudQuotaInfo.fromJson(Map<String, dynamic> json) {
+    return CloudQuotaInfo(
+      usedBytes: (json['used_bytes'] as num?)?.toInt() ?? 0,
+      limitBytes: (json['limit_bytes'] as num?)?.toInt() ?? defaultLimitBytes,
+      trackCount: (json['track_count'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class CloudUploadTaskState {
+  const CloudUploadTaskState({
+    required this.trackId,
+    required this.title,
+    required this.artist,
+    required this.status,
+    required this.progress,
+    this.uploadedBytes = 0,
+    this.totalBytes = 0,
+    this.error,
+  });
+
+  final String trackId;
+  final String title;
+  final String artist;
+  final String status; // hashing, uploading, completed, failed, cancelled
+  final double progress;
+  final int uploadedBytes;
+  final int totalBytes;
+  final String? error;
 }

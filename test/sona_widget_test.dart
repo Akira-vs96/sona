@@ -184,4 +184,53 @@ void main() {
 
     await services.dispose();
   });
+
+  testWidgets('cloud sync badge and quota bar render without overflow on desktop 900x600 and mobile 360x640', (tester) async {
+    tester.view.physicalSize = const Size(900, 600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final db = await SonaDatabase.openInMemory();
+    await db.upsertTrack(const SonaTrack(
+      id: 'cloud_demo',
+      sourceType: TrackSourceType.local,
+      title: 'Cloud Reference Track',
+      artist: 'Sona Studio',
+      album: 'R2 Sync',
+      durationMs: 210000,
+      format: 'FLAC',
+      isDownloaded: false,
+      cloudSynced: true,
+      cloudSizeBytes: 1024 * 1024 * 25,
+    ));
+
+    final services = await SonaServices.bootstrap(
+      overrideDb: db,
+      enableNativePlayer: false,
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [sonaServicesProvider.overrideWithValue(services)],
+        child: const SonaApp(),
+      ),
+    );
+    final container = ProviderScope.containerOf(tester.element(find.byType(SonaApp)));
+    await tester.runAsync(() => container.read(sonaControllerProvider.notifier).refreshLibrary());
+    await tester.pumpAndSettle();
+
+    expect(find.byIcon(Icons.cloud_done_outlined), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    await tester.tap(find.text('Медиатека'));
+    await tester.pumpAndSettle();
+    expect(find.byIcon(Icons.cloud_done_outlined), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    tester.view.physicalSize = const Size(360, 640);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+
+    await services.dispose();
+  });
 }

@@ -73,15 +73,35 @@ class SonaDatabase {
         file_size_bytes INTEGER NOT NULL DEFAULT 0,
         added_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
-        deleted_at INTEGER
+        deleted_at INTEGER,
+        cloud_synced INTEGER NOT NULL DEFAULT 0,
+        cloud_sha256 TEXT,
+        cloud_size_bytes INTEGER NOT NULL DEFAULT 0,
+        cloud_artwork_url TEXT
       );
     ''');
+    // Safe additive migrations for existing v0.1-v0.4 SQLite databases
+    final colRows = await _db.customSelect('PRAGMA table_info(tracks)').get();
+    final cols = colRows.map((r) => r.read<String>('name')).toSet();
+    if (!cols.contains('cloud_synced')) {
+      await _db.customStatement('ALTER TABLE tracks ADD COLUMN cloud_synced INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!cols.contains('cloud_sha256')) {
+      await _db.customStatement('ALTER TABLE tracks ADD COLUMN cloud_sha256 TEXT;');
+    }
+    if (!cols.contains('cloud_size_bytes')) {
+      await _db.customStatement('ALTER TABLE tracks ADD COLUMN cloud_size_bytes INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!cols.contains('cloud_artwork_url')) {
+      await _db.customStatement('ALTER TABLE tracks ADD COLUMN cloud_artwork_url TEXT;');
+    }
     await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_tracks_title ON tracks(title);');
     await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist);');
     await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks(album);');
     await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_tracks_downloaded ON tracks(is_downloaded);');
     await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_tracks_favorite ON tracks(is_favorite);');
     await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_tracks_updated ON tracks(updated_at);');
+    await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_tracks_cloud_synced ON tracks(cloud_synced);');
 
     await _db.customStatement('''
       CREATE TABLE IF NOT EXISTS playlists (
@@ -165,6 +185,10 @@ class SonaDatabase {
       waveform: SonaTrack.parseWaveformJson(r.readNullable<String>('waveform_json')),
       fileSizeBytes: r.read<int>('file_size_bytes'),
       addedAt: DateTime.fromMillisecondsSinceEpoch(r.read<int>('added_at')),
+      cloudSynced: r.read<int>('cloud_synced') == 1,
+      cloudSha256: r.readNullable<String>('cloud_sha256'),
+      cloudSizeBytes: r.read<int>('cloud_size_bytes'),
+      cloudArtworkUrl: r.readNullable<String>('cloud_artwork_url'),
     );
   }
 
@@ -185,8 +209,9 @@ class SonaDatabase {
             id, source_type, title, artist, album, duration_ms, format,
             sample_rate, bit_depth, bitrate_kbps, artwork_url, local_path,
             cached_path, is_downloaded, is_favorite, waveform_json,
-            file_size_bytes, added_at, updated_at, deleted_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+            file_size_bytes, added_at, updated_at, deleted_at,
+            cloud_synced, cloud_sha256, cloud_size_bytes, cloud_artwork_url
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             title = excluded.title,
             artist = excluded.artist,
@@ -202,6 +227,10 @@ class SonaDatabase {
             is_downloaded = MAX(tracks.is_downloaded, excluded.is_downloaded),
             waveform_json = COALESCE(excluded.waveform_json, tracks.waveform_json),
             file_size_bytes = CASE WHEN excluded.file_size_bytes > 0 THEN excluded.file_size_bytes ELSE tracks.file_size_bytes END,
+            cloud_synced = MAX(tracks.cloud_synced, excluded.cloud_synced),
+            cloud_sha256 = COALESCE(excluded.cloud_sha256, tracks.cloud_sha256),
+            cloud_size_bytes = CASE WHEN excluded.cloud_size_bytes > 0 THEN excluded.cloud_size_bytes ELSE tracks.cloud_size_bytes END,
+            cloud_artwork_url = COALESCE(excluded.cloud_artwork_url, tracks.cloud_artwork_url),
             updated_at = excluded.updated_at,
             deleted_at = NULL
           ''',
@@ -225,6 +254,10 @@ class SonaDatabase {
             t.fileSizeBytes,
             added,
             now,
+            t.cloudSynced ? 1 : 0,
+            t.cloudSha256,
+            t.cloudSizeBytes,
+            t.cloudArtworkUrl,
           ],
         );
       }
@@ -248,7 +281,7 @@ class SonaDatabase {
 
   Future<List<SonaTrack>> getDownloadedTracks() async {
     final rows = await _db.customSelect(
-      "SELECT * FROM tracks WHERE deleted_at IS NULL AND (is_downloaded = 1 OR source_type = 'local') ORDER BY added_at DESC",
+      "SELECT * FROM tracks WHERE deleted_at IS NULL AND (is_downloaded = 1 OR (local_path IS NOT NULL AND local_path != '')) ORDER BY added_at DESC",
     ).get();
     return rows.map(_rowToTrack).toList(growable: false);
   }
@@ -716,9 +749,144 @@ class SonaDatabase {
   Future<void> clearCachedTrack(String trackId) async {
     final now = DateTime.now().millisecondsSinceEpoch;
     await _db.customStatement(
-      "UPDATE tracks SET cached_path = NULL, is_downloaded = CASE WHEN source_type = 'local' THEN 1 ELSE 0 END, updated_at = ? WHERE id = ?",
+      "UPDATE tracks SET cached_path = NULL, is_downloaded = CASE WHEN local_path IS NOT NULL AND local_path != '' THEN 1 ELSE 0 END, updated_at = ? WHERE id = ?",
       [now, trackId],
     );
+  }
+
+  Future<void> markTrackCloudSynced({
+    required String trackId,
+    required String sha256,
+    required int sizeBytes,
+    String? cloudArtworkUrl,
+  }) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _db.customStatement(
+      '''
+      UPDATE tracks SET
+        cloud_synced = 1,
+        cloud_sha256 = ?,
+        cloud_size_bytes = ?,
+        cloud_artwork_url = COALESCE(?, cloud_artwork_url),
+        updated_at = ?
+      WHERE id = ?
+      ''',
+      [sha256, sizeBytes, cloudArtworkUrl, now, trackId],
+    );
+  }
+
+  /// Clears cloud metadata for [trackId]. Never deletes local files on disk;
+  /// if the track exists ONLY in the cloud (no localPath and no cachedPath), it is soft-deleted locally.
+  Future<void> clearTrackCloudSync(String trackId) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _db.customStatement(
+      '''
+      UPDATE tracks SET
+        cloud_synced = 0,
+        cloud_sha256 = NULL,
+        cloud_size_bytes = 0,
+        cloud_artwork_url = NULL,
+        deleted_at = CASE
+          WHEN (local_path IS NULL OR local_path = '') AND (cached_path IS NULL OR cached_path = '')
+          THEN ?
+          ELSE deleted_at
+        END,
+        updated_at = ?
+      WHERE id = ?
+      ''',
+      [now, now, trackId],
+    );
+  }
+
+  Future<void> applyRemoteCloudTrack({
+    required String trackId,
+    required String sha256,
+    required int sizeBytes,
+    required String title,
+    required String artist,
+    required String album,
+    required int durationMs,
+    required String format,
+    int? sampleRate,
+    int? bitDepth,
+    int? bitrateKbps,
+    String? cloudArtworkUrl,
+    required int updatedAtMs,
+    int? deletedAtMs,
+  }) async {
+    if (deletedAtMs != null) {
+      await clearTrackCloudSync(trackId);
+      return;
+    }
+    await _db.customStatement(
+      '''
+      INSERT INTO tracks (
+        id, source_type, title, artist, album, duration_ms, format,
+        sample_rate, bit_depth, bitrate_kbps, artwork_url,
+        is_downloaded, is_favorite, file_size_bytes, added_at, updated_at, deleted_at,
+        cloud_synced, cloud_sha256, cloud_size_bytes, cloud_artwork_url
+      ) VALUES (?, 'local', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, NULL, 1, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        title = CASE WHEN excluded.title != '' THEN excluded.title ELSE tracks.title END,
+        artist = CASE WHEN excluded.artist != '' THEN excluded.artist ELSE tracks.artist END,
+        album = CASE WHEN excluded.album != '' THEN excluded.album ELSE tracks.album END,
+        duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE tracks.duration_ms END,
+        format = CASE WHEN excluded.format != '' THEN excluded.format ELSE tracks.format END,
+        sample_rate = COALESCE(excluded.sample_rate, tracks.sample_rate),
+        bit_depth = COALESCE(excluded.bit_depth, tracks.bit_depth),
+        bitrate_kbps = COALESCE(excluded.bitrate_kbps, tracks.bitrate_kbps),
+        artwork_url = COALESCE(tracks.artwork_url, excluded.cloud_artwork_url),
+        file_size_bytes = CASE WHEN tracks.file_size_bytes > 0 THEN tracks.file_size_bytes ELSE excluded.file_size_bytes END,
+        cloud_synced = 1,
+        cloud_sha256 = excluded.cloud_sha256,
+        cloud_size_bytes = excluded.cloud_size_bytes,
+        cloud_artwork_url = COALESCE(excluded.cloud_artwork_url, tracks.cloud_artwork_url),
+        updated_at = MAX(tracks.updated_at, excluded.updated_at),
+        deleted_at = NULL
+      ''',
+      [
+        trackId,
+        title.isEmpty ? 'Track' : title,
+        artist.isEmpty ? 'Unknown Artist' : artist,
+        album.isEmpty ? 'Album' : album,
+        durationMs,
+        format.isEmpty ? 'AUDIO' : format,
+        sampleRate,
+        bitDepth,
+        bitrateKbps,
+        cloudArtworkUrl,
+        sizeBytes,
+        updatedAtMs,
+        updatedAtMs,
+        sha256,
+        sizeBytes,
+        cloudArtworkUrl,
+      ],
+    );
+  }
+
+  Future<List<SonaTrack>> getLocalTracksInFolder(String folderPath) async {
+    var cleanPath = folderPath.trim();
+    final sep = Platform.pathSeparator;
+    while (cleanPath.length > 1 && cleanPath.endsWith(sep)) {
+      cleanPath = cleanPath.substring(0, cleanPath.length - 1);
+    }
+    final prefix = cleanPath.endsWith(sep) ? cleanPath : '$cleanPath$sep';
+    final rows = await _db.customSelect(
+      '''
+      SELECT * FROM tracks
+      WHERE source_type = 'local' AND deleted_at IS NULL
+        AND local_path IS NOT NULL AND local_path != ''
+        AND (local_path = ? OR substr(local_path, 1, ?) = ?)
+      ORDER BY title ASC
+      ''',
+      variables: [
+        Variable.withString(cleanPath),
+        Variable.withInt(prefix.length),
+        Variable.withString(prefix),
+      ],
+    ).get();
+    return rows.map(_rowToTrack).toList(growable: false);
   }
 
   Future<void> saveWaveform(String trackId, List<double> waveform) async {
@@ -730,7 +898,7 @@ class SonaDatabase {
 
   Future<int> getCachedBytesTotal() async {
     final row = await _db.customSelect(
-      "SELECT COALESCE(SUM(file_size_bytes), 0) AS total FROM tracks WHERE source_type = 'online' AND is_downloaded = 1 AND deleted_at IS NULL",
+      "SELECT COALESCE(SUM(file_size_bytes), 0) AS total FROM tracks WHERE cached_path IS NOT NULL AND cached_path != '' AND is_downloaded = 1 AND deleted_at IS NULL",
     ).getSingle();
     return row.read<int>('total');
   }

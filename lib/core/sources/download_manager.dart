@@ -104,9 +104,14 @@ class DownloadManager {
   final SonaDatabase db;
   final MusicSource musicSource;
   final Dio _dio;
+  Future<ResolvedStream?> Function(SonaTrack track)? onResolveCloudStream;
 
   final ValueNotifier<Map<String, DownloadTaskState>> tasks = ValueNotifier(const {});
   String? _cacheDirPath;
+
+  void setCacheDirForTest(String? path) {
+    _cacheDirPath = path;
+  }
 
   Future<String> getCacheDirectory() async {
     if (_cacheDirPath != null) return _cacheDirPath!;
@@ -122,7 +127,8 @@ class DownloadManager {
     StreamingQuality quality = StreamingQuality.kbps320,
     int maxCacheBytes = 4 * 1024 * 1024 * 1024,
   }) async {
-    if (track.sourceType == TrackSourceType.local || track.isOfflineAvailable) return;
+    if (track.isOfflineAvailable) return;
+    if (track.sourceType == TrackSourceType.local && !track.cloudSynced) return;
     final current = tasks.value[track.id];
     if (current != null && (current.status == 'downloading' || current.status == 'queued')) {
       return;
@@ -138,7 +144,12 @@ class DownloadManager {
 
     try {
       await db.upsertTrack(track);
-      final resolved = await musicSource.resolveStream(track, quality);
+      final ResolvedStream? resolved;
+      if (track.cloudSynced && !track.hasLocalFile && onResolveCloudStream != null) {
+        resolved = await onResolveCloudStream!(track);
+      } else {
+        resolved = await musicSource.resolveStream(track, quality);
+      }
       if (resolved == null || resolved.url.isEmpty) {
         throw Exception('Audio stream URL unavailable');
       }
@@ -157,8 +168,10 @@ class DownloadManager {
         'FLAC' => 'flac',
         'OPUS' => 'opus',
         'AAC' => 'm4a',
+        'M4A' => 'm4a',
         'MP3' => 'mp3',
         'OGG' => 'ogg',
+        'WAV' => 'wav',
         _ => isHls ? 'ts' : 'webm',
       };
       final safeId = track.id.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
@@ -176,7 +189,7 @@ class DownloadManager {
       await tmpFile.rename(outPath);
 
       // Best-effort offline artwork caching (keeps original remote URL in SQLite for sync)
-      unawaited(ArtworkCache.cacheArtwork(track.artworkUrl, dio: _dio));
+      unawaited(ArtworkCache.cacheArtwork(track.effectiveArtworkUrl, dio: _dio));
 
       await db.markDownloaded(track.id, outPath, size);
       await _enforceQuota(maxCacheBytes);

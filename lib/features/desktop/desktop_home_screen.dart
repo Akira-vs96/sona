@@ -122,7 +122,7 @@ class DesktopHomeScreen extends ConsumerWidget {
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                SonaArtwork(url: t.artworkUrl, size: 144, borderRadius: 8),
+                                SonaArtwork(url: t.effectiveArtworkUrl, size: 144, borderRadius: 8),
                                 const SizedBox(height: 8),
                                 Text(
                                   t.title,
@@ -241,21 +241,31 @@ class _DenseTrackRow extends ConsumerWidget {
             ),
             Expanded(
               flex: 4,
-              child: Text.rich(
-                TextSpan(
-                  children: [
-                    TextSpan(
-                      text: track.title,
-                      style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: p.textPrimary),
+              child: Row(
+                children: [
+                  Flexible(
+                    child: Text.rich(
+                      TextSpan(
+                        children: [
+                          TextSpan(
+                            text: track.title,
+                            style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: p.textPrimary),
+                          ),
+                          TextSpan(
+                            text: '  ·  ${track.artist}',
+                            style: TextStyle(fontSize: 12, color: p.textSecondary),
+                          ),
+                        ],
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                     ),
-                    TextSpan(
-                      text: '  ·  ${track.artist}',
-                      style: TextStyle(fontSize: 12, color: p.textSecondary),
-                    ),
+                  ),
+                  if (track.cloudSynced) ...[
+                    const SizedBox(width: 6),
+                    const CloudSyncBadge(size: 13),
                   ],
-                ),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
+                ],
               ),
             ),
             Expanded(
@@ -288,23 +298,42 @@ class _DenseTrackRow extends ConsumerWidget {
                 mainAxisAlignment: MainAxisAlignment.end,
                 children: [
                   if (track.isOfflineAvailable)
-                    Icon(Icons.check_circle, size: 16, color: p.statusGreen)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      child: Icon(Icons.check_circle, size: 16, color: p.statusGreen),
+                    )
                   else
                     IconButton(
                       onPressed: onDownload,
+                      padding: EdgeInsets.zero,
+                      style: IconButton.styleFrom(
+                        minimumSize: const Size(32, 32),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        padding: EdgeInsets.zero,
+                      ),
+                      constraints: const BoxConstraints.tightFor(width: 32, height: 32),
                       icon: Icon(Icons.download_outlined, size: 16, color: p.textSecondary),
-                      visualDensity: VisualDensity.compact,
                     ),
                   IconButton(
                     onPressed: onFavorite,
+                    padding: EdgeInsets.zero,
+                    style: IconButton.styleFrom(
+                      minimumSize: const Size(32, 32),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      padding: EdgeInsets.zero,
+                    ),
+                    constraints: const BoxConstraints.tightFor(width: 32, height: 32),
                     icon: Icon(
                       track.isFavorite ? Icons.favorite : Icons.favorite_border,
                       size: 16,
                       color: track.isFavorite ? p.accent : p.textSecondary,
                     ),
-                    visualDensity: VisualDensity.compact,
                   ),
-                  TrackMoreButton(track: track),
+                  SizedBox(
+                    width: 32,
+                    height: 32,
+                    child: TrackMoreButton(track: track),
+                  ),
                 ],
               ),
             ),

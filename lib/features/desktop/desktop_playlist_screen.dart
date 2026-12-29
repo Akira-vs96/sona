@@ -150,6 +150,12 @@ class DesktopPlaylistScreen extends ConsumerWidget {
                             icon: const Icon(Icons.download_outlined, size: 16),
                             label: const Text('Скачать плейлист'),
                           ),
+                          if (tracks.any((t) => t.hasLocalFile && !t.cloudSynced))
+                            OutlinedButton.icon(
+                              onPressed: () => controller.uploadTracksToCloud(tracks),
+                              icon: const Icon(Icons.cloud_upload_outlined, size: 16),
+                              label: const Text('Загрузить локальные треки в облако'),
+                            ),
                           PopupMenuButton<bool>(
                             tooltip: 'Экспортировать плейлист',
                             enabled: tracks.isNotEmpty,
@@ -231,7 +237,7 @@ class DesktopPlaylistScreen extends ConsumerWidget {
                                   width: 34,
                                   child: Text('${i + 1}', style: TextStyle(fontSize: 12, color: p.textSecondary)),
                                 ),
-                                SonaArtwork(url: t.artworkUrl, size: 32, borderRadius: 4),
+                                SonaArtwork(url: t.effectiveArtworkUrl, size: 32, borderRadius: 4),
                                 const SizedBox(width: 10),
                                 Expanded(
                                   flex: 4,
@@ -239,10 +245,20 @@ class DesktopPlaylistScreen extends ConsumerWidget {
                                     mainAxisAlignment: MainAxisAlignment.center,
                                     crossAxisAlignment: CrossAxisAlignment.start,
                                     children: [
-                                      Text(t.title,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500)),
+                                      Row(
+                                        children: [
+                                          Flexible(
+                                            child: Text(t.title,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500)),
+                                          ),
+                                          if (t.cloudSynced) ...[
+                                            const SizedBox(width: 5),
+                                            const CloudSyncBadge(size: 13),
+                                          ],
+                                        ],
+                                      ),
                                       Text(t.artist,
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,

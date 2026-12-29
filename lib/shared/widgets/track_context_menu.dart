@@ -10,6 +10,8 @@ enum _TrackMenuAction {
   addToPlaylist,
   addToQueue,
   downloadOrRemoveCache,
+  uploadToCloud,
+  deleteFromCloud,
   goToAlbum,
   removeFromPlaylist,
 }
@@ -111,7 +113,7 @@ List<PopupMenuEntry<_TrackMenuAction>> _buildTrackMenuItems(
   String? playlistId,
 }) {
   final p = context.palette;
-  final isLocal = track.sourceType == TrackSourceType.local;
+  final canCacheLocally = !track.hasLocalFile && (track.sourceType == TrackSourceType.online || track.cloudSynced);
   return [
     const PopupMenuItem(
       value: _TrackMenuAction.addToPlaylist,
@@ -133,7 +135,7 @@ List<PopupMenuEntry<_TrackMenuAction>> _buildTrackMenuItems(
         ],
       ),
     ),
-    if (!isLocal)
+    if (canCacheLocally)
       PopupMenuItem(
         value: _TrackMenuAction.downloadOrRemoveCache,
         child: Row(
@@ -144,7 +146,33 @@ List<PopupMenuEntry<_TrackMenuAction>> _buildTrackMenuItems(
               color: track.isOfflineAvailable ? p.danger : null,
             ),
             const SizedBox(width: 10),
-            Text(track.isOfflineAvailable ? 'Удалить из кэша' : 'Скачать'),
+            Text(
+              track.isOfflineAvailable
+                  ? 'Удалить из кэша'
+                  : (track.cloudSynced ? 'Скачать на устройство' : 'Скачать'),
+            ),
+          ],
+        ),
+      ),
+    if (track.hasLocalFile && !track.cloudSynced)
+      const PopupMenuItem(
+        value: _TrackMenuAction.uploadToCloud,
+        child: Row(
+          children: [
+            Icon(Icons.cloud_upload_outlined, size: 17),
+            SizedBox(width: 10),
+            Text('Загрузить в облако'),
+          ],
+        ),
+      ),
+    if (track.cloudSynced)
+      PopupMenuItem(
+        value: _TrackMenuAction.deleteFromCloud,
+        child: Row(
+          children: [
+            Icon(Icons.cloud_off_outlined, size: 17, color: p.danger),
+            const SizedBox(width: 10),
+            Text('Удалить из облака', style: TextStyle(color: p.danger)),
           ],
         ),
       ),
@@ -198,6 +226,12 @@ Future<void> _handleTrackMenuAction(
         await controller.downloadTrack(track);
       }
       break;
+    case _TrackMenuAction.uploadToCloud:
+      await controller.uploadTrackToCloud(track);
+      break;
+    case _TrackMenuAction.deleteFromCloud:
+      await controller.deleteTrackFromCloud(track);
+      break;
     case _TrackMenuAction.goToAlbum:
       if (onGoToAlbum != null) {
         onGoToAlbum();
@@ -241,6 +275,12 @@ class TrackMoreButton extends ConsumerWidget {
     return PopupMenuButton<_TrackMenuAction>(
       tooltip: 'Действия с треком',
       padding: EdgeInsets.zero,
+      constraints: const BoxConstraints(minWidth: 200),
+      style: IconButton.styleFrom(
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        minimumSize: const Size(32, 32),
+        padding: EdgeInsets.zero,
+      ),
       icon: Icon(Icons.more_vert, size: iconSize, color: p.textSecondary),
       onSelected: (action) => _handleTrackMenuAction(
         context,

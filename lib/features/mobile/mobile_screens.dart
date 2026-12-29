@@ -139,8 +139,16 @@ class MobileHomeScreen extends ConsumerWidget {
               contentPadding: EdgeInsets.zero,
               dense: true,
               onTap: () => controller.playTrack(t, queue: tracks),
-              leading: SonaArtwork(url: t.artworkUrl, size: 42, borderRadius: 6),
-              title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+              leading: SonaArtwork(url: t.effectiveArtworkUrl, size: 42, borderRadius: 6),
+              title: Row(
+                children: [
+                  Flexible(child: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis)),
+                  if (t.cloudSynced) ...[
+                    const SizedBox(width: 4),
+                    const CloudSyncBadge(size: 13),
+                  ],
+                ],
+              ),
               subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
               trailing: Row(
                 mainAxisSize: MainAxisSize.min,
@@ -482,6 +490,14 @@ class _MobileLibraryScreenState extends ConsumerState<MobileLibraryScreen> {
                   color: p.accent,
                   minHeight: 3,
                 ),
+                if (state.sync.isAuthenticated) ...[
+                  const SizedBox(height: 10),
+                  CloudQuotaBar(
+                    quota: state.cloudQuota,
+                    onRefresh: controller.refreshCloudQuota,
+                    maxWidth: double.infinity,
+                  ),
+                ],
               ],
             ),
           ),
@@ -499,8 +515,16 @@ class _MobileLibraryScreenState extends ConsumerState<MobileLibraryScreen> {
                         return ListTile(
                           contentPadding: EdgeInsets.zero,
                           onTap: () => controller.playTrack(t, queue: state.tracks),
-                          leading: SonaArtwork(url: t.artworkUrl, size: 42, borderRadius: 6),
-                          title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                          leading: SonaArtwork(url: t.effectiveArtworkUrl, size: 42, borderRadius: 6),
+                          title: Row(
+                            children: [
+                              Flexible(child: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis)),
+                              if (t.cloudSynced) ...[
+                                const SizedBox(width: 4),
+                                const CloudSyncBadge(size: 13),
+                              ],
+                            ],
+                          ),
                           subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
                           trailing: Row(
                             mainAxisSize: MainAxisSize.min,
@@ -680,6 +704,11 @@ class _MobileLibraryScreenState extends ConsumerState<MobileLibraryScreen> {
                                     mainAxisSize: MainAxisSize.min,
                                     children: [
                                       IconButton(
+                                        tooltip: 'Загрузить папку в облако',
+                                        icon: Icon(Icons.cloud_upload_outlined, size: 18, color: p.accent),
+                                        onPressed: () => controller.uploadFolderToCloud(f.path),
+                                      ),
+                                      IconButton(
                                         tooltip: 'Пересканировать',
                                         icon: Icon(Icons.refresh, size: 18, color: p.textSecondary),
                                         onPressed: () => controller.addLocalFolder(f.path),
@@ -697,63 +726,128 @@ class _MobileLibraryScreenState extends ConsumerState<MobileLibraryScreen> {
                     ),
                   ],
                 ),
-              5 => ValueListenableBuilder<Map<String, DownloadTaskState>>(
-                  valueListenable: services.downloads.tasks,
-                  builder: (_, map, _) {
-                    final list = map.values.toList();
-                    if (list.isEmpty) {
-                      return Center(
-                        child: Text('Активных загрузок нет',
-                            style: TextStyle(color: p.textSecondary, fontSize: 13)),
-                      );
-                    }
-                    return ListView.separated(
-                      itemCount: list.length,
-                      separatorBuilder: (_, _) => const SizedBox(height: 8),
-                      itemBuilder: (_, i) {
-                        final t = list[i];
-                        return StudioCard(
-                          padding: const EdgeInsets.all(12),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Row(
+              5 => ValueListenableBuilder<Map<String, CloudUploadTaskState>>(
+                  valueListenable: services.cloud.uploads,
+                  builder: (_, uploadMap, _) => ValueListenableBuilder<Map<String, DownloadTaskState>>(
+                    valueListenable: services.downloads.tasks,
+                    builder: (_, map, _) {
+                      final uploads = uploadMap.values.toList();
+                      final downloads = map.values.toList();
+                      if (uploads.isEmpty && downloads.isEmpty) {
+                        return Center(
+                          child: Text('Активных загрузок нет',
+                              style: TextStyle(color: p.textSecondary, fontSize: 13)),
+                        );
+                      }
+                      return ListView(
+                        children: [
+                          for (final u in uploads) ...[
+                            StudioCard(
+                              padding: const EdgeInsets.all(12),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
-                                  Expanded(
-                                    child: Text(
-                                      '${t.title} — ${t.artist}',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
-                                    ),
+                                  Row(
+                                    children: [
+                                      Icon(Icons.cloud_upload_outlined, size: 15, color: p.accent),
+                                      const SizedBox(width: 6),
+                                      Expanded(
+                                        child: Text(
+                                          '${u.title} — ${u.artist}',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Text(
+                                        switch (u.status) {
+                                          'hashing' => 'Хэширование...',
+                                          'uploading' => '${(u.progress * 100).round()}%',
+                                          'completed' => 'В облаке',
+                                          'cancelled' => 'Отменено',
+                                          _ => 'Ошибка',
+                                        },
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          color: u.status == 'completed'
+                                              ? p.statusGreen
+                                              : u.status == 'failed'
+                                                  ? p.danger
+                                                  : p.textSecondary,
+                                        ),
+                                      ),
+                                      if (u.status == 'hashing' || u.status == 'uploading')
+                                        IconButton(
+                                          tooltip: 'Отменить загрузку',
+                                          icon: Icon(Icons.close, size: 15, color: p.textSecondary),
+                                          visualDensity: VisualDensity.compact,
+                                          onPressed: () => controller.cancelCloudUpload(u.trackId),
+                                        ),
+                                    ],
                                   ),
-                                  const SizedBox(width: 8),
-                                  Text(
-                                    t.status == 'completed'
-                                        ? 'Готово'
-                                        : t.status == 'failed'
-                                            ? 'Ошибка'
-                                            : t.speedLabel,
-                                    style: TextStyle(
-                                      fontSize: 11,
-                                      color: t.status == 'completed' ? p.statusGreen : p.textSecondary,
-                                    ),
+                                  const SizedBox(height: 8),
+                                  LinearProgressIndicator(
+                                    value: u.status == 'hashing' ? null : u.progress,
+                                    backgroundColor: p.border,
+                                    color: u.status == 'completed'
+                                        ? p.statusGreen
+                                        : u.status == 'failed'
+                                            ? p.danger
+                                            : p.accent,
+                                    minHeight: 3,
                                   ),
                                 ],
                               ),
-                              const SizedBox(height: 8),
-                              LinearProgressIndicator(
-                                value: t.progress,
-                                backgroundColor: p.border,
-                                color: t.status == 'completed' ? p.statusGreen : p.accent,
-                                minHeight: 3,
+                            ),
+                            const SizedBox(height: 8),
+                          ],
+                          for (final t in downloads) ...[
+                            StudioCard(
+                              padding: const EdgeInsets.all(12),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: Text(
+                                          '${t.title} — ${t.artist}',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Text(
+                                        t.status == 'completed'
+                                            ? 'Готово'
+                                            : t.status == 'failed'
+                                                ? 'Ошибка'
+                                                : t.speedLabel,
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          color: t.status == 'completed' ? p.statusGreen : p.textSecondary,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 8),
+                                  LinearProgressIndicator(
+                                    value: t.progress,
+                                    backgroundColor: p.border,
+                                    color: t.status == 'completed' ? p.statusGreen : p.accent,
+                                    minHeight: 3,
+                                  ),
+                                ],
                               ),
-                            ],
-                          ),
-                        );
-                      },
-                    );
-                  },
+                            ),
+                            const SizedBox(height: 8),
+                          ],
+                        ],
+                      );
+                    },
+                  ),
                 ),
               _ => ListView.builder(
                   itemCount: state.downloadedTracks.length,
@@ -804,6 +898,12 @@ class MobilePlaylistDetailScreen extends ConsumerWidget {
         title: Text(pl?.name ?? 'Плейлист', style: const TextStyle(fontSize: 16)),
         actions: [
           if (pl != null) ...[
+            if (tracks.any((t) => t.hasLocalFile && !t.cloudSynced))
+              IconButton(
+                tooltip: 'Загрузить локальные треки в облако',
+                icon: Icon(Icons.cloud_upload_outlined, size: 20, color: p.accent),
+                onPressed: () => controller.uploadTracksToCloud(tracks),
+              ),
             IconButton(
               tooltip: 'Скачать плейлист',
               icon: const Icon(Icons.download_outlined, size: 20),
@@ -901,8 +1001,16 @@ class MobilePlaylistDetailScreen extends ConsumerWidget {
                 ...tracks.map((t) => ListTile(
                       contentPadding: EdgeInsets.zero,
                       onTap: () => controller.playTrack(t, queue: tracks),
-                      leading: SonaArtwork(url: t.artworkUrl, size: 42, borderRadius: 6),
-                      title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                      leading: SonaArtwork(url: t.effectiveArtworkUrl, size: 42, borderRadius: 6),
+                      title: Row(
+                        children: [
+                          Flexible(child: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis)),
+                          if (t.cloudSynced) ...[
+                            const SizedBox(width: 4),
+                            const CloudSyncBadge(size: 13),
+                          ],
+                        ],
+                      ),
                       subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
                       trailing: TrackMoreButton(track: t, playlistId: playlistId),
                     )),
@@ -1067,6 +1175,12 @@ class _MobileSettingsScreenState extends ConsumerState<MobileSettingsScreen> {
                 ),
                 const SizedBox(height: 6),
                 Text(state.sync.email ?? '', style: TextStyle(fontSize: 13, color: p.textPrimary)),
+                const SizedBox(height: 10),
+                CloudQuotaBar(
+                  quota: state.cloudQuota,
+                  onRefresh: controller.refreshCloudQuota,
+                  maxWidth: double.infinity,
+                ),
                 const SizedBox(height: 10),
                 if (state.sync.devices.isNotEmpty) ...[
                   ...state.sync.devices.map((d) {

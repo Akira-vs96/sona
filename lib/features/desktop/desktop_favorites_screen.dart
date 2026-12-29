@@ -276,15 +276,25 @@ class _DesktopFavoritesScreenState extends ConsumerState<DesktopFavoritesScreen>
                             ),
                             child: Row(
                               children: [
-                                SonaArtwork(url: t.artworkUrl, size: 32, borderRadius: 4),
+                                SonaArtwork(url: t.effectiveArtworkUrl, size: 32, borderRadius: 4),
                                 const SizedBox(width: 12),
                                 Expanded(
                                   flex: 3,
-                                  child: Text(
-                                    t.title,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+                                  child: Row(
+                                    children: [
+                                      Flexible(
+                                        child: Text(
+                                          t.title,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+                                        ),
+                                      ),
+                                      if (t.cloudSynced) ...[
+                                        const SizedBox(width: 5),
+                                        const CloudSyncBadge(size: 13),
+                                      ],
+                                    ],
                                   ),
                                 ),
                                 Expanded(

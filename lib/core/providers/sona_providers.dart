@@ -26,6 +26,7 @@ import 'package:sona/core/sources/innertube_music_source.dart';
 import 'package:sona/core/sources/lrclib_lyrics_service.dart';
 import 'package:sona/core/sources/music_source.dart';
 import 'package:sona/core/sources/soundcloud_music_source.dart';
+import 'package:sona/core/sync/cloud_music_service.dart';
 import 'package:sona/core/sync/sync_service.dart';
 import 'package:sona/core/theme/window_theme_bridge.dart';
 import 'package:sona/core/utils/ru_plurals.dart';
@@ -81,6 +82,7 @@ class SonaAppState {
     this.nowPlayingLyricsFocusSeq = 0,
     this.mobileTab = MobileTab.home,
     this.sync = const SyncState(),
+    this.cloudQuota,
     this.remotePlaybackOffer,
     this.lyrics = const LyricsResult(),
     this.isLoadingLyrics = false,
@@ -118,6 +120,7 @@ class SonaAppState {
   final int nowPlayingLyricsFocusSeq;
   final MobileTab mobileTab;
   final SyncState sync;
+  final CloudQuotaInfo? cloudQuota;
   final RemotePlaybackOffer? remotePlaybackOffer;
   final LyricsResult lyrics;
   final bool isLoadingLyrics;
@@ -184,6 +187,8 @@ class SonaAppState {
     int? nowPlayingLyricsFocusSeq,
     MobileTab? mobileTab,
     SyncState? sync,
+    CloudQuotaInfo? cloudQuota,
+    bool clearCloudQuota = false,
     RemotePlaybackOffer? remotePlaybackOffer,
     bool clearRemotePlaybackOffer = false,
     LyricsResult? lyrics,
@@ -223,6 +228,7 @@ class SonaAppState {
       nowPlayingLyricsFocusSeq: nowPlayingLyricsFocusSeq ?? this.nowPlayingLyricsFocusSeq,
       mobileTab: mobileTab ?? this.mobileTab,
       sync: sync ?? this.sync,
+      cloudQuota: clearCloudQuota ? null : (cloudQuota ?? this.cloudQuota),
       remotePlaybackOffer: clearRemotePlaybackOffer
           ? null
           : (remotePlaybackOffer ?? this.remotePlaybackOffer),
@@ -244,6 +250,7 @@ class SonaServices {
     required this.audio,
     required this.downloads,
     required this.sync,
+    required this.cloud,
     this.tray,
     this.mpris,
     this.smtc,
@@ -257,6 +264,7 @@ class SonaServices {
   final SonaAudioEngine audio;
   final DownloadManager downloads;
   final SyncService sync;
+  final CloudMusicService cloud;
   final DesktopTrayService? tray;
   final LinuxMprisService? mpris;
   final WindowsSmtcService? smtc;
@@ -289,6 +297,7 @@ class SonaServices {
     audio.onPersistSettings = db.setSettingsBatch;
     final downloads = DownloadManager(db: db, musicSource: source);
     final sync = SyncService(db: db);
+    final cloud = CloudMusicService(db: db, sync: sync);
 
     DesktopTrayService? tray;
     LinuxMprisService? mpris;
@@ -322,6 +331,7 @@ class SonaServices {
       audio: audio,
       downloads: downloads,
       sync: sync,
+      cloud: cloud,
       tray: tray,
       mpris: mpris,
       smtc: smtc,
@@ -332,6 +342,7 @@ class SonaServices {
     tray?.dispose();
     await mpris?.dispose();
     await smtc?.dispose();
+    cloud.dispose();
     downloads.dispose();
     await audio.dispose();
     lifecycle.dispose();
@@ -358,6 +369,7 @@ class SonaController extends StateNotifier<SonaAppState> {
         _scheduleAutoSync();
       }
     };
+    _wireCloudCallbacks();
     unawaited(initialize());
   }
 
@@ -370,9 +382,36 @@ class SonaController extends StateNotifier<SonaAppState> {
   bool _playbackStateDirty = false;
   DateTime? _lastPlaybackStatePushedAt;
   String? _dismissedRemoteOfferKey;
+  String? _cachedCloudJwt;
+  String _cachedCloudServerUrl = '';
 
   static const Duration _autoSyncDebounce = Duration(seconds: 15);
   static const Duration _playbackStateMinInterval = Duration(seconds: 60);
+
+  void _wireCloudCallbacks() {
+    services.audio.onResolveCloudStream = (track) =>
+        services.cloud.resolveCloudStream(track, serverUrl: state.sync.serverUrl);
+    services.downloads.onResolveCloudStream = (track) =>
+        services.cloud.resolveCloudStream(track, serverUrl: state.sync.serverUrl);
+    ArtworkCache.setAuthHeaderProvider((url) {
+      final token = _cachedCloudJwt;
+      final base = _cachedCloudServerUrl;
+      if (token == null || token.isEmpty || base.isEmpty) return null;
+      if (url.startsWith('$base/api/v1/cloud/')) {
+        return {'Authorization': 'Bearer $token'};
+      }
+      return null;
+    });
+  }
+
+  Future<void> _refreshCachedCloudAuth() async {
+    _cachedCloudServerUrl = state.sync.serverUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    if (!state.sync.isAuthenticated) {
+      _cachedCloudJwt = null;
+      return;
+    }
+    _cachedCloudJwt = await services.sync.getAuthToken();
+  }
 
   @override
   void dispose() {
@@ -560,8 +599,10 @@ class SonaController extends StateNotifier<SonaAppState> {
     );
 
     // 2. Non-blocking background sync after first frame if authenticated & online
+    await _refreshCachedCloudAuth();
     if (!offlineMode && syncState.isAuthenticated) {
       unawaited(syncNow(silent: true));
+      unawaited(refreshCloudQuota());
     }
   }
 
@@ -697,7 +738,8 @@ class SonaController extends StateNotifier<SonaAppState> {
   }
 
   Future<void> removeTrackFromCache(SonaTrack track) async {
-    if (track.sourceType == TrackSourceType.local) return;
+    if (track.hasLocalFile) return;
+    if (track.sourceType == TrackSourceType.local && !track.cloudSynced) return;
     if (track.cachedPath != null) {
       final f = File(track.cachedPath!);
       if (await f.exists()) {
@@ -1313,6 +1355,101 @@ class SonaController extends StateNotifier<SonaAppState> {
     }
   }
 
+  Future<void> refreshCloudQuota() async {
+    if (state.offlineMode || !state.sync.isAuthenticated) return;
+    try {
+      final q = await services.cloud.fetchQuota(state.sync.serverUrl);
+      state = state.copyWith(cloudQuota: q);
+    } catch (_) {}
+  }
+
+  Future<void> uploadTrackToCloud(SonaTrack track, {bool showFeedback = true}) async {
+    if (!state.sync.isAuthenticated) {
+      if (showFeedback) showToast('Войдите в аккаунт для загрузки в облако', isError: true);
+      return;
+    }
+    if (state.offlineMode) {
+      if (showFeedback) showToast('Отключите оффлайн-режим для загрузки в облако', isError: true);
+      return;
+    }
+    if (!track.hasLocalFile) {
+      if (showFeedback) showToast('Локальный файл не найден на этом устройстве', isError: true);
+      return;
+    }
+    try {
+      final quota = await services.cloud.uploadTrack(track, serverUrl: state.sync.serverUrl);
+      await _refreshCachedCloudAuth();
+      state = state.copyWith(cloudQuota: quota);
+      await refreshLibrary();
+      if (showFeedback) {
+        showToast('Загружено в облако: ${track.title}', isSuccess: true);
+      }
+    } on CloudQuotaExceededException catch (e) {
+      if (showFeedback) showToast(e.message, isError: true);
+      rethrow;
+    } on CloudFileTooLargeException catch (e) {
+      if (showFeedback) showToast(e.message, isError: true);
+    } on CloudUploadCancelledException {
+      if (showFeedback) showToast('Загрузка отменена');
+    } catch (e) {
+      if (showFeedback) showToast('Ошибка загрузки в облако: «${track.title}»', isError: true);
+    }
+  }
+
+  Future<void> uploadTracksToCloud(List<SonaTrack> tracks) async {
+    if (!state.sync.isAuthenticated) {
+      showToast('Войдите в аккаунт для загрузки в облако', isError: true);
+      return;
+    }
+    if (state.offlineMode) {
+      showToast('Отключите оффлайн-режим для загрузки в облако', isError: true);
+      return;
+    }
+    final eligible = tracks.where((t) => t.hasLocalFile && !t.cloudSynced).toList(growable: false);
+    if (eligible.isEmpty) {
+      showToast('Все локальные треки уже в облаке', isSuccess: true);
+      return;
+    }
+    showToast('Загрузка в облако (${formatTrackCountRu(eligible.length)})...');
+    var uploaded = 0;
+    for (final t in eligible) {
+      try {
+        await uploadTrackToCloud(t, showFeedback: false);
+        final status = services.cloud.uploads.value[t.id]?.status;
+        if (status == 'completed') uploaded++;
+      } on CloudQuotaExceededException catch (e) {
+        showToast(e.message, isError: true);
+        return;
+      } catch (_) {}
+    }
+    showToast('Загружено в облако: ${formatTrackCountRu(uploaded)}', isSuccess: uploaded > 0);
+  }
+
+  Future<void> uploadFolderToCloud(String folderPath) async {
+    final tracks = await services.db.getLocalTracksInFolder(folderPath);
+    if (tracks.isEmpty) {
+      showToast('В этой папке нет локальных треков', isError: true);
+      return;
+    }
+    await uploadTracksToCloud(tracks);
+  }
+
+  Future<void> deleteTrackFromCloud(SonaTrack track) async {
+    if (!state.sync.isAuthenticated) return;
+    try {
+      final quota = await services.cloud.deleteCloudTrack(track, serverUrl: state.sync.serverUrl);
+      state = state.copyWith(cloudQuota: quota);
+      await refreshLibrary();
+      showToast('Удалено из облака: ${track.title}');
+    } catch (_) {
+      showToast('Не удалось удалить трек из облака', isError: true);
+    }
+  }
+
+  void cancelCloudUpload(String trackId) {
+    services.cloud.cancelUpload(trackId);
+  }
+
   Future<void> login({
     required String serverUrl,
     required String email,
@@ -1328,7 +1465,9 @@ class SonaController extends StateNotifier<SonaAppState> {
         register: register,
       );
       state = state.copyWith(sync: next);
+      await _refreshCachedCloudAuth();
       await syncNow();
+      unawaited(refreshCloudQuota());
     } catch (e) {
       state = state.copyWith(
         sync: state.sync.copyWith(isSyncing: false, error: 'Ошибка входа: $e'),
@@ -1341,8 +1480,10 @@ class SonaController extends StateNotifier<SonaAppState> {
     _autoSyncTimer?.cancel();
     _autoSyncTimer = null;
     await services.sync.logout();
+    _cachedCloudJwt = null;
     state = state.copyWith(
       sync: SyncState(serverUrl: state.sync.serverUrl),
+      clearCloudQuota: true,
       clearRemotePlaybackOffer: true,
     );
     showToast('Вы вышли из аккаунта');
@@ -1417,6 +1558,7 @@ class SonaController extends StateNotifier<SonaAppState> {
       services.audio.applySyncedAudioPreferences(settings);
       unawaited(WindowThemeBridge.applyThemeMode(themeMode));
 
+      await _refreshCachedCloudAuth();
       await refreshLibrary();
       state = state.copyWith(
         sync: next,
@@ -1426,14 +1568,17 @@ class SonaController extends StateNotifier<SonaAppState> {
         cacheLimitGb: double.tryParse(settings['cache_limit_gb'] ?? '') ?? state.cacheLimitGb,
         remotePlaybackOffer: _parseRemotePlaybackOffer(settings, next.currentDeviceId),
       );
+      unawaited(refreshCloudQuota());
       if (!silent) {
         showToast('Синхронизация завершена', isSuccess: true);
       }
     } on SyncUnauthorizedException catch (e) {
       _autoSyncTimer?.cancel();
       _autoSyncTimer = null;
+      _cachedCloudJwt = null;
       state = state.copyWith(
         sync: SyncState(serverUrl: state.sync.serverUrl, error: e.message),
+        clearCloudQuota: true,
         clearRemotePlaybackOffer: true,
       );
       showToast('Сессия завершена: устройство было отозвано', isError: true);

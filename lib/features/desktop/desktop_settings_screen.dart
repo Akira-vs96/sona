@@ -89,6 +89,12 @@ class _DesktopSettingsScreenState extends ConsumerState<DesktopSettingsScreen> {
                             const SizedBox(height: 8),
                             Text(state.sync.email ?? '', style: TextStyle(fontSize: 13, color: p.textPrimary)),
                             const SizedBox(height: 10),
+                            CloudQuotaBar(
+                              quota: state.cloudQuota,
+                              onRefresh: controller.refreshCloudQuota,
+                              maxWidth: double.infinity,
+                            ),
+                            const SizedBox(height: 12),
                             if (state.sync.devices.isEmpty)
                               Text(
                                 'Список устройств обновится после синхронизации.',

@@ -11,6 +11,18 @@ class ArtworkCache {
   ArtworkCache._();
 
   static String? _dirPath;
+  static Map<String, String>? Function(String url)? _authHeaderProvider;
+
+  static void setAuthHeaderProvider(Map<String, String>? Function(String url)? provider) {
+    _authHeaderProvider = provider;
+  }
+
+  static Map<String, String>? headersForUrl(String? url) {
+    if (url == null || url.isEmpty || !_isRemoteUrl(url)) return null;
+    final provider = _authHeaderProvider;
+    if (provider == null) return null;
+    return provider(url);
+  }
 
   static Future<String> init() async {
     if (_dirPath != null) return _dirPath!;
@@ -78,7 +90,12 @@ class ArtworkCache {
             connectTimeout: const Duration(seconds: 6),
             receiveTimeout: const Duration(seconds: 6),
           ));
-      await client.download(url, tmpPath);
+      final headers = headersForUrl(url);
+      await client.download(
+        url,
+        tmpPath,
+        options: headers != null && headers.isNotEmpty ? Options(headers: headers) : null,
+      );
       final tmp = File(tmpPath);
       if (await tmp.exists() && await tmp.length() > 0) {
         await tmp.rename(targetPath);
