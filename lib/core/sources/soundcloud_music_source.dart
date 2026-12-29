@@ -4,6 +4,7 @@ import 'dart:isolate';
 import 'package:dio/dio.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/sources/music_source.dart';
+import 'package:sona/core/utils/ru_plurals.dart';
 
 /// SoundCloud API v2 provider with automatic public `client_id` extraction,
 /// session caching, 401/403 refresh & retry, progressive/HLS stream resolution,
@@ -127,7 +128,16 @@ class SoundCloudMusicSource implements MusicSource {
   }
 
   @override
-  Future<ResolvedStream?> resolveStream(SonaTrack track, StreamingQuality quality) async {
+  void invalidateStreamCache(SonaTrack track, {String? failedRoute}) {
+    _clientId = null;
+  }
+
+  @override
+  Future<ResolvedStream?> resolveStream(
+    SonaTrack track,
+    StreamingQuality quality, {
+    Set<String> excludeRoutes = const {},
+  }) async {
     final numericId = track.id.startsWith('sc_') ? track.id.substring(3) : track.id;
     if (numericId.isEmpty) return null;
 
@@ -384,7 +394,7 @@ List<SonaRemotePlaylist> parseSoundCloudPlaylistsJson(String rawJson, int limit)
       final count = (item['track_count'] as num?)?.toInt();
       final subtitleParts = <String>[
         if (author.isNotEmpty) author,
-        if (count != null && count > 0) '$count треков',
+        if (count != null && count > 0) formatTrackCountRu(count),
         'SoundCloud',
       ];
       playlists.add(SonaRemotePlaylist(

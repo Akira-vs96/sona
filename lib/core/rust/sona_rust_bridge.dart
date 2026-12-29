@@ -7,6 +7,7 @@ import 'package:ffi/ffi.dart';
 import 'package:path/path.dart' as p;
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/rust/dart_fallback_scanner.dart';
+import 'package:sona/core/utils/local_track_id.dart';
 
 typedef _ScanDirNative = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>);
 typedef _ScanDirDart = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>);
@@ -77,7 +78,7 @@ class SonaRustBridge {
       if (list is! List) return const [];
       return list.whereType<Map<String, dynamic>>().map((m) {
         final localPath = m['local_path'] as String? ?? '';
-        final id = 'local_${localPath.hashCode.toUnsigned(32).toRadixString(16)}';
+        final id = localTrackIdForPath(localPath);
         final artPath = m['artwork_path'] as String?;
         return SonaTrack(
           id: id,

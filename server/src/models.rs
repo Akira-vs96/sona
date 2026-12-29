@@ -72,11 +72,33 @@ pub struct SyncPlaylist {
     pub deleted_at: Option<DateTime<Utc>>,
 }
 
+fn default_source_type() -> String {
+    "online".to_string()
+}
+
+fn default_format() -> String {
+    "OPUS".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncPlaylistTrack {
     pub playlist_id: String,
     pub track_id: String,
     pub position: i32,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub album: String,
+    #[serde(default)]
+    pub duration_ms: i64,
+    #[serde(default)]
+    pub artwork_url: Option<String>,
+    #[serde(default = "default_source_type")]
+    pub source_type: String,
+    #[serde(default = "default_format")]
+    pub format: String,
     pub updated_at: DateTime<Utc>,
     pub deleted_at: Option<DateTime<Utc>>,
 }
@@ -87,6 +109,20 @@ pub struct SyncPlayHistory {
     pub track_id: String,
     pub played_at: DateTime<Utc>,
     pub position_ms: i64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub album: String,
+    #[serde(default)]
+    pub duration_ms: i64,
+    #[serde(default)]
+    pub artwork_url: Option<String>,
+    #[serde(default = "default_source_type")]
+    pub source_type: String,
+    #[serde(default = "default_format")]
+    pub format: String,
     pub updated_at: DateTime<Utc>,
     pub deleted_at: Option<DateTime<Utc>>,
 }

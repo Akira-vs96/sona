@@ -1,9 +1,12 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:sona/core/audio/sona_audio_engine.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
+import 'package:sona/core/utils/ru_plurals.dart';
 import 'package:sona/shared/widgets/eq_panel.dart';
 import 'package:sona/shared/widgets/lyrics_view.dart';
 import 'package:sona/shared/widgets/sona_artwork.dart';
@@ -67,10 +70,17 @@ class MobilePlayerScreen extends ConsumerWidget {
             if (track == null) {
               return Center(child: Text('Нет активного трека', style: TextStyle(color: p.textSecondary)));
             }
-            return Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
-              child: Column(
-                children: [
+            return LayoutBuilder(
+              builder: (ctx, c) {
+                final artSize = math
+                    .min(c.maxWidth - 48, c.maxHeight - 360)
+                    .clamp(150.0, 280.0);
+                final isShort = c.maxHeight < 620;
+                final content = Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+                  child: Column(
+                    mainAxisSize: isShort ? MainAxisSize.min : MainAxisSize.max,
+                    children: [
                   Row(
                     children: [
                       IconButton(
@@ -93,9 +103,9 @@ class MobilePlayerScreen extends ConsumerWidget {
                       ),
                     ],
                   ),
-                  const Spacer(),
-                  SonaArtwork(url: track.artworkUrl, size: 280, borderRadius: 12),
-                  const SizedBox(height: 24),
+                  if (isShort) const SizedBox(height: 12) else const Spacer(),
+                  SonaArtwork(url: track.artworkUrl, size: artSize, borderRadius: 12),
+                  const SizedBox(height: 20),
                   Row(
                     children: [
                       Expanded(
@@ -170,35 +180,49 @@ class MobilePlayerScreen extends ConsumerWidget {
                       ),
                     ],
                   ),
-                  const Spacer(),
+                  if (isShort) const SizedBox(height: 16) else const Spacer(),
                   // Bottom 4-button action bar: Текст, Эквалайзер, Таймер сна, Очередь
                   Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      TextButton.icon(
-                        onPressed: () => _openLyricsOrQueue(context, 0),
-                        icon: Icon(Icons.lyrics_outlined, size: 17, color: p.textSecondary),
-                        label: Text('Текст', style: TextStyle(fontSize: 11, color: p.textSecondary)),
+                      Expanded(
+                        child: TextButton.icon(
+                          style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 4)),
+                          onPressed: () => _openLyricsOrQueue(context, 0),
+                          icon: Icon(Icons.lyrics_outlined, size: 16, color: p.textSecondary),
+                          label: Text('Текст', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: p.textSecondary)),
+                        ),
                       ),
-                      TextButton.icon(
-                        onPressed: () => _showEqSheet(context, audio),
-                        icon: Icon(Icons.equalizer, size: 17, color: p.textSecondary),
-                        label: Text('EQ', style: TextStyle(fontSize: 11, color: p.textSecondary)),
+                      Expanded(
+                        child: TextButton.icon(
+                          style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 4)),
+                          onPressed: () => _showEqSheet(context, audio),
+                          icon: Icon(Icons.equalizer, size: 16, color: p.textSecondary),
+                          label: Text('EQ', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: p.textSecondary)),
+                        ),
                       ),
-                      TextButton.icon(
-                        onPressed: () => _showSleepSheet(context, audio),
-                        icon: Icon(Icons.bedtime_outlined, size: 17, color: p.textSecondary),
-                        label: Text('Сон', style: TextStyle(fontSize: 11, color: p.textSecondary)),
+                      Expanded(
+                        child: TextButton.icon(
+                          style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 4)),
+                          onPressed: () => _showSleepSheet(context, audio),
+                          icon: Icon(Icons.bedtime_outlined, size: 16, color: p.textSecondary),
+                          label: Text('Сон', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: p.textSecondary)),
+                        ),
                       ),
-                      TextButton.icon(
-                        onPressed: () => _openLyricsOrQueue(context, 1),
-                        icon: Icon(Icons.queue_music, size: 17, color: p.textSecondary),
-                        label: Text('Очередь', style: TextStyle(fontSize: 11, color: p.textSecondary)),
+                      Expanded(
+                        child: TextButton.icon(
+                          style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 4)),
+                          onPressed: () => _openLyricsOrQueue(context, 1),
+                          icon: Icon(Icons.queue_music, size: 16, color: p.textSecondary),
+                          label: Text('Очередь', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: p.textSecondary)),
+                        ),
                       ),
                     ],
                   ),
                 ],
               ),
+            );
+                return isShort ? SingleChildScrollView(child: content) : content;
+              },
             );
           },
         ),
@@ -276,22 +300,74 @@ class _MobileLyricsQueueScreenState extends ConsumerState<MobileLyricsQueueScree
                     progressListenable: audio.progress,
                     onSeek: audio.seek,
                   )
-                : ValueListenableBuilder<List<SonaTrack>>(
-                    valueListenable: audio.queue,
-                    builder: (_, q, _) => ReorderableListView.builder(
-                      itemCount: q.length,
-                      onReorder: audio.reorderQueue,
-                      itemBuilder: (ctx, i) {
-                        final t = q[i];
-                        return ListTile(
-                          key: ValueKey('mq_${t.id}_$i'),
-                          onTap: () => audio.playTrack(t, queueIndex: i),
-                          leading: SonaArtwork(url: t.artworkUrl, size: 36, borderRadius: 4),
-                          title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-                          subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
-                        );
-                      },
-                    ),
+                : Column(
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                        child: Row(
+                          children: [
+                            TextButton.icon(
+                              onPressed: audio.clearQueue,
+                              icon: const Icon(Icons.clear_all, size: 16),
+                              label: const Text('Очистить', style: TextStyle(fontSize: 12)),
+                            ),
+                            const Spacer(),
+                            TextButton.icon(
+                              onPressed: () {
+                                ref
+                                    .read(sonaControllerProvider.notifier)
+                                    .saveQueueAsPlaylist(formatQueuePlaylistName(DateTime.now()));
+                              },
+                              icon: const Icon(Icons.playlist_add_check, size: 16),
+                              label: const Text('Сохранить', style: TextStyle(fontSize: 12)),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Divider(color: p.border, height: 1),
+                      Expanded(
+                        child: ValueListenableBuilder<SonaTrack?>(
+                          valueListenable: audio.currentTrack,
+                          builder: (_, curTrack, _) => ValueListenableBuilder<List<SonaTrack>>(
+                            valueListenable: audio.queue,
+                            builder: (_, q, _) {
+                              if (q.isEmpty) {
+                                return Center(
+                                  child: Text('Очередь пуста',
+                                      style: TextStyle(fontSize: 12, color: p.textSecondary)),
+                                );
+                              }
+                              return ReorderableListView.builder(
+                                itemCount: q.length,
+                                onReorder: audio.reorderQueue,
+                                itemBuilder: (ctx, i) {
+                                  final t = q[i];
+                                  final isCur = curTrack?.id == t.id;
+                                  return ListTile(
+                                    key: ValueKey('mq_${t.id}_$i'),
+                                    onTap: () => audio.playTrack(t, queueIndex: i),
+                                    leading: SonaArtwork(url: t.artworkUrl, size: 36, borderRadius: 4),
+                                    title: Text(
+                                      t.title,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontWeight: isCur ? FontWeight.w600 : FontWeight.w400,
+                                        color: isCur ? p.accent : p.textPrimary,
+                                      ),
+                                    ),
+                                    subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
+                                    trailing: isCur
+                                        ? Icon(Icons.equalizer, size: 16, color: p.accent)
+                                        : null,
+                                  );
+                                },
+                              );
+                            },
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
           ),
           Container(

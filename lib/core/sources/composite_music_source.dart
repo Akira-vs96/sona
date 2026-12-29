@@ -65,6 +65,13 @@ class CompositeMusicSource implements MusicSource {
           tracks: deduplicateAndRankTracks(sc.tracks, trimmed),
           playlists: sc.playlists,
         );
+      case SearchSourceFilter.audius:
+        final au = audius != null
+            ? await _safe(() => audius!.search(trimmed, limit: limit))
+            : const SearchResults();
+        return SearchResults(
+          tracks: deduplicateAndRankTracks(au.tracks, trimmed),
+        );
       case SearchSourceFilter.local:
         return const SearchResults();
       case SearchSourceFilter.all:
@@ -108,14 +115,26 @@ class CompositeMusicSource implements MusicSource {
   }
 
   @override
-  Future<ResolvedStream?> resolveStream(SonaTrack track, StreamingQuality quality) {
+  void invalidateStreamCache(SonaTrack track, {String? failedRoute}) {
+    if (audius?.supportsTrack(track) == true || soundCloud.supportsTrack(track)) {
+      return;
+    }
+    innerTube.invalidateStreamCache(track, failedRoute: failedRoute);
+  }
+
+  @override
+  Future<ResolvedStream?> resolveStream(
+    SonaTrack track,
+    StreamingQuality quality, {
+    Set<String> excludeRoutes = const {},
+  }) {
     if (audius?.supportsTrack(track) == true) {
       return audius!.resolveStream(track, quality);
     }
     if (soundCloud.supportsTrack(track)) {
       return soundCloud.resolveStream(track, quality);
     }
-    return innerTube.resolveStream(track, quality);
+    return innerTube.resolveStream(track, quality, excludeRoutes: excludeRoutes);
   }
 
   @override

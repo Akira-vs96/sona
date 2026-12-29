@@ -7,6 +7,15 @@ import 'package:sona/core/database/app_database.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:uuid/uuid.dart';
 
+class SyncUnauthorizedException implements Exception {
+  const SyncUnauthorizedException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
 class SyncState {
   const SyncState({
     this.isAuthenticated = false,
@@ -36,6 +45,7 @@ class SyncState {
     String? displayName,
     String? serverUrl,
     DateTime? lastSyncedAt,
+    bool clearLastSyncedAt = false,
     bool? isSyncing,
     String? error,
     String? currentDeviceId,
@@ -46,7 +56,7 @@ class SyncState {
       email: email ?? this.email,
       displayName: displayName ?? this.displayName,
       serverUrl: serverUrl ?? this.serverUrl,
-      lastSyncedAt: lastSyncedAt ?? this.lastSyncedAt,
+      lastSyncedAt: clearLastSyncedAt ? null : (lastSyncedAt ?? this.lastSyncedAt),
       isSyncing: isSyncing ?? this.isSyncing,
       error: error,
       currentDeviceId: currentDeviceId ?? this.currentDeviceId,
@@ -118,7 +128,7 @@ class SyncService {
     return id;
   }
 
-  static bool _isSyncableSettingKey(String key) {
+  static bool isSyncableSettingKey(String key) {
     if (key.startsWith('fallback_')) return false;
     if (key.startsWith('sona_jwt')) return false;
     if (key.startsWith('sync_')) return false;
@@ -126,6 +136,16 @@ class SyncService {
     if (key == 'audio_device') return false;
     if (key.startsWith('audio_queue_')) return false;
     if (key == 'audio_position_ms') return false;
+    if (key == 'audio_volume') return false;
+    if (key == 'remote_playback_state') return false;
+    return true;
+  }
+
+  /// Keys whose changes are discrete enough to trigger a debounced background sync.
+  /// Slider drags (EQ gains, preamp, volume) and progress ticks never trigger network requests.
+  static bool shouldTriggerAutoSyncForKey(String key) {
+    if (!isSyncableSettingKey(key)) return false;
+    if (key == 'audio_eq_gains' || key == 'audio_eq_preamp') return false;
     return true;
   }
 
@@ -147,10 +167,15 @@ class SyncService {
   Future<String?> refreshToken(String serverUrl) async {
     final token = await _readSecret(_kTokenKey);
     if (token == null || token.isEmpty) return null;
+    final deviceId = await getOrCreateDeviceId();
     final cleanUrl = serverUrl.trim().replaceAll(RegExp(r'/+$'), '');
     final resp = await _dio.post<Map<String, dynamic>>(
       '$cleanUrl/api/v1/auth/refresh',
-      options: Options(headers: {'Authorization': 'Bearer $token'}),
+      data: {'device_id': deviceId},
+      options: Options(headers: {
+        'Authorization': 'Bearer $token',
+        'X-Device-Id': deviceId,
+      }),
     );
     final newToken = resp.data?['token'] as String?;
     if (newToken != null && newToken.isNotEmpty) {
@@ -166,7 +191,7 @@ class SyncService {
   ) async {
     final initialToken = await _readSecret(_kTokenKey);
     if (initialToken == null || initialToken.isEmpty) {
-      throw StateError('Not authenticated');
+      throw const SyncUnauthorizedException('Сессия не найдена. Войдите снова.');
     }
     var activeToken = initialToken;
     if (_isJwtNearExpiry(activeToken)) {
@@ -174,6 +199,11 @@ class SyncService {
         final refreshed = await refreshToken(serverUrl);
         if (refreshed != null && refreshed.isNotEmpty) {
           activeToken = refreshed;
+        }
+      } on DioException catch (e) {
+        if (e.response?.statusCode == 401) {
+          await logout();
+          throw const SyncUnauthorizedException('Устройство было отозвано. Войдите снова.');
         }
       } catch (_) {}
     }
@@ -187,8 +217,14 @@ class SyncService {
           if (refreshed != null && refreshed.isNotEmpty) {
             return await action(refreshed);
           }
+        } on DioException catch (re) {
+          if (re.response?.statusCode == 401) {
+            await logout();
+            throw const SyncUnauthorizedException('Устройство было отозвано. Войдите снова.');
+          }
         } catch (_) {}
-        await _deleteSecret(_kTokenKey);
+        await logout();
+        throw const SyncUnauthorizedException('Устройство было отозвано. Войдите снова.');
       }
       rethrow;
     }
@@ -201,7 +237,7 @@ class SyncService {
     final email = await db.getSetting(_kEmailKey);
     final name = await db.getSetting(_kNameKey);
     final lastStr = await db.getSetting(_kLastSyncKey);
-    final lastSync = lastStr != null ? DateTime.tryParse(lastStr) : null;
+    final lastSync = (lastStr != null && lastStr.isNotEmpty) ? DateTime.tryParse(lastStr) : null;
     final deviceId = await getOrCreateDeviceId();
     return SyncState(
       isAuthenticated: token != null && token.isNotEmpty,
@@ -248,13 +284,15 @@ class SyncService {
     await _writeSecret(_kTokenKey, token);
     await db.setSetting(_kEmailKey, (user['email'] as String?) ?? email);
     await db.setSetting(_kNameKey, (user['display_name'] as String?) ?? email.split('@').first);
+    // Reset lastSyncedAt so the first syncDelta pulls the full remote library & settings.
+    await db.setSetting(_kLastSyncKey, '');
 
     return SyncState(
       isAuthenticated: token.isNotEmpty,
       email: user['email'] as String?,
       displayName: user['display_name'] as String?,
       serverUrl: cleanUrl,
-      lastSyncedAt: DateTime.now(),
+      lastSyncedAt: null,
       currentDeviceId: serverDeviceId,
       devices: _parseDevices(devicesRaw),
     );
@@ -262,6 +300,7 @@ class SyncService {
 
   Future<void> logout() async {
     await _deleteSecret(_kTokenKey);
+    await db.setSetting(_kLastSyncKey, '');
   }
 
   Future<List<ConnectedDevice>> revokeDevice(SyncState current, String deviceId) async {
@@ -296,7 +335,7 @@ class SyncService {
     ]);
 
     final syncSettings = allSettings
-        .where((s) => _isSyncableSettingKey(s['key'] as String))
+        .where((s) => isSyncableSettingKey(s['key'] as String))
         .toList(growable: false);
 
     final resp = await _withAuthRefresh(current.serverUrl, (activeToken) {
@@ -354,7 +393,7 @@ class SyncService {
       );
     }
 
-    // 3. Apply playlist tracks (including deleted_at tombstones)
+    // 3. Apply playlist tracks (including deleted_at tombstones and track metadata upsert)
     for (final pt in (data['playlist_tracks'] as List? ?? const []).whereType<Map<String, dynamic>>()) {
       final playlistId = pt['playlist_id'] as String?;
       final trackId = pt['track_id'] as String?;
@@ -365,12 +404,19 @@ class SyncService {
         playlistId: playlistId,
         trackId: trackId,
         position: (pt['position'] as num?)?.toInt() ?? 0,
+        title: (pt['title'] as String?) ?? '',
+        artist: (pt['artist'] as String?) ?? '',
+        album: (pt['album'] as String?) ?? '',
+        durationMs: (pt['duration_ms'] as num?)?.toInt() ?? 0,
+        artworkUrl: pt['artwork_url'] as String?,
+        sourceType: (pt['source_type'] as String?) ?? 'online',
+        format: (pt['format'] as String?) ?? 'OPUS',
         updatedAtMs: updatedAtMs,
         deletedAtMs: deletedAtMs,
       );
     }
 
-    // 4. Apply play history
+    // 4. Apply play history (including track metadata upsert)
     for (final h in (data['play_history'] as List? ?? const []).whereType<Map<String, dynamic>>()) {
       final id = h['id'] as String?;
       final trackId = h['track_id'] as String?;
@@ -383,6 +429,13 @@ class SyncService {
         trackId: trackId,
         playedAtMs: playedAtMs,
         positionMs: (h['position_ms'] as num?)?.toInt() ?? 0,
+        title: (h['title'] as String?) ?? '',
+        artist: (h['artist'] as String?) ?? '',
+        album: (h['album'] as String?) ?? '',
+        durationMs: (h['duration_ms'] as num?)?.toInt() ?? 0,
+        artworkUrl: h['artwork_url'] as String?,
+        sourceType: (h['source_type'] as String?) ?? 'online',
+        format: (h['format'] as String?) ?? 'OPUS',
         updatedAtMs: updatedAtMs,
         deletedAtMs: deletedAtMs,
       );
@@ -398,7 +451,7 @@ class SyncService {
     // 6. Apply settings (LWW)
     for (final s in (data['settings'] as List? ?? const []).whereType<Map<String, dynamic>>()) {
       final key = s['key'] as String?;
-      if (key == null || !_isSyncableSettingKey(key)) continue;
+      if (key == null || !isSyncableSettingKey(key)) continue;
       final value = (s['value'] ?? '').toString();
       final updatedAtMs = _parseIsoMs(s['updated_at']) ?? DateTime.now().millisecondsSinceEpoch;
       await db.applyRemoteSetting(key, value, updatedAtMs);

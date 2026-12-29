@@ -1,0 +1,15 @@
+ALTER TABLE playlist_tracks ADD COLUMN title TEXT NOT NULL DEFAULT '';
+ALTER TABLE playlist_tracks ADD COLUMN artist TEXT NOT NULL DEFAULT '';
+ALTER TABLE playlist_tracks ADD COLUMN album TEXT NOT NULL DEFAULT '';
+ALTER TABLE playlist_tracks ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE playlist_tracks ADD COLUMN artwork_url TEXT;
+ALTER TABLE playlist_tracks ADD COLUMN source_type TEXT NOT NULL DEFAULT 'online';
+ALTER TABLE playlist_tracks ADD COLUMN format TEXT NOT NULL DEFAULT 'OPUS';
+
+ALTER TABLE play_history ADD COLUMN title TEXT NOT NULL DEFAULT '';
+ALTER TABLE play_history ADD COLUMN artist TEXT NOT NULL DEFAULT '';
+ALTER TABLE play_history ADD COLUMN album TEXT NOT NULL DEFAULT '';
+ALTER TABLE play_history ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE play_history ADD COLUMN artwork_url TEXT;
+ALTER TABLE play_history ADD COLUMN source_type TEXT NOT NULL DEFAULT 'online';
+ALTER TABLE play_history ADD COLUMN format TEXT NOT NULL DEFAULT 'OPUS';

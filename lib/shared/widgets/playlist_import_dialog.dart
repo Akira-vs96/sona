@@ -5,6 +5,7 @@ import 'package:path/path.dart' as p;
 import 'package:sona/core/import/playlist_import_service.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
+import 'package:sona/features/mobile/mobile_screens.dart';
 import 'package:sona/shared/widgets/studio_badges.dart';
 
 /// Opens the playlist import modal as a studio Dialog on Desktop or full-screen route on Mobile.
@@ -81,7 +82,7 @@ class _PlaylistImportViewState extends ConsumerState<_PlaylistImportView>
   Future<void> _pickFile() async {
     final res = await FilePicker.platform.pickFiles(
       type: FileType.custom,
-      allowedExtensions: const ['m3u', 'm3u8', 'csv', 'txt'],
+      allowedExtensions: const ['m3u', 'm3u8', 'csv', 'json', 'txt'],
     );
     if (res == null || res.files.isEmpty) return;
     final file = res.files.first;
@@ -113,7 +114,7 @@ class _PlaylistImportViewState extends ConsumerState<_PlaylistImportView>
       return;
     }
     if (tabIdx == 1 && (_selectedFilePath == null || _selectedFilePath!.isEmpty)) {
-      setState(() => _error = 'Выберите файл .m3u, .m3u8, .csv или .txt');
+      setState(() => _error = 'Выберите файл .m3u, .m3u8, .csv, .json или .txt');
       return;
     }
     if (tabIdx == 2 && _textCtrl.text.trim().isEmpty) {
@@ -443,7 +444,7 @@ class _PlaylistImportViewState extends ConsumerState<_PlaylistImportView>
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  '.m3u, .m3u8, .csv (Spotify/Exportify, VK, Яндекс), .txt',
+                  '.m3u, .m3u8, .csv (Spotify/Exportify, VK, Яндекс), .json (бэкап Sona), .txt',
                   textAlign: TextAlign.center,
                   style: TextStyle(fontSize: 11, color: p.textSecondary),
                 ),
@@ -637,12 +638,22 @@ class _PlaylistImportViewState extends ConsumerState<_PlaylistImportView>
               if (_savedPlaylistId != null)
                 FilledButton(
                   style: FilledButton.styleFrom(backgroundColor: p.accent),
-                  onPressed: () {
-                    controller.openPlaylist(
-                      _savedPlaylistId!,
+                  onPressed: () async {
+                    final targetId = _savedPlaylistId!;
+                    await controller.openPlaylist(
+                      targetId,
                       navigateDesktopRoute: !widget.isFullScreen,
                     );
-                    Navigator.of(context).pop();
+                    if (!context.mounted) return;
+                    if (widget.isFullScreen) {
+                      await Navigator.of(context).pushReplacement(
+                        MaterialPageRoute<void>(
+                          builder: (_) => MobilePlaylistDetailScreen(playlistId: targetId),
+                        ),
+                      );
+                    } else {
+                      Navigator.of(context).pop();
+                    }
                   },
                   child: const Text('Открыть плейлист'),
                 )

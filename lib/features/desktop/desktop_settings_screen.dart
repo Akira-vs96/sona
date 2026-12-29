@@ -253,9 +253,16 @@ class _DesktopSettingsScreenState extends ConsumerState<DesktopSettingsScreen> {
                             valueListenable: audio.crossfadeSeconds,
                             builder: (_, cf, _) => Row(
                               children: [
-                                Text('Crossfade: ${cf.toStringAsFixed(0)} сек', style: TextStyle(fontSize: 12, color: p.textSecondary)),
+                                Text('Плавный переход (Fade): ${cf.toStringAsFixed(1)} сек',
+                                    style: TextStyle(fontSize: 12, color: p.textSecondary)),
                                 Expanded(
-                                  child: Slider(min: 0, max: 12, divisions: 12, value: cf, onChanged: audio.setCrossfade),
+                                  child: Slider(
+                                    min: 0,
+                                    max: 4,
+                                    divisions: 8,
+                                    value: cf.clamp(0.0, 4.0),
+                                    onChanged: audio.setCrossfade,
+                                  ),
                                 ),
                               ],
                             ),
@@ -342,6 +349,13 @@ class _DesktopSettingsScreenState extends ConsumerState<DesktopSettingsScreen> {
                         children: [
                           Text('Хранилище и интерфейс', style: Theme.of(context).textTheme.titleMedium),
                           const SizedBox(height: 10),
+                          SwitchListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            title: const Text('Автокэш прослушанных', style: TextStyle(fontSize: 13)),
+                            value: state.autoCachePlayed,
+                            onChanged: controller.setAutoCache,
+                          ),
                           Text('Путь к кэшу: ${state.cachePath.isEmpty ? 'Локальная директория' : state.cachePath}',
                               style: TextStyle(fontSize: 11, color: p.textSecondary)),
                           const SizedBox(height: 10),

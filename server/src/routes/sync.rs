@@ -7,8 +7,10 @@ use chrono::{DateTime, TimeZone, Utc};
 use serde_json::{json, Value};
 use sqlx::Row;
 
+use uuid::Uuid;
+
 use crate::{
-    auth::extract_bearer_user_id,
+    auth::extract_bearer_claims,
     models::{
         DeltaSyncRequest, DeltaSyncResponse, SyncFavorite, SyncPlayHistory, SyncPlaybackState,
         SyncPlaylist, SyncPlaylistTrack, SyncSetting,
@@ -16,6 +18,8 @@ use crate::{
     routes::auth::fetch_devices,
     AppState,
 };
+
+const DEVICE_HEARTBEAT_MIN_SECS: i64 = 600;
 
 fn err_response(status: StatusCode, msg: &str) -> (StatusCode, Json<Value>) {
     (status, Json(json!({ "error": msg })))
@@ -37,8 +41,15 @@ pub async fn delta_sync(
         err_response(StatusCode::INTERNAL_SERVER_ERROR, "Database initialization failed")
     })?;
 
-    let user_id = extract_bearer_user_id(&headers, &state.config.jwt_secret)
+    let claims = extract_bearer_claims(&headers, &state.config.jwt_secret)
         .map_err(|e| err_response(StatusCode::UNAUTHORIZED, &e))?;
+    let user_id = Uuid::parse_str(&claims.sub)
+        .map_err(|_| err_response(StatusCode::UNAUTHORIZED, "Invalid subject UUID"))?;
+    let device_id_opt = claims
+        .did
+        .as_deref()
+        .and_then(|s| Uuid::parse_str(s.trim()).ok())
+        .or(req.device_id);
 
     let since: DateTime<Utc> = req
         .since
@@ -49,28 +60,35 @@ pub async fn delta_sync(
         .await
         .map_err(|_| err_response(StatusCode::INTERNAL_SERVER_ERROR, "Transaction failed"))?;
 
-    // Update device heartbeat if provided
-    if let (Some(device_id), Some(platform)) = (req.device_id, req.platform.as_deref()) {
-        let name = req
-            .device_name
-            .clone()
-            .unwrap_or_else(|| format!("Sona {platform}"));
-        let _ = sqlx::query(
-            r#"
-            INSERT INTO devices (id, user_id, platform, device_name, last_seen_at)
-            VALUES ($1, $2, $3, $4, now())
-            ON CONFLICT (id) DO UPDATE SET
-                platform = EXCLUDED.platform,
-                device_name = EXCLUDED.device_name,
-                last_seen_at = now()
-            "#,
-        )
-        .bind(device_id)
-        .bind(user_id)
-        .bind(platform)
-        .bind(name)
-        .execute(&mut *tx)
-        .await;
+    // Verify device is not revoked and throttle last_seen_at writes (once per 10 min)
+    if let Some(device_id) = device_id_opt {
+        let dev_row = sqlx::query("SELECT last_seen_at FROM devices WHERE id = $1 AND user_id = $2")
+            .bind(device_id)
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| err_response(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+        let Some(row) = dev_row else {
+            return Err(err_response(StatusCode::UNAUTHORIZED, "Device revoked"));
+        };
+        let last_seen: DateTime<Utc> = row.get("last_seen_at");
+        if (Utc::now() - last_seen).num_seconds() >= DEVICE_HEARTBEAT_MIN_SECS {
+            if let Some(platform) = req.platform.as_deref() {
+                let name = req
+                    .device_name
+                    .clone()
+                    .unwrap_or_else(|| format!("Sona {platform}"));
+                let _ = sqlx::query(
+                    "UPDATE devices SET platform = $3, device_name = $4, last_seen_at = now() WHERE id = $1 AND user_id = $2",
+                )
+                .bind(device_id)
+                .bind(user_id)
+                .bind(platform)
+                .bind(name)
+                .execute(&mut *tx)
+                .await;
+            }
+        }
     }
 
     // Apply client favorites (last-write-wins by updated_at)
@@ -127,14 +145,25 @@ pub async fn delta_sync(
         .await;
     }
 
-    // Apply playlist tracks
+    // Apply playlist tracks (with track metadata)
     for pt in &req.playlist_tracks {
         let _ = sqlx::query(
             r#"
-            INSERT INTO playlist_tracks (playlist_id, track_id, user_id, position, updated_at, deleted_at)
-            VALUES ($1, $2, $3, $4, $5, $6)
+            INSERT INTO playlist_tracks (
+                playlist_id, track_id, user_id, position,
+                title, artist, album, duration_ms, artwork_url, source_type, format,
+                updated_at, deleted_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
             ON CONFLICT (user_id, playlist_id, track_id) DO UPDATE SET
                 position = EXCLUDED.position,
+                title = CASE WHEN EXCLUDED.title != '' THEN EXCLUDED.title ELSE playlist_tracks.title END,
+                artist = CASE WHEN EXCLUDED.artist != '' THEN EXCLUDED.artist ELSE playlist_tracks.artist END,
+                album = CASE WHEN EXCLUDED.album != '' THEN EXCLUDED.album ELSE playlist_tracks.album END,
+                duration_ms = CASE WHEN EXCLUDED.duration_ms > 0 THEN EXCLUDED.duration_ms ELSE playlist_tracks.duration_ms END,
+                artwork_url = COALESCE(EXCLUDED.artwork_url, playlist_tracks.artwork_url),
+                source_type = CASE WHEN EXCLUDED.source_type != '' THEN EXCLUDED.source_type ELSE playlist_tracks.source_type END,
+                format = CASE WHEN EXCLUDED.format != '' THEN EXCLUDED.format ELSE playlist_tracks.format END,
                 updated_at = EXCLUDED.updated_at,
                 deleted_at = EXCLUDED.deleted_at
             WHERE EXCLUDED.updated_at >= playlist_tracks.updated_at
@@ -144,21 +173,39 @@ pub async fn delta_sync(
         .bind(&pt.track_id)
         .bind(user_id)
         .bind(pt.position)
+        .bind(&pt.title)
+        .bind(&pt.artist)
+        .bind(&pt.album)
+        .bind(pt.duration_ms)
+        .bind(&pt.artwork_url)
+        .bind(&pt.source_type)
+        .bind(&pt.format)
         .bind(pt.updated_at)
         .bind(pt.deleted_at)
         .execute(&mut *tx)
         .await;
     }
 
-    // Apply play history
+    // Apply play history (with track metadata)
     for h in &req.play_history {
         let _ = sqlx::query(
             r#"
-            INSERT INTO play_history (id, user_id, track_id, played_at, position_ms, updated_at, deleted_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            INSERT INTO play_history (
+                id, user_id, track_id, played_at, position_ms,
+                title, artist, album, duration_ms, artwork_url, source_type, format,
+                updated_at, deleted_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
             ON CONFLICT (user_id, id) DO UPDATE SET
                 played_at = EXCLUDED.played_at,
                 position_ms = EXCLUDED.position_ms,
+                title = CASE WHEN EXCLUDED.title != '' THEN EXCLUDED.title ELSE play_history.title END,
+                artist = CASE WHEN EXCLUDED.artist != '' THEN EXCLUDED.artist ELSE play_history.artist END,
+                album = CASE WHEN EXCLUDED.album != '' THEN EXCLUDED.album ELSE play_history.album END,
+                duration_ms = CASE WHEN EXCLUDED.duration_ms > 0 THEN EXCLUDED.duration_ms ELSE play_history.duration_ms END,
+                artwork_url = COALESCE(EXCLUDED.artwork_url, play_history.artwork_url),
+                source_type = CASE WHEN EXCLUDED.source_type != '' THEN EXCLUDED.source_type ELSE play_history.source_type END,
+                format = CASE WHEN EXCLUDED.format != '' THEN EXCLUDED.format ELSE play_history.format END,
                 updated_at = EXCLUDED.updated_at,
                 deleted_at = EXCLUDED.deleted_at
             WHERE EXCLUDED.updated_at >= play_history.updated_at
@@ -169,6 +216,13 @@ pub async fn delta_sync(
         .bind(&h.track_id)
         .bind(h.played_at)
         .bind(h.position_ms)
+        .bind(&h.title)
+        .bind(&h.artist)
+        .bind(&h.album)
+        .bind(h.duration_ms)
+        .bind(&h.artwork_url)
+        .bind(&h.source_type)
+        .bind(&h.format)
         .bind(h.updated_at)
         .bind(h.deleted_at)
         .execute(&mut *tx)
@@ -263,7 +317,7 @@ pub async fn delta_sync(
     .collect();
 
     let playlist_tracks = sqlx::query(
-        "SELECT playlist_id, track_id, position, updated_at, deleted_at FROM playlist_tracks WHERE user_id = $1 AND updated_at > $2",
+        "SELECT playlist_id, track_id, position, title, artist, album, duration_ms, artwork_url, source_type, format, updated_at, deleted_at FROM playlist_tracks WHERE user_id = $1 AND updated_at > $2",
     )
     .bind(user_id)
     .bind(since)
@@ -275,13 +329,20 @@ pub async fn delta_sync(
         playlist_id: r.get("playlist_id"),
         track_id: r.get("track_id"),
         position: r.get("position"),
+        title: r.get("title"),
+        artist: r.get("artist"),
+        album: r.get("album"),
+        duration_ms: r.get("duration_ms"),
+        artwork_url: r.get("artwork_url"),
+        source_type: r.get("source_type"),
+        format: r.get("format"),
         updated_at: r.get("updated_at"),
         deleted_at: r.get("deleted_at"),
     })
     .collect();
 
     let play_history = sqlx::query(
-        "SELECT id, track_id, played_at, position_ms, updated_at, deleted_at FROM play_history WHERE user_id = $1 AND updated_at > $2 ORDER BY played_at DESC LIMIT 200",
+        "SELECT id, track_id, played_at, position_ms, title, artist, album, duration_ms, artwork_url, source_type, format, updated_at, deleted_at FROM play_history WHERE user_id = $1 AND updated_at > $2 ORDER BY played_at DESC LIMIT 200",
     )
     .bind(user_id)
     .bind(since)
@@ -294,6 +355,13 @@ pub async fn delta_sync(
         track_id: r.get("track_id"),
         played_at: r.get("played_at"),
         position_ms: r.get("position_ms"),
+        title: r.get("title"),
+        artist: r.get("artist"),
+        album: r.get("album"),
+        duration_ms: r.get("duration_ms"),
+        artwork_url: r.get("artwork_url"),
+        source_type: r.get("source_type"),
+        format: r.get("format"),
         updated_at: r.get("updated_at"),
         deleted_at: r.get("deleted_at"),
     })

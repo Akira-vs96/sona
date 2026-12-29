@@ -28,7 +28,13 @@ class _FakeMusicSource implements MusicSource {
   Future<String?> resolveStreamUrl(SonaTrack track, StreamingQuality quality) async =>
       'https://example.com/${track.id}.opus';
   @override
-  Future<ResolvedStream?> resolveStream(SonaTrack track, StreamingQuality quality) async =>
+  void invalidateStreamCache(SonaTrack track, {String? failedRoute}) {}
+  @override
+  Future<ResolvedStream?> resolveStream(
+    SonaTrack track,
+    StreamingQuality quality, {
+    Set<String> excludeRoutes = const {},
+  }) async =>
       ResolvedStream(url: 'https://example.com/${track.id}.opus', codec: 'OPUS', bitrateKbps: 160);
   @override
   Future<SearchResults> search(String query, {int limit = 20}) async => const SearchResults();

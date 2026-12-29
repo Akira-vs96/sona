@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
+import 'package:sona/core/utils/ru_plurals.dart';
 import 'package:sona/features/mobile/mobile_screens.dart';
 
 enum _TrackMenuAction {
@@ -76,7 +77,7 @@ Future<void> showAddToPlaylistDialog(
                           contentPadding: const EdgeInsets.symmetric(horizontal: 6),
                           leading: Icon(Icons.queue_music, size: 18, color: p.accent),
                           title: Text(pl.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-                          subtitle: Text('${pl.trackCount} треков',
+                          subtitle: Text(formatTrackCountRu(pl.trackCount),
                               style: TextStyle(fontSize: 11, color: p.textSecondary)),
                           onTap: () async {
                             await controller.addTracksToPlaylist(pl.id, tracks);

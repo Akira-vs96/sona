@@ -16,6 +16,7 @@ import 'package:sona/core/audio/windows_smtc_service.dart';
 import 'package:sona/core/database/app_database.dart';
 import 'package:sona/core/import/playlist_import_service.dart';
 import 'package:sona/core/models/sona_models.dart';
+import 'package:sona/core/platform/android_permissions.dart';
 import 'package:sona/core/rust/sona_rust_bridge.dart';
 import 'package:sona/core/sources/artwork_cache.dart';
 import 'package:sona/core/sources/audius_music_source.dart';
@@ -26,9 +27,11 @@ import 'package:sona/core/sources/lrclib_lyrics_service.dart';
 import 'package:sona/core/sources/music_source.dart';
 import 'package:sona/core/sources/soundcloud_music_source.dart';
 import 'package:sona/core/sync/sync_service.dart';
+import 'package:sona/core/theme/window_theme_bridge.dart';
+import 'package:sona/core/utils/ru_plurals.dart';
 import 'package:uuid/uuid.dart';
 
-enum DesktopRoute { home, search, library, offline, folders, settings, nowPlaying, playlist, album }
+enum DesktopRoute { home, search, library, favorites, settings, nowPlaying, playlist, album }
 
 enum MobileTab { home, search, library, settings }
 
@@ -57,6 +60,7 @@ class SonaAppState {
     this.cachePath = '',
     this.minimizeToTray = true,
     this.tracks = const [],
+    this.totalTrackCount = 0,
     this.recentlyPlayed = const [],
     this.playlists = const [],
     this.localFolders = const [],
@@ -73,8 +77,11 @@ class SonaAppState {
     this.desktopRoute = DesktopRoute.home,
     this.navHistory = const [DesktopRoute.home],
     this.navIndex = 0,
+    this.nowPlayingQueueExpanded = true,
+    this.nowPlayingLyricsFocusSeq = 0,
     this.mobileTab = MobileTab.home,
     this.sync = const SyncState(),
+    this.remotePlaybackOffer,
     this.lyrics = const LyricsResult(),
     this.isLoadingLyrics = false,
     this.statusMessage,
@@ -90,6 +97,7 @@ class SonaAppState {
   final String cachePath;
   final bool minimizeToTray;
   final List<SonaTrack> tracks;
+  final int totalTrackCount;
   final List<SonaTrack> recentlyPlayed;
   final List<SonaPlaylist> playlists;
   final List<LocalFolderInfo> localFolders;
@@ -106,8 +114,11 @@ class SonaAppState {
   final DesktopRoute desktopRoute;
   final List<DesktopRoute> navHistory;
   final int navIndex;
+  final bool nowPlayingQueueExpanded;
+  final int nowPlayingLyricsFocusSeq;
   final MobileTab mobileTab;
   final SyncState sync;
+  final RemotePlaybackOffer? remotePlaybackOffer;
   final LyricsResult lyrics;
   final bool isLoadingLyrics;
   final String? statusMessage;
@@ -121,6 +132,11 @@ class SonaAppState {
 
   List<SonaTrack> get downloadedTracks =>
       tracks.where((t) => t.isOfflineAvailable).toList(growable: false);
+
+  List<SonaTrack> get favoriteTracks =>
+      tracks.where((t) => t.isFavorite).toList(growable: false);
+
+  bool get hasMoreTracks => tracks.length < totalTrackCount;
 
   SonaPlaylist? get selectedPlaylist {
     final id = selectedPlaylistId;
@@ -146,6 +162,7 @@ class SonaAppState {
     String? cachePath,
     bool? minimizeToTray,
     List<SonaTrack>? tracks,
+    int? totalTrackCount,
     List<SonaTrack>? recentlyPlayed,
     List<SonaPlaylist>? playlists,
     List<LocalFolderInfo>? localFolders,
@@ -163,8 +180,12 @@ class SonaAppState {
     DesktopRoute? desktopRoute,
     List<DesktopRoute>? navHistory,
     int? navIndex,
+    bool? nowPlayingQueueExpanded,
+    int? nowPlayingLyricsFocusSeq,
     MobileTab? mobileTab,
     SyncState? sync,
+    RemotePlaybackOffer? remotePlaybackOffer,
+    bool clearRemotePlaybackOffer = false,
     LyricsResult? lyrics,
     bool? isLoadingLyrics,
     String? statusMessage,
@@ -181,6 +202,7 @@ class SonaAppState {
       cachePath: cachePath ?? this.cachePath,
       minimizeToTray: minimizeToTray ?? this.minimizeToTray,
       tracks: tracks ?? this.tracks,
+      totalTrackCount: totalTrackCount ?? this.totalTrackCount,
       recentlyPlayed: recentlyPlayed ?? this.recentlyPlayed,
       playlists: playlists ?? this.playlists,
       localFolders: localFolders ?? this.localFolders,
@@ -197,8 +219,13 @@ class SonaAppState {
       desktopRoute: desktopRoute ?? this.desktopRoute,
       navHistory: navHistory ?? this.navHistory,
       navIndex: navIndex ?? this.navIndex,
+      nowPlayingQueueExpanded: nowPlayingQueueExpanded ?? this.nowPlayingQueueExpanded,
+      nowPlayingLyricsFocusSeq: nowPlayingLyricsFocusSeq ?? this.nowPlayingLyricsFocusSeq,
       mobileTab: mobileTab ?? this.mobileTab,
       sync: sync ?? this.sync,
+      remotePlaybackOffer: clearRemotePlaybackOffer
+          ? null
+          : (remotePlaybackOffer ?? this.remotePlaybackOffer),
       lyrics: lyrics ?? this.lyrics,
       isLoadingLyrics: isLoadingLyrics ?? this.isLoadingLyrics,
       statusMessage: statusMessage ?? this.statusMessage,
@@ -323,14 +350,150 @@ final sonaControllerProvider = StateNotifierProvider<SonaController, SonaAppStat
 class SonaController extends StateNotifier<SonaAppState> {
   SonaController(this.services) : super(const SonaAppState()) {
     services.audio.onTrackStarted = _handleTrackStarted;
+    services.audio.onPlaybackPaused = _handlePlaybackPaused;
     services.audio.onPlaybackError = (msg) => showToast(msg, isError: true);
     services.audio.onTrackMetadataResolved = (t) => unawaited(services.db.upsertTrack(t));
+    services.audio.onSettingsPersisted = (batch) {
+      if (batch.keys.any(SyncService.shouldTriggerAutoSyncForKey)) {
+        _scheduleAutoSync();
+      }
+    };
     unawaited(initialize());
   }
 
   final SonaServices services;
   String? _lastLyricsTrackId;
   int _toastSeq = 0;
+  Timer? _autoSyncTimer;
+  bool _isSyncRunning = false;
+  bool _syncPending = false;
+  bool _playbackStateDirty = false;
+  DateTime? _lastPlaybackStatePushedAt;
+  String? _dismissedRemoteOfferKey;
+
+  static const Duration _autoSyncDebounce = Duration(seconds: 15);
+  static const Duration _playbackStateMinInterval = Duration(seconds: 60);
+
+  @override
+  void dispose() {
+    _autoSyncTimer?.cancel();
+    _autoSyncTimer = null;
+    super.dispose();
+  }
+
+  /// Free-tier D1 write conservation: batch all discrete changes into one
+  /// `/api/v1/sync/delta` call after 15 seconds of quiet time.
+  void _scheduleAutoSync() {
+    if (state.offlineMode || !state.sync.isAuthenticated) return;
+    _autoSyncTimer?.cancel();
+    _autoSyncTimer = Timer(_autoSyncDebounce, () {
+      _autoSyncTimer = null;
+      unawaited(syncNow(silent: true));
+    });
+  }
+
+  void _handlePlaybackPaused() {
+    _playbackStateDirty = true;
+    final last = _lastPlaybackStatePushedAt;
+    if (last == null || DateTime.now().difference(last) >= _playbackStateMinInterval) {
+      _scheduleAutoSync();
+    }
+  }
+
+  Future<void> flushPlaybackStateOnExit() async {
+    _playbackStateDirty = true;
+    if (state.offlineMode || !state.sync.isAuthenticated) return;
+    await syncNow(silent: true, forcePlaybackState: true);
+  }
+
+  RemotePlaybackOffer? _parseRemotePlaybackOffer(
+    Map<String, String> settings,
+    String? currentDeviceId,
+  ) {
+    final raw = settings['remote_playback_state'];
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, dynamic>) return null;
+      final trackId = decoded['track_id'] as String?;
+      if (trackId == null || trackId.isEmpty) return null;
+      final updatedAt = DateTime.tryParse(decoded['updated_at'] as String? ?? '');
+      if (updatedAt == null) return null;
+      final posMs = (decoded['position_ms'] as num?)?.toInt() ?? 0;
+
+      String deviceId = '';
+      String deviceName = 'Другое устройство';
+      SonaTrack? remoteTrack;
+      final qRaw = decoded['queue_json'];
+      if (qRaw is String && qRaw.isNotEmpty) {
+        try {
+          final qDecoded = jsonDecode(qRaw);
+          if (qDecoded is Map<String, dynamic>) {
+            deviceId = (qDecoded['device_id'] as String?) ?? '';
+            final name = (qDecoded['device_name'] as String?) ?? '';
+            if (name.isNotEmpty) deviceName = name;
+            final tMap = qDecoded['track'];
+            if (tMap is Map<String, dynamic>) {
+              final srcStr = (tMap['source_type'] as String?) ?? 'online';
+              remoteTrack = SonaTrack(
+                id: (tMap['id'] as String?) ?? trackId,
+                sourceType: srcStr == 'local' ? TrackSourceType.local : TrackSourceType.online,
+                title: (tMap['title'] as String?) ?? 'Track',
+                artist: (tMap['artist'] as String?) ?? 'Unknown Artist',
+                album: (tMap['album'] as String?) ?? 'Album',
+                durationMs: (tMap['duration_ms'] as num?)?.toInt() ?? 0,
+                format: (tMap['format'] as String?) ?? 'OPUS',
+                artworkUrl: tMap['artwork_url'] as String?,
+              );
+            }
+          }
+        } catch (_) {}
+      }
+
+      if (currentDeviceId != null && currentDeviceId.isNotEmpty && deviceId == currentDeviceId) {
+        return null;
+      }
+
+      final localInteraction = services.audio.lastPlaybackInteractionAt;
+      if (localInteraction != null && !updatedAt.isAfter(localInteraction)) {
+        return null;
+      }
+
+      remoteTrack ??= state.tracks.where((t) => t.id == trackId).firstOrNull;
+      if (remoteTrack == null) return null;
+
+      final offer = RemotePlaybackOffer(
+        track: remoteTrack,
+        positionMs: posMs,
+        deviceName: deviceName,
+        deviceId: deviceId,
+        updatedAt: updatedAt,
+      );
+      if (_dismissedRemoteOfferKey == offer.offerKey) return null;
+      return offer;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> resumeFromRemoteDevice() async {
+    final offer = state.remotePlaybackOffer;
+    if (offer == null) return;
+    _dismissedRemoteOfferKey = offer.offerKey;
+    state = state.copyWith(clearRemotePlaybackOffer: true);
+    await services.audio.playTrack(
+      offer.track,
+      initialPosition: Duration(milliseconds: offer.positionMs),
+    );
+  }
+
+  void dismissRemotePlaybackOffer() {
+    final offer = state.remotePlaybackOffer;
+    if (offer != null) {
+      _dismissedRemoteOfferKey = offer.offerKey;
+    }
+    state = state.copyWith(clearRemotePlaybackOffer: true);
+  }
 
   void showToast(String message, {bool isError = false, bool isSuccess = false}) {
     final nextId = ++_toastSeq;
@@ -352,6 +515,7 @@ class SonaController extends StateNotifier<SonaAppState> {
   Future<void> initialize() async {
     // 1. Instant local SQLite hydration for fast cold start
     final tracks = await services.db.getAllTracks();
+    final totalTrackCount = await services.db.getTotalTrackCount();
     final recent = await services.db.getRecentlyPlayed();
     final playlists = await services.db.getPlaylists();
     final folders = await services.db.getLocalFolders();
@@ -370,6 +534,7 @@ class SonaController extends StateNotifier<SonaAppState> {
     final limitGb = double.tryParse(settings['cache_limit_gb'] ?? '4.0') ?? 4.0;
     services.tray?.minimizeToTrayOnClose = minToTray;
     services.audio.restoreFromSettings(settings, tracks);
+    unawaited(WindowThemeBridge.applyThemeMode(themeMode));
 
     String cachePath = '';
     try {
@@ -386,20 +551,24 @@ class SonaController extends StateNotifier<SonaAppState> {
       cachedBytes: cachedBytes,
       cachePath: cachePath,
       tracks: tracks,
+      totalTrackCount: totalTrackCount,
       recentlyPlayed: recent,
       playlists: playlists,
       localFolders: folders,
       sync: syncState,
+      remotePlaybackOffer: _parseRemotePlaybackOffer(settings, syncState.currentDeviceId),
     );
 
     // 2. Non-blocking background sync after first frame if authenticated & online
     if (!offlineMode && syncState.isAuthenticated) {
-      unawaited(syncNow());
+      unawaited(syncNow(silent: true));
     }
   }
 
   Future<void> refreshLibrary() async {
-    final tracks = await services.db.getAllTracks();
+    final limit = state.tracks.length > 2000 ? state.tracks.length : 2000;
+    final tracks = await services.db.getAllTracks(limit: limit);
+    final totalTrackCount = await services.db.getTotalTrackCount();
     final recent = await services.db.getRecentlyPlayed();
     final playlists = await services.db.getPlaylists();
     final folders = await services.db.getLocalFolders();
@@ -412,6 +581,7 @@ class SonaController extends StateNotifier<SonaAppState> {
     }
     state = state.copyWith(
       tracks: tracks,
+      totalTrackCount: totalTrackCount,
       recentlyPlayed: recent,
       playlists: playlists,
       localFolders: folders,
@@ -420,12 +590,28 @@ class SonaController extends StateNotifier<SonaAppState> {
     );
   }
 
+  Future<void> loadMoreTracks() async {
+    if (!state.hasMoreTracks) return;
+    final more = await services.db.getAllTracks(limit: 2000, offset: state.tracks.length);
+    if (more.isEmpty) return;
+    final seen = state.tracks.map((t) => t.id).toSet();
+    final appended = more.where((t) => seen.add(t.id)).toList(growable: false);
+    if (appended.isEmpty) return;
+    state = state.copyWith(tracks: [...state.tracks, ...appended]);
+  }
+
   void _handleTrackStarted() {
     final track = services.audio.currentTrack.value;
     if (track == null) return;
     unawaited(services.db.upsertTrack(track));
     unawaited(services.db.recordPlay(track.id));
     unawaited(loadLyricsFor(track));
+
+    _playbackStateDirty = true;
+    final lastPs = _lastPlaybackStatePushedAt;
+    if (lastPs == null || DateTime.now().difference(lastPs) >= _playbackStateMinInterval) {
+      _scheduleAutoSync();
+    }
 
     // Compute real waveform in background once per track if missing cached peaks
     if (track.waveform.isEmpty && track.playableLocalUri != null) {
@@ -459,6 +645,7 @@ class SonaController extends StateNotifier<SonaAppState> {
     }
     _patchSearchTrack(track.id, (t) => t.copyWith(isFavorite: nextFav));
     await refreshLibrary();
+    _scheduleAutoSync();
   }
 
   void _patchSearchTrack(String trackId, SonaTrack Function(SonaTrack) patch) {
@@ -522,9 +709,11 @@ class SonaController extends StateNotifier<SonaAppState> {
     await services.db.clearCachedTrack(track.id);
     if (services.audio.currentTrack.value?.id == track.id) {
       services.audio.currentTrack.value = services.audio.currentTrack.value!.copyWith(
+        clearCachedPath: true,
         isDownloaded: false,
       );
     }
+    _patchSearchTrack(track.id, (t) => t.copyWith(clearCachedPath: true, isDownloaded: false));
     await refreshLibrary();
     showToast('Удалено из кэша: ${track.title}');
   }
@@ -555,6 +744,13 @@ class SonaController extends StateNotifier<SonaAppState> {
 
   Future<void> addLocalFolder(String folderPath) async {
     if (folderPath.trim().isEmpty) return;
+    if (Platform.isAndroid) {
+      final granted = await AndroidPermissions.requestAudioPermission();
+      if (!granted) {
+        showToast('Нет разрешения на доступ к аудиофайлам', isError: true);
+        return;
+      }
+    }
     String? coverCache;
     try {
       final base = await getApplicationSupportDirectory();
@@ -563,6 +759,12 @@ class SonaController extends StateNotifier<SonaAppState> {
 
     final scanned = await SonaRustBridge.scanDirectory(folderPath, coverCacheDir: coverCache);
     await services.db.upsertTracksBatch(scanned);
+    final existingPaths = scanned
+        .map((t) => t.localPath)
+        .whereType<String>()
+        .where((s) => s.isNotEmpty)
+        .toSet();
+    await services.db.pruneMissingLocalTracksInFolder(folderPath, existingPaths);
     await services.db.upsertLocalFolder(folderPath, scanned.length);
     await refreshLibrary();
     showToast('Просканировано треков: ${scanned.length}', isSuccess: true);
@@ -586,7 +788,7 @@ class SonaController extends StateNotifier<SonaAppState> {
             .map((pl) => SonaRemotePlaylist(
                   id: pl.id,
                   title: pl.name,
-                  subtitle: '${pl.trackCount} треков • Локальный плейлист',
+                  subtitle: '${formatTrackCountRu(pl.trackCount)} • Локальный плейлист',
                   isLocal: true,
                 ))
             .toList(growable: false);
@@ -696,23 +898,64 @@ class SonaController extends StateNotifier<SonaAppState> {
   Future<void> setAutoCache(bool enabled) async {
     await services.db.setSetting('auto_cache', enabled ? '1' : '0');
     state = state.copyWith(autoCachePlayed: enabled);
+    _scheduleAutoSync();
   }
 
   Future<void> setCacheLimitGb(double gb) async {
     final clamped = gb.clamp(0.5, 64.0);
     await services.db.setSetting('cache_limit_gb', clamped.toStringAsFixed(1));
     state = state.copyWith(cacheLimitGb: clamped);
+    _scheduleAutoSync();
   }
 
   Future<void> setMinimizeToTray(bool enabled) async {
     await services.db.setSetting('minimize_to_tray', enabled ? '1' : '0');
     services.tray?.minimizeToTrayOnClose = enabled;
     state = state.copyWith(minimizeToTray: enabled);
+    _scheduleAutoSync();
   }
 
   Future<void> setThemeMode(SonaThemeMode mode) async {
     await services.db.setSetting('theme_mode', mode.name);
+    unawaited(WindowThemeBridge.applyThemeMode(mode));
     state = state.copyWith(themeMode: mode);
+    _scheduleAutoSync();
+  }
+
+  void clearSearch() {
+    state = state.copyWith(
+      searchQuery: '',
+      isSearching: false,
+      searchResults: const SearchResults(),
+    );
+  }
+
+  Future<void> downloadTracks(List<SonaTrack> tracks) async {
+    final toDownload = tracks.where((t) => !t.isOfflineAvailable).toList();
+    if (toDownload.isEmpty) {
+      showToast('Все треки уже доступны оффлайн', isSuccess: true);
+      return;
+    }
+    showToast('Скачивание (${toDownload.length})...');
+    var done = 0;
+    for (final t in toDownload) {
+      await downloadTrack(t, showFeedback: false);
+      done++;
+    }
+    showToast('Скачано: $done', isSuccess: true);
+  }
+
+  void openNowPlaying({bool? expandQueue, bool focusLyrics = false}) {
+    final nextSeq = focusLyrics ? state.nowPlayingLyricsFocusSeq + 1 : state.nowPlayingLyricsFocusSeq;
+    state = state.copyWith(
+      nowPlayingQueueExpanded: expandQueue ?? state.nowPlayingQueueExpanded,
+      nowPlayingLyricsFocusSeq: nextSeq,
+    );
+    navigateDesktop(DesktopRoute.nowPlaying);
+  }
+
+  void setNowPlayingQueueExpanded(bool expanded) {
+    state = state.copyWith(nowPlayingQueueExpanded: expanded);
   }
 
   Future<String?> createPlaylist(String name, {List<SonaTrack> tracks = const []}) async {
@@ -726,6 +969,7 @@ class SonaController extends StateNotifier<SonaAppState> {
     }
     await refreshLibrary();
     showToast('Плейлист «$trimmed» создан', isSuccess: true);
+    _scheduleAutoSync();
     return id;
   }
 
@@ -746,6 +990,7 @@ class SonaController extends StateNotifier<SonaAppState> {
     await services.db.renamePlaylist(playlistId, trimmed);
     await refreshLibrary();
     showToast('Плейлист переименован', isSuccess: true);
+    _scheduleAutoSync();
   }
 
   Future<void> deletePlaylist(String playlistId) async {
@@ -762,6 +1007,7 @@ class SonaController extends StateNotifier<SonaAppState> {
       }
     }
     showToast('Плейлист удалён');
+    _scheduleAutoSync();
   }
 
   Future<void> addTracksToPlaylist(String playlistId, List<SonaTrack> tracks) async {
@@ -779,12 +1025,14 @@ class SonaController extends StateNotifier<SonaAppState> {
           : 'Добавлено в плейлист: ${tracks.length}',
       isSuccess: true,
     );
+    _scheduleAutoSync();
   }
 
   Future<void> removeTrackFromPlaylist(String playlistId, String trackId) async {
     await services.db.removeTrackFromPlaylist(playlistId, trackId);
     await refreshLibrary();
     showToast('Трек удалён из плейлиста');
+    _scheduleAutoSync();
   }
 
   Future<void> downloadPlaylist(String playlistId) async {
@@ -794,13 +1042,13 @@ class SonaController extends StateNotifier<SonaAppState> {
       showToast('Все треки плейлиста уже доступны оффлайн', isSuccess: true);
       return;
     }
-    showToast('Скачивание плейлиста (${toDownload.length} треков)...');
+    showToast('Скачивание плейлиста (${formatTrackCountRu(toDownload.length)})...');
     var done = 0;
     for (final t in toDownload) {
       await downloadTrack(t, showFeedback: false);
       done++;
     }
-    showToast('Плейлист скачан ($done треков)', isSuccess: true);
+    showToast('Плейлист скачан (${formatTrackCountRu(done)})', isSuccess: true);
   }
 
   Future<void> openAlbum(SonaAlbum album, {bool navigateDesktopRoute = true}) async {
@@ -880,7 +1128,7 @@ class SonaController extends StateNotifier<SonaAppState> {
       showToast('Все треки альбома уже доступны оффлайн', isSuccess: true);
       return;
     }
-    showToast('Загрузка альбома «${album.title}» (${toDownload.length} треков)...');
+    showToast('Загрузка альбома «${album.title}» (${formatTrackCountRu(toDownload.length)})...');
     for (final t in toDownload) {
       await downloadTrack(t, showFeedback: false);
     }
@@ -901,11 +1149,11 @@ class SonaController extends StateNotifier<SonaAppState> {
     );
     if (album.tracks.isEmpty && !album.id.startsWith('MPREb_')) {
       final fallback = matchingFromSearch.isNotEmpty ? matchingFromSearch : [track];
-      showToast('Загрузка альбома «${album.title}» (${fallback.length} треков)...');
+      showToast('Загрузка альбома «${album.title}» (${formatTrackCountRu(fallback.length)})...');
       for (final t in fallback) {
         await downloadTrack(t, showFeedback: false);
       }
-      showToast('Готово: ${fallback.length} треков скачано', isSuccess: true);
+      showToast('Готово: скачано ${formatTrackCountRu(fallback.length)}', isSuccess: true);
       return;
     }
     await downloadAlbum(album);
@@ -1090,42 +1338,120 @@ class SonaController extends StateNotifier<SonaAppState> {
   }
 
   Future<void> logout() async {
+    _autoSyncTimer?.cancel();
+    _autoSyncTimer = null;
     await services.sync.logout();
-    state = state.copyWith(sync: SyncState(serverUrl: state.sync.serverUrl));
+    state = state.copyWith(
+      sync: SyncState(serverUrl: state.sync.serverUrl),
+      clearRemotePlaybackOffer: true,
+    );
     showToast('Вы вышли из аккаунта');
   }
 
-  Future<void> syncNow() async {
+  Future<void> syncNow({bool silent = false, bool forcePlaybackState = false}) async {
     if (state.offlineMode || !state.sync.isAuthenticated) return;
+    if (_isSyncRunning) {
+      _syncPending = true;
+      return;
+    }
+    _isSyncRunning = true;
     state = state.copyWith(sync: state.sync.copyWith(isSyncing: true, error: null));
     try {
       final curTrack = services.audio.currentTrack.value;
-      final localPs = {
-        'track_id': curTrack?.id,
-        'position_ms': services.audio.progress.value.position.inMilliseconds,
-        'queue_json': jsonEncode(services.audio.queue.value.map((t) => t.id).toList(growable: false)),
-        'updated_at': DateTime.now().toUtc().toIso8601String(),
-      };
+      final lastInteraction = services.audio.lastPlaybackInteractionAt;
+      final now = DateTime.now();
+      final canSendPs = curTrack != null &&
+          lastInteraction != null &&
+          (forcePlaybackState ||
+              (_playbackStateDirty &&
+                  (_lastPlaybackStatePushedAt == null ||
+                      now.difference(_lastPlaybackStatePushedAt!) >= _playbackStateMinInterval)));
+
+      Map<String, dynamic>? localPs;
+      if (canSendPs) {
+        final platformLabel = Platform.isWindows
+            ? 'Windows'
+            : Platform.isLinux
+                ? 'Linux'
+                : Platform.isAndroid
+                    ? 'Android'
+                    : Platform.isIOS
+                        ? 'iOS'
+                        : 'Desktop';
+        localPs = {
+          'track_id': curTrack.id,
+          'position_ms': services.audio.progress.value.position.inMilliseconds,
+          'queue_json': jsonEncode({
+            'device_id': state.sync.currentDeviceId ?? '',
+            'device_name': 'Sona $platformLabel',
+            'track': {
+              'id': curTrack.id,
+              'source_type': curTrack.sourceType.name,
+              'title': curTrack.title,
+              'artist': curTrack.artist,
+              'album': curTrack.album,
+              'duration_ms': curTrack.durationMs,
+              'format': curTrack.format,
+              if (curTrack.artworkUrl != null) 'artwork_url': curTrack.artworkUrl,
+            },
+            'queue_ids': services.audio.queue.value.map((t) => t.id).take(50).toList(growable: false),
+          }),
+          'updated_at': lastInteraction.toUtc().toIso8601String(),
+        };
+      }
+
       final next = await services.sync.syncDelta(state.sync, localPlaybackState: localPs);
+      if (localPs != null) {
+        _lastPlaybackStatePushedAt = DateTime.now();
+        _playbackStateDirty = false;
+      }
+
       final settings = await services.db.getAllSettings();
       final themeStr = settings['theme_mode'] ?? state.themeMode.name;
       final themeMode = SonaThemeMode.values.firstWhere(
         (m) => m.name == themeStr,
         orElse: () => state.themeMode,
       );
+      final minToTray = (settings['minimize_to_tray'] ?? (state.minimizeToTray ? '1' : '0')) == '1';
+      services.tray?.minimizeToTrayOnClose = minToTray;
+      services.audio.applySyncedAudioPreferences(settings);
+      unawaited(WindowThemeBridge.applyThemeMode(themeMode));
+
+      await refreshLibrary();
       state = state.copyWith(
         sync: next,
         themeMode: themeMode,
+        minimizeToTray: minToTray,
         autoCachePlayed: settings['auto_cache'] == '1',
         cacheLimitGb: double.tryParse(settings['cache_limit_gb'] ?? '') ?? state.cacheLimitGb,
+        remotePlaybackOffer: _parseRemotePlaybackOffer(settings, next.currentDeviceId),
       );
-      await refreshLibrary();
-      showToast('Синхронизация завершена', isSuccess: true);
+      if (!silent) {
+        showToast('Синхронизация завершена', isSuccess: true);
+      }
+    } on SyncUnauthorizedException catch (e) {
+      _autoSyncTimer?.cancel();
+      _autoSyncTimer = null;
+      state = state.copyWith(
+        sync: SyncState(serverUrl: state.sync.serverUrl, error: e.message),
+        clearRemotePlaybackOffer: true,
+      );
+      showToast('Сессия завершена: устройство было отозвано', isError: true);
     } catch (e) {
       state = state.copyWith(
         sync: state.sync.copyWith(isSyncing: false, error: 'Нет связи с сервером'),
       );
-      showToast('Ошибка синхронизации: нет связи с сервером', isError: true);
+      if (!silent) {
+        showToast('Ошибка синхронизации: нет связи с сервером', isError: true);
+      }
+    } finally {
+      _isSyncRunning = false;
+      if (_syncPending && state.sync.isAuthenticated && !state.offlineMode) {
+        _syncPending = false;
+        _scheduleAutoSync();
+      } else {
+        _syncPending = false;
+      }
     }
   }
 

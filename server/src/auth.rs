@@ -12,6 +12,8 @@ use uuid::Uuid;
 pub struct Claims {
     pub sub: String,
     pub email: String,
+    #[serde(default)]
+    pub did: Option<String>,
     pub exp: usize,
     pub iat: usize,
 }
@@ -34,12 +36,19 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
         .is_ok()
 }
 
-pub fn create_jwt(user_id: Uuid, email: &str, secret: &str, ttl_hours: i64) -> Result<String, String> {
+pub fn create_jwt(
+    user_id: Uuid,
+    email: &str,
+    device_id: Option<Uuid>,
+    secret: &str,
+    ttl_hours: i64,
+) -> Result<String, String> {
     let now = Utc::now();
     let exp = now + Duration::hours(ttl_hours);
     let claims = Claims {
         sub: user_id.to_string(),
         email: email.to_string(),
+        did: device_id.map(|id| id.to_string()),
         iat: now.timestamp() as usize,
         exp: exp.timestamp() as usize,
     };
@@ -61,7 +70,7 @@ pub fn verify_jwt(token: &str, secret: &str) -> Result<Claims, String> {
     .map_err(|e| format!("Invalid token: {e}"))
 }
 
-pub fn extract_bearer_user_id(headers: &HeaderMap, secret: &str) -> Result<Uuid, String> {
+pub fn extract_bearer_claims(headers: &HeaderMap, secret: &str) -> Result<Claims, String> {
     let header_val = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -72,6 +81,10 @@ pub fn extract_bearer_user_id(headers: &HeaderMap, secret: &str) -> Result<Uuid,
         .or_else(|| header_val.strip_prefix("bearer "))
         .ok_or_else(|| "Invalid Authorization scheme".to_string())?;
 
-    let claims = verify_jwt(token.trim(), secret)?;
+    verify_jwt(token.trim(), secret)
+}
+
+pub fn extract_bearer_user_id(headers: &HeaderMap, secret: &str) -> Result<Uuid, String> {
+    let claims = extract_bearer_claims(headers, secret)?;
     Uuid::parse_str(&claims.sub).map_err(|_| "Invalid subject UUID".to_string())
 }

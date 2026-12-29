@@ -9,6 +9,16 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
+    pub fn resolve_jwt_secret(env_val: Option<String>, is_release: bool) -> Result<String, String> {
+        if let Some(secret) = env_val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            return Ok(secret);
+        }
+        if is_release {
+            return Err("JWT_SECRET environment variable must be set in release mode".to_string());
+        }
+        Ok("sona-dev-only-insecure-secret".to_string())
+    }
+
     pub fn from_env() -> Self {
         let port = env::var("PORT")
             .ok()
@@ -20,11 +30,8 @@ impl AppConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        let jwt_secret = env::var("JWT_SECRET")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "sona-dev-secret-change-in-production-32b".to_string());
+        let jwt_secret = Self::resolve_jwt_secret(env::var("JWT_SECRET").ok(), !cfg!(debug_assertions))
+            .expect("JWT_SECRET must be configured in production");
 
         let jwt_ttl_hours = env::var("JWT_TTL_HOURS")
             .ok()

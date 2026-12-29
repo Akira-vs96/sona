@@ -162,14 +162,30 @@ async function verifyJwt(token, secret) {
   }
 }
 
-async function getAuthUserId(request, env) {
+async function getAuthClaims(request, env) {
   const secret = requireJwtSecret(env);
   const header = request.headers.get("authorization") || "";
   const token = header.replace(/^Bearer\s+/i, "").trim();
   if (!token) return null;
   const claims = await verifyJwt(token, secret);
-  return claims?.sub || null;
+  if (!claims?.sub) return null;
+  return { userId: claims.sub, deviceId: claims.did || null, claims };
 }
+
+async function getAuthUserId(request, env) {
+  const auth = await getAuthClaims(request, env);
+  return auth?.userId || null;
+}
+
+async function getActiveDevice(db, userId, deviceId) {
+  if (!deviceId) return null;
+  return await db
+    .prepare("SELECT last_seen_at FROM devices WHERE id = ? AND user_id = ?")
+    .bind(deviceId, userId)
+    .first();
+}
+
+const DEVICE_HEARTBEAT_MIN_MS = 10 * 60 * 1000;
 
 async function upsertDevice(db, userId, requestedId, platform, deviceName, now) {
   let deviceId = String(requestedId || "").trim() || crypto.randomUUID();
@@ -228,7 +244,7 @@ async function handleRegister(request, env) {
   const deviceName = String(body.device_name || `Sona ${platform}`);
   const deviceId = await upsertDevice(env.DB, userId, body.device_id, platform, deviceName, now);
 
-  const token = await signJwt({ sub: userId, email }, secret);
+  const token = await signJwt({ sub: userId, email, did: deviceId }, secret);
   const devices = await fetchDevices(env.DB, userId);
 
   return jsonResponse(
@@ -262,7 +278,7 @@ async function handleLogin(request, env) {
   const deviceName = String(body.device_name || `Sona ${platform}`);
   const deviceId = await upsertDevice(env.DB, user.id, body.device_id, platform, deviceName, now);
 
-  const token = await signJwt({ sub: user.id, email: user.email }, secret);
+  const token = await signJwt({ sub: user.id, email: user.email, did: deviceId }, secret);
   const devices = await fetchDevices(env.DB, user.id);
 
   return jsonResponse({
@@ -275,11 +291,19 @@ async function handleLogin(request, env) {
 
 async function handleRefresh(request, env) {
   const secret = requireJwtSecret(env);
-  const userId = await getAuthUserId(request, env);
-  if (!userId) return errResponse("Unauthorized", 401);
-  const user = await env.DB.prepare("SELECT email FROM users WHERE id = ?").bind(userId).first();
+  const auth = await getAuthClaims(request, env);
+  if (!auth) return errResponse("Unauthorized", 401);
+  const body = await request.json().catch(() => ({}));
+  const deviceId = auth.deviceId || request.headers.get("x-device-id") || body.device_id || null;
+  if (deviceId && !(await getActiveDevice(env.DB, auth.userId, deviceId))) {
+    return errResponse("Device revoked", 401);
+  }
+  const user = await env.DB.prepare("SELECT email FROM users WHERE id = ?").bind(auth.userId).first();
   if (!user) return errResponse("User not found", 401);
-  const token = await signJwt({ sub: userId, email: user.email }, secret);
+  const payload = deviceId
+    ? { sub: auth.userId, email: user.email, did: deviceId }
+    : { sub: auth.userId, email: user.email };
+  const token = await signJwt(payload, secret);
   return jsonResponse({ token });
 }
 
@@ -303,22 +327,33 @@ async function handleMe(request, env) {
 }
 
 async function handleDeltaSync(request, env) {
-  const userId = await getAuthUserId(request, env);
-  if (!userId) return errResponse("Unauthorized", 401);
+  const auth = await getAuthClaims(request, env);
+  if (!auth) return errResponse("Unauthorized", 401);
+  const userId = auth.userId;
 
   const body = await request.json().catch(() => ({}));
+  const deviceId = auth.deviceId || body.device_id || null;
+  let activeDevice = null;
+  if (deviceId) {
+    activeDevice = await getActiveDevice(env.DB, userId, deviceId);
+    if (!activeDevice) {
+      return errResponse("Device revoked", 401);
+    }
+  }
   const since = body.since || "1970-01-01T00:00:00.000Z";
   const now = new Date().toISOString();
   const stmts = [];
 
-  if (body.device_id && body.platform) {
-    stmts.push(
-      env.DB.prepare(
-        `INSERT INTO devices (id, user_id, platform, device_name, last_seen_at)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET platform = excluded.platform, device_name = excluded.device_name, last_seen_at = excluded.last_seen_at`,
-      ).bind(body.device_id, userId, body.platform, body.device_name || `Sona ${body.platform}`, now),
-    );
+  if (deviceId && body.platform && activeDevice) {
+    const lastSeenMs = Date.parse(activeDevice.last_seen_at || "") || 0;
+    if (Date.now() - lastSeenMs >= DEVICE_HEARTBEAT_MIN_MS) {
+      stmts.push(
+        env.DB.prepare(
+          `UPDATE devices SET platform = ?, device_name = ?, last_seen_at = ?
+           WHERE id = ? AND user_id = ?`,
+        ).bind(body.platform, body.device_name || `Sona ${body.platform}`, now, deviceId, userId),
+      );
+    }
   }
 
   for (const fav of body.favorites || []) {
@@ -362,25 +397,80 @@ async function handleDeltaSync(request, env) {
   for (const pt of body.playlist_tracks || []) {
     stmts.push(
       env.DB.prepare(
-        `INSERT INTO playlist_tracks (playlist_id, track_id, user_id, position, updated_at, deleted_at)
-         VALUES (?, ?, ?, ?, ?, ?)
+        `INSERT INTO playlist_tracks (
+           playlist_id, track_id, user_id, position,
+           title, artist, album, duration_ms, artwork_url, source_type, format,
+           updated_at, deleted_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(user_id, playlist_id, track_id) DO UPDATE SET
-           position = excluded.position, updated_at = excluded.updated_at, deleted_at = excluded.deleted_at
+           position = excluded.position,
+           title = CASE WHEN excluded.title != '' THEN excluded.title ELSE playlist_tracks.title END,
+           artist = CASE WHEN excluded.artist != '' THEN excluded.artist ELSE playlist_tracks.artist END,
+           album = CASE WHEN excluded.album != '' THEN excluded.album ELSE playlist_tracks.album END,
+           duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE playlist_tracks.duration_ms END,
+           artwork_url = COALESCE(excluded.artwork_url, playlist_tracks.artwork_url),
+           source_type = CASE WHEN excluded.source_type != '' THEN excluded.source_type ELSE playlist_tracks.source_type END,
+           format = CASE WHEN excluded.format != '' THEN excluded.format ELSE playlist_tracks.format END,
+           updated_at = excluded.updated_at,
+           deleted_at = excluded.deleted_at
          WHERE excluded.updated_at >= playlist_tracks.updated_at`,
-      ).bind(pt.playlist_id, pt.track_id, userId, pt.position || 0, pt.updated_at || now, pt.deleted_at || null),
+      ).bind(
+        pt.playlist_id,
+        pt.track_id,
+        userId,
+        pt.position || 0,
+        pt.title || "",
+        pt.artist || "",
+        pt.album || "",
+        pt.duration_ms || 0,
+        pt.artwork_url || null,
+        pt.source_type || "online",
+        pt.format || "OPUS",
+        pt.updated_at || now,
+        pt.deleted_at || null,
+      ),
     );
   }
 
   for (const h of body.play_history || []) {
     stmts.push(
       env.DB.prepare(
-        `INSERT INTO play_history (id, user_id, track_id, played_at, position_ms, updated_at, deleted_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO play_history (
+           id, user_id, track_id, played_at, position_ms,
+           title, artist, album, duration_ms, artwork_url, source_type, format,
+           updated_at, deleted_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(user_id, id) DO UPDATE SET
-           played_at = excluded.played_at, position_ms = excluded.position_ms,
-           updated_at = excluded.updated_at, deleted_at = excluded.deleted_at
+           played_at = excluded.played_at,
+           position_ms = excluded.position_ms,
+           title = CASE WHEN excluded.title != '' THEN excluded.title ELSE play_history.title END,
+           artist = CASE WHEN excluded.artist != '' THEN excluded.artist ELSE play_history.artist END,
+           album = CASE WHEN excluded.album != '' THEN excluded.album ELSE play_history.album END,
+           duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE play_history.duration_ms END,
+           artwork_url = COALESCE(excluded.artwork_url, play_history.artwork_url),
+           source_type = CASE WHEN excluded.source_type != '' THEN excluded.source_type ELSE play_history.source_type END,
+           format = CASE WHEN excluded.format != '' THEN excluded.format ELSE play_history.format END,
+           updated_at = excluded.updated_at,
+           deleted_at = excluded.deleted_at
          WHERE excluded.updated_at >= play_history.updated_at`,
-      ).bind(h.id, userId, h.track_id, h.played_at || now, h.position_ms || 0, h.updated_at || now, h.deleted_at || null),
+      ).bind(
+        h.id,
+        userId,
+        h.track_id,
+        h.played_at || now,
+        h.position_ms || 0,
+        h.title || "",
+        h.artist || "",
+        h.album || "",
+        h.duration_ms || 0,
+        h.artwork_url || null,
+        h.source_type || "online",
+        h.format || "OPUS",
+        h.updated_at || now,
+        h.deleted_at || null,
+      ),
     );
   }
 
@@ -420,10 +510,10 @@ async function handleDeltaSync(request, env) {
     env.DB.prepare("SELECT id, name, updated_at, deleted_at FROM playlists WHERE user_id = ? AND updated_at > ?")
       .bind(userId, since)
       .all(),
-    env.DB.prepare("SELECT playlist_id, track_id, position, updated_at, deleted_at FROM playlist_tracks WHERE user_id = ? AND updated_at > ?")
+    env.DB.prepare("SELECT playlist_id, track_id, position, title, artist, album, duration_ms, artwork_url, source_type, format, updated_at, deleted_at FROM playlist_tracks WHERE user_id = ? AND updated_at > ?")
       .bind(userId, since)
       .all(),
-    env.DB.prepare("SELECT id, track_id, played_at, position_ms, updated_at, deleted_at FROM play_history WHERE user_id = ? AND updated_at > ? ORDER BY played_at DESC LIMIT 200")
+    env.DB.prepare("SELECT id, track_id, played_at, position_ms, title, artist, album, duration_ms, artwork_url, source_type, format, updated_at, deleted_at FROM play_history WHERE user_id = ? AND updated_at > ? ORDER BY played_at DESC LIMIT 200")
       .bind(userId, since)
       .all(),
     env.DB.prepare("SELECT track_id, position_ms, queue_json, updated_at FROM playback_state WHERE user_id = ? AND updated_at > ?")
@@ -460,7 +550,7 @@ export default {
         status: "ok",
         service: "sona-sync",
         runtime: "cloudflare-workers-d1",
-        version: "0.2.0",
+        version: "0.4.0",
       });
     }
 

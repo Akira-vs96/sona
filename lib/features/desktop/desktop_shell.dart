@@ -5,6 +5,7 @@ import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
 import 'package:sona/features/desktop/desktop_album_screen.dart';
+import 'package:sona/features/desktop/desktop_favorites_screen.dart';
 import 'package:sona/features/desktop/desktop_home_screen.dart';
 import 'package:sona/features/desktop/desktop_library_screen.dart';
 import 'package:sona/features/desktop/desktop_now_playing_screen.dart';
@@ -29,6 +30,7 @@ class DesktopShell extends ConsumerStatefulWidget {
 class _DesktopShellState extends ConsumerState<DesktopShell> {
   final TextEditingController _searchCtrl = TextEditingController();
   final FocusNode _searchFocus = FocusNode();
+  String _lastSyncedQuery = '';
 
   @override
   void dispose() {
@@ -84,6 +86,70 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
     );
   }
 
+  bool _isEditingText() {
+    final ctx = FocusManager.instance.primaryFocus?.context;
+    if (ctx == null) return false;
+    if (ctx.widget is EditableText) return true;
+    return ctx.findAncestorWidgetOfExactType<EditableText>() != null;
+  }
+
+  KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    final isCtrl = HardwareKeyboard.instance.isControlPressed ||
+        HardwareKeyboard.instance.isMetaPressed;
+    final isAlt = HardwareKeyboard.instance.isAltPressed;
+    final services = ref.read(sonaServicesProvider);
+    final controller = ref.read(sonaControllerProvider.notifier);
+    final route = ref.read(sonaControllerProvider).desktopRoute;
+
+    if (isCtrl && key == LogicalKeyboardKey.keyK) {
+      _focusSearch();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.escape && route == DesktopRoute.nowPlaying) {
+      controller.goBackDesktop();
+      return KeyEventResult.handled;
+    }
+    if (_isEditingText()) return KeyEventResult.ignored;
+
+    if (key == LogicalKeyboardKey.space && !isCtrl && !isAlt) {
+      services.audio.togglePlayPause();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowRight) {
+      if (isCtrl) {
+        services.audio.next();
+      } else {
+        final cur = services.audio.progress.value.position;
+        services.audio.seek(cur + const Duration(seconds: 5));
+      }
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowLeft) {
+      if (isCtrl) {
+        services.audio.previous();
+      } else {
+        final cur = services.audio.progress.value.position;
+        services.audio.seek(cur - const Duration(seconds: 5));
+      }
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowUp && !isCtrl) {
+      services.audio.setVolume(services.audio.volume.value + 0.05);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowDown && !isCtrl) {
+      services.audio.setVolume(services.audio.volume.value - 0.05);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.keyM && !isCtrl && !isAlt) {
+      services.audio.toggleMute();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(sonaControllerProvider);
@@ -91,18 +157,18 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
     final services = ref.read(sonaServicesProvider);
     final p = context.palette;
 
-    if (state.searchQuery.isNotEmpty &&
-        !_searchFocus.hasFocus &&
-        _searchCtrl.text != state.searchQuery) {
-      _searchCtrl.text = state.searchQuery;
+    if (state.searchQuery != _lastSyncedQuery) {
+      _lastSyncedQuery = state.searchQuery;
+      if (!_searchFocus.hasFocus && _searchCtrl.text != state.searchQuery) {
+        _searchCtrl.text = state.searchQuery;
+      }
     }
 
     final body = switch (state.desktopRoute) {
       DesktopRoute.home => const DesktopHomeScreen(),
       DesktopRoute.search => DesktopSearchScreen(searchController: _searchCtrl),
       DesktopRoute.library => const DesktopLibraryScreen(initialTab: 0),
-      DesktopRoute.offline => const DesktopLibraryScreen(initialTab: 1),
-      DesktopRoute.folders => const DesktopLibraryScreen(initialTab: 2),
+      DesktopRoute.favorites => const DesktopFavoritesScreen(),
       DesktopRoute.settings => const DesktopSettingsScreen(),
       DesktopRoute.nowPlaying => const DesktopNowPlayingScreen(),
       DesktopRoute.playlist => const DesktopPlaylistScreen(),
@@ -111,40 +177,10 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
 
     return LifecycleTickerGate(
       isActiveListenable: services.lifecycle.isUiActive,
-      child: CallbackShortcuts(
-        bindings: {
-          const SingleActivator(LogicalKeyboardKey.keyK, control: true): _focusSearch,
-          const SingleActivator(LogicalKeyboardKey.space): () {
-            if (!_searchFocus.hasFocus) {
-              services.audio.togglePlayPause();
-            }
-          },
-          const SingleActivator(LogicalKeyboardKey.arrowRight): () {
-            if (!_searchFocus.hasFocus) {
-              final cur = services.audio.progress.value.position;
-              services.audio.seek(cur + const Duration(seconds: 5));
-            }
-          },
-          const SingleActivator(LogicalKeyboardKey.arrowLeft): () {
-            if (!_searchFocus.hasFocus) {
-              final cur = services.audio.progress.value.position;
-              services.audio.seek(cur - const Duration(seconds: 5));
-            }
-          },
-          const SingleActivator(LogicalKeyboardKey.arrowUp): () {
-            if (!_searchFocus.hasFocus) {
-              services.audio.setVolume(services.audio.volume.value + 0.05);
-            }
-          },
-          const SingleActivator(LogicalKeyboardKey.arrowDown): () {
-            if (!_searchFocus.hasFocus) {
-              services.audio.setVolume(services.audio.volume.value - 0.05);
-            }
-          },
-        },
-        child: Focus(
-          autofocus: true,
-          child: Scaffold(
+      child: Focus(
+        autofocus: true,
+        onKeyEvent: _handleKeyEvent,
+        child: Scaffold(
             backgroundColor: p.bg,
             body: Stack(
               children: [
@@ -212,16 +248,13 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
                                     onTap: () => controller.navigateDesktop(DesktopRoute.library),
                                   ),
                                   _NavItem(
-                                    icon: Icons.offline_pin_outlined,
-                                    label: 'Оффлайн',
-                                    active: state.desktopRoute == DesktopRoute.offline,
-                                    onTap: () => controller.navigateDesktop(DesktopRoute.offline),
-                                  ),
-                                  _NavItem(
-                                    icon: Icons.folder_outlined,
-                                    label: 'Локальные папки',
-                                    active: state.desktopRoute == DesktopRoute.folders,
-                                    onTap: () => controller.navigateDesktop(DesktopRoute.folders),
+                                    icon: state.desktopRoute == DesktopRoute.favorites
+                                        ? Icons.favorite
+                                        : Icons.favorite_border,
+                                    label: 'Избранное',
+                                    active: state.desktopRoute == DesktopRoute.favorites,
+                                    trailingCount: state.favoriteTracks.length,
+                                    onTap: () => controller.navigateDesktop(DesktopRoute.favorites),
                                   ),
                                   Padding(
                                     padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
@@ -406,23 +439,40 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
                                               decoration: InputDecoration(
                                                 prefixIcon: Icon(Icons.search, size: 16, color: p.textSecondary),
                                                 hintText: 'Поиск треков, альбомов, исполнителей...',
-                                                suffixIcon: Padding(
-                                                  padding: const EdgeInsets.only(right: 8),
-                                                  child: Center(
-                                                    widthFactor: 1,
-                                                    child: Container(
-                                                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                                                      decoration: BoxDecoration(
-                                                        color: p.surfaceHover,
-                                                        borderRadius: BorderRadius.circular(4),
-                                                        border: Border.all(color: p.border, width: 1),
+                                                suffixIcon: ValueListenableBuilder<TextEditingValue>(
+                                                  valueListenable: _searchCtrl,
+                                                  builder: (_, val, _) {
+                                                    if (val.text.isNotEmpty) {
+                                                      return IconButton(
+                                                        tooltip: 'Очистить поиск',
+                                                        icon: Icon(Icons.close, size: 15, color: p.textSecondary),
+                                                        visualDensity: VisualDensity.compact,
+                                                        onPressed: () {
+                                                          _searchCtrl.clear();
+                                                          _lastSyncedQuery = '';
+                                                          controller.clearSearch();
+                                                        },
+                                                      );
+                                                    }
+                                                    return Padding(
+                                                      padding: const EdgeInsets.only(right: 8),
+                                                      child: Center(
+                                                        widthFactor: 1,
+                                                        child: Container(
+                                                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                                          decoration: BoxDecoration(
+                                                            color: p.surfaceHover,
+                                                            borderRadius: BorderRadius.circular(4),
+                                                            border: Border.all(color: p.border, width: 1),
+                                                          ),
+                                                          child: Text(
+                                                            'Ctrl+K',
+                                                            style: TextStyle(fontSize: 10, color: p.textSecondary),
+                                                          ),
+                                                        ),
                                                       ),
-                                                      child: Text(
-                                                        'Ctrl+K',
-                                                        style: TextStyle(fontSize: 10, color: p.textSecondary),
-                                                      ),
-                                                    ),
-                                                  ),
+                                                    );
+                                                  },
                                                 ),
                                               ),
                                               onSubmitted: (q) {
@@ -471,7 +521,9 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
                       ),
                       // Fixed bottom player bar
                       _DesktopPlayerBar(
-                        onOpenNowPlaying: () => controller.navigateDesktop(DesktopRoute.nowPlaying),
+                        onOpenNowPlaying: () => controller.openNowPlaying(),
+                        onOpenLyrics: () => controller.openNowPlaying(focusLyrics: true),
+                        onOpenQueue: () => controller.openNowPlaying(expandQueue: true),
                         onOpenEq: _showEqDialog,
                         onToggleFavorite: (t) => controller.toggleFavorite(t),
                       ),
@@ -482,7 +534,6 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
             ),
           ),
         ),
-      ),
     );
   }
 }
@@ -493,12 +544,14 @@ class _NavItem extends StatelessWidget {
     required this.label,
     required this.active,
     required this.onTap,
+    this.trailingCount = 0,
   });
 
   final IconData icon;
   final String label;
   final bool active;
   final VoidCallback onTap;
+  final int trailingCount;
 
   @override
   Widget build(BuildContext context) {
@@ -531,6 +584,11 @@ class _NavItem extends StatelessWidget {
                   ),
                 ),
               ),
+              if (trailingCount > 0)
+                Text(
+                  '$trailingCount',
+                  style: TextStyle(fontSize: 11, color: p.textSecondary),
+                ),
             ],
           ),
         ),
@@ -542,11 +600,15 @@ class _NavItem extends StatelessWidget {
 class _DesktopPlayerBar extends ConsumerWidget {
   const _DesktopPlayerBar({
     required this.onOpenNowPlaying,
+    required this.onOpenLyrics,
+    required this.onOpenQueue,
     required this.onOpenEq,
     required this.onToggleFavorite,
   });
 
   final VoidCallback onOpenNowPlaying;
+  final VoidCallback onOpenLyrics;
+  final VoidCallback onOpenQueue;
   final VoidCallback onOpenEq;
   final ValueChanged<SonaTrack> onToggleFavorite;
 
@@ -557,16 +619,21 @@ class _DesktopPlayerBar extends ConsumerWidget {
 
     return Container(
       height: 76,
-      padding: const EdgeInsets.symmetric(horizontal: 16),
+      padding: const EdgeInsets.symmetric(horizontal: 14),
       decoration: BoxDecoration(
         color: p.shell,
         border: Border(top: BorderSide(color: p.border, width: 1)),
       ),
-      child: Row(
-        children: [
-          // Left: Track info
-          SizedBox(
-            width: 260,
+      child: LayoutBuilder(
+        builder: (ctx, c) {
+          final isCompact = c.maxWidth < 1040;
+          final leftWidth = isCompact ? 196.0 : 260.0;
+          final rightWidth = isCompact ? 290.0 : 368.0;
+          return Row(
+            children: [
+              // Left: Track info
+              SizedBox(
+                width: leftWidth,
             child: ValueListenableBuilder<SonaTrack?>(
               valueListenable: audio.currentTrack,
               builder: (ctx, track, _) {
@@ -725,23 +792,25 @@ class _DesktopPlayerBar extends ConsumerWidget {
               ],
             ),
           ),
-          // Right: Format badge, Lyrics, EQ, Queue, Output device, Volume
+          // Right: Format badge, Lyrics, EQ, Queue, Sleep Timer, Output device, Volume
           SizedBox(
-            width: 320,
+            width: rightWidth,
             child: Row(
               mainAxisAlignment: MainAxisAlignment.end,
               children: [
-                ValueListenableBuilder<SonaTrack?>(
-                  valueListenable: audio.currentTrack,
-                  builder: (_, track, _) => track != null
-                      ? FormatBadge(label: track.formatBadge)
-                      : const SizedBox.shrink(),
-                ),
-                const SizedBox(width: 6),
+                if (!isCompact) ...[
+                  ValueListenableBuilder<SonaTrack?>(
+                    valueListenable: audio.currentTrack,
+                    builder: (_, track, _) => track != null
+                        ? FormatBadge(label: track.formatBadge)
+                        : const SizedBox.shrink(),
+                  ),
+                  const SizedBox(width: 4),
+                ],
                 IconButton(
-                  onPressed: onOpenNowPlaying,
+                  onPressed: onOpenLyrics,
                   icon: Icon(Icons.lyrics_outlined, size: 17, color: p.textSecondary),
-                  tooltip: 'Текст и сейчас играет',
+                  tooltip: 'Текст песни',
                   visualDensity: VisualDensity.compact,
                 ),
                 IconButton(
@@ -751,10 +820,42 @@ class _DesktopPlayerBar extends ConsumerWidget {
                   visualDensity: VisualDensity.compact,
                 ),
                 IconButton(
-                  onPressed: onOpenNowPlaying,
+                  onPressed: onOpenQueue,
                   icon: Icon(Icons.queue_music, size: 17, color: p.textSecondary),
                   tooltip: 'Очередь',
                   visualDensity: VisualDensity.compact,
+                ),
+                ValueListenableBuilder(
+                  valueListenable: audio.sleepTimer,
+                  builder: (_, timer, _) => PopupMenuButton<String>(
+                    tooltip: timer.isActive ? 'Таймер сна: ${timer.label}' : 'Таймер сна',
+                    icon: Icon(
+                      Icons.bedtime_outlined,
+                      size: 17,
+                      color: timer.isActive ? p.accent : p.textSecondary,
+                    ),
+                    onSelected: (v) {
+                      switch (v) {
+                        case 'off':
+                          audio.setSleepTimer(null);
+                        case '15':
+                          audio.setSleepTimer(const Duration(minutes: 15));
+                        case '30':
+                          audio.setSleepTimer(const Duration(minutes: 30));
+                        case '60':
+                          audio.setSleepTimer(const Duration(minutes: 60));
+                        case 'eot':
+                          audio.setSleepTimer(null, endOfTrack: true);
+                      }
+                    },
+                    itemBuilder: (_) => const [
+                      PopupMenuItem(value: 'off', child: Text('Выключить')),
+                      PopupMenuItem(value: '15', child: Text('15 минут')),
+                      PopupMenuItem(value: '30', child: Text('30 минут')),
+                      PopupMenuItem(value: '60', child: Text('60 минут')),
+                      PopupMenuItem(value: 'eot', child: Text('В конце трека')),
+                    ],
+                  ),
                 ),
                 ValueListenableBuilder<List<String>>(
                   valueListenable: audio.audioDevices,
@@ -768,7 +869,7 @@ class _DesktopPlayerBar extends ConsumerWidget {
                   ),
                 ),
                 SizedBox(
-                  width: 78,
+                  width: isCompact ? 54 : 76,
                   child: ValueListenableBuilder<double>(
                     valueListenable: audio.volume,
                     builder: (_, vol, _) => Slider(
@@ -782,7 +883,9 @@ class _DesktopPlayerBar extends ConsumerWidget {
               ],
             ),
           ),
-        ],
+            ],
+          );
+        },
       ),
     );
   }

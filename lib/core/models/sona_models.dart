@@ -8,7 +8,7 @@ enum StreamingQuality { flac, kbps320, kbps192 }
 
 enum SourceFilter { all, online, offline, local }
 
-enum SearchSourceFilter { all, youtubeMusic, youtubeVideos, soundcloud, local }
+enum SearchSourceFilter { all, youtubeMusic, youtubeVideos, soundcloud, audius, local }
 
 enum SonaThemeMode { dark, light, system }
 
@@ -122,6 +122,7 @@ class SonaTrack {
     String? artworkUrl,
     String? localPath,
     String? cachedPath,
+    bool clearCachedPath = false,
     bool? isDownloaded,
     bool? isFavorite,
     List<double>? waveform,
@@ -143,7 +144,7 @@ class SonaTrack {
       bitrateKbps: bitrateKbps ?? this.bitrateKbps,
       artworkUrl: artworkUrl ?? this.artworkUrl,
       localPath: localPath ?? this.localPath,
-      cachedPath: cachedPath ?? this.cachedPath,
+      cachedPath: clearCachedPath ? null : (cachedPath ?? this.cachedPath),
       isDownloaded: isDownloaded ?? this.isDownloaded,
       isFavorite: isFavorite ?? this.isFavorite,
       waveform: waveform ?? this.waveform,
@@ -189,6 +190,7 @@ class SonaAlbum {
     this.artworkUrl,
     this.year,
     this.tracks = const [],
+    this.isPlaylist = false,
   });
 
   final String id;
@@ -197,6 +199,14 @@ class SonaAlbum {
   final String? artworkUrl;
   final int? year;
   final List<SonaTrack> tracks;
+  final bool isPlaylist;
+
+  bool get isPlaylistCollection =>
+      isPlaylist ||
+      id.startsWith('VL') ||
+      id.startsWith('PL') ||
+      id.startsWith('RDCLAK') ||
+      id.startsWith('sc_pl_');
 }
 
 class SonaArtist {
@@ -335,6 +345,24 @@ class ConnectedDevice {
   final String platform;
   final String deviceName;
   final DateTime lastSeenAt;
+}
+
+class RemotePlaybackOffer {
+  const RemotePlaybackOffer({
+    required this.track,
+    required this.positionMs,
+    required this.deviceName,
+    required this.deviceId,
+    required this.updatedAt,
+  });
+
+  final SonaTrack track;
+  final int positionMs;
+  final String deviceName;
+  final String deviceId;
+  final DateTime updatedAt;
+
+  String get offerKey => '${deviceId}_${track.id}_${updatedAt.millisecondsSinceEpoch}';
 }
 
 class EqPreset {

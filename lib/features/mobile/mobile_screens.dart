@@ -2,8 +2,10 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:sona/core/models/sona_models.dart';
+import 'package:sona/core/platform/android_permissions.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
+import 'package:sona/core/utils/ru_plurals.dart';
 import 'package:sona/shared/widgets/eq_panel.dart';
 import 'package:sona/shared/widgets/playlist_import_dialog.dart';
 import 'package:sona/shared/widgets/sona_artwork.dart';
@@ -15,10 +17,16 @@ class MobileHomeScreen extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final state = ref.watch(sonaControllerProvider);
+    final (tracks, recentlyPlayed, offlineMode, isAuth, remoteOffer) = ref.watch(
+      sonaControllerProvider.select(
+        (s) => (s.tracks, s.recentlyPlayed, s.offlineMode, s.sync.isAuthenticated, s.remotePlaybackOffer),
+      ),
+    );
     final controller = ref.read(sonaControllerProvider.notifier);
     final p = context.palette;
-    final gridTracks = state.tracks.take(4).toList();
+    final gridTracks = recentlyPlayed.isNotEmpty
+        ? recentlyPlayed.take(4).toList()
+        : tracks.take(4).toList();
 
     return ListView(
       padding: const EdgeInsets.all(16),
@@ -37,17 +45,58 @@ class MobileHomeScreen extends ConsumerWidget {
                 children: [
                   const Text('Sona', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
                   StatusDotBadge(
-                    label: state.sync.isAuthenticated ? 'Синхронизировано' : 'Локально',
-                    isActive: state.sync.isAuthenticated && !state.offlineMode,
+                    label: isAuth ? 'Синхронизировано' : 'Локально',
+                    isActive: isAuth && !offlineMode,
                   ),
                 ],
               ),
             ),
             Text('Оффлайн', style: TextStyle(fontSize: 11, color: p.textSecondary)),
-            Switch(value: state.offlineMode, onChanged: controller.setOfflineMode),
+            Switch(value: offlineMode, onChanged: controller.setOfflineMode),
           ],
         ),
         const SizedBox(height: 18),
+        if (remoteOffer != null) ...[
+          StudioCard(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            child: Row(
+              children: [
+                SonaArtwork(url: remoteOffer.track.artworkUrl, size: 40, borderRadius: 6),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'С ${remoteOffer.deviceName}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: p.accent),
+                      ),
+                      Text(
+                        remoteOffer.track.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Продолжить',
+                  icon: Icon(Icons.play_arrow, color: p.accent),
+                  onPressed: controller.resumeFromRemoteDevice,
+                ),
+                IconButton(
+                  tooltip: 'Скрыть',
+                  icon: Icon(Icons.close, size: 16, color: p.textSecondary),
+                  onPressed: controller.dismissRemotePlaybackOffer,
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 14),
+        ],
         Text('Продолжить прослушивание', style: Theme.of(context).textTheme.titleMedium),
         const SizedBox(height: 10),
         if (gridTracks.isEmpty)
@@ -69,7 +118,7 @@ class MobileHomeScreen extends ConsumerWidget {
             itemBuilder: (_, i) {
               final t = gridTracks[i];
               return InkWell(
-                onTap: () => controller.playTrack(t, queue: state.tracks),
+                onTap: () => controller.playTrack(t, queue: gridTracks),
                 borderRadius: BorderRadius.circular(8),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -86,10 +135,10 @@ class MobileHomeScreen extends ConsumerWidget {
         const SizedBox(height: 20),
         Text('Недавно добавленные', style: Theme.of(context).textTheme.titleMedium),
         const SizedBox(height: 8),
-        ...state.tracks.take(20).map((t) => ListTile(
+        ...tracks.take(20).map((t) => ListTile(
               contentPadding: EdgeInsets.zero,
               dense: true,
-              onTap: () => controller.playTrack(t, queue: state.tracks),
+              onTap: () => controller.playTrack(t, queue: tracks),
               leading: SonaArtwork(url: t.artworkUrl, size: 42, borderRadius: 6),
               title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
               subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
@@ -115,10 +164,13 @@ class MobileSearchScreen extends ConsumerStatefulWidget {
 
 class _MobileSearchScreenState extends ConsumerState<MobileSearchScreen> {
   final _ctrl = TextEditingController();
+  final _focusNode = FocusNode();
+  String _lastSyncedQuery = '';
 
   @override
   void dispose() {
     _ctrl.dispose();
+    _focusNode.dispose();
     super.dispose();
   }
 
@@ -127,8 +179,11 @@ class _MobileSearchScreenState extends ConsumerState<MobileSearchScreen> {
     final state = ref.watch(sonaControllerProvider);
     final controller = ref.read(sonaControllerProvider.notifier);
     final p = context.palette;
-    if (state.searchQuery.isNotEmpty && _ctrl.text != state.searchQuery) {
-      _ctrl.text = state.searchQuery;
+    if (state.searchQuery != _lastSyncedQuery) {
+      _lastSyncedQuery = state.searchQuery;
+      if (!_focusNode.hasFocus && _ctrl.text != state.searchQuery) {
+        _ctrl.text = state.searchQuery;
+      }
     }
 
     return Padding(
@@ -137,9 +192,23 @@ class _MobileSearchScreenState extends ConsumerState<MobileSearchScreen> {
         children: [
           TextField(
             controller: _ctrl,
-            decoration: const InputDecoration(
-              prefixIcon: Icon(Icons.search, size: 18),
+            focusNode: _focusNode,
+            decoration: InputDecoration(
+              prefixIcon: const Icon(Icons.search, size: 18),
               hintText: 'Поиск треков и альбомов...',
+              suffixIcon: ValueListenableBuilder<TextEditingValue>(
+                valueListenable: _ctrl,
+                builder: (_, val, _) => val.text.isNotEmpty
+                    ? IconButton(
+                        icon: Icon(Icons.close, size: 18, color: p.textSecondary),
+                        onPressed: () {
+                          _ctrl.clear();
+                          _lastSyncedQuery = '';
+                          controller.clearSearch();
+                        },
+                      )
+                    : const SizedBox.shrink(),
+              ),
             ),
             onSubmitted: controller.search,
           ),
@@ -153,6 +222,7 @@ class _MobileSearchScreenState extends ConsumerState<MobileSearchScreen> {
                   (SearchSourceFilter.youtubeMusic, 'YouTube Music'),
                   (SearchSourceFilter.youtubeVideos, 'YouTube (ремиксы)'),
                   (SearchSourceFilter.soundcloud, 'SoundCloud'),
+                  (SearchSourceFilter.audius, 'Audius'),
                   (SearchSourceFilter.local, 'Локальные'),
                 ])
                   Padding(
@@ -299,6 +369,55 @@ class _MobileSearchScreenState extends ConsumerState<MobileSearchScreen> {
                                       ),
                                     )),
                               ],
+                              if (state.searchResults.playlists.isNotEmpty) ...[
+                                const SizedBox(height: 14),
+                                Text('Плейлисты', style: Theme.of(context).textTheme.titleSmall),
+                                const SizedBox(height: 6),
+                                ...state.searchResults.playlists.map((pl) => ListTile(
+                                      contentPadding: EdgeInsets.zero,
+                                      leading: pl.artworkUrl != null
+                                          ? SonaArtwork(url: pl.artworkUrl, size: 42, borderRadius: 6)
+                                          : Container(
+                                              width: 42,
+                                              height: 42,
+                                              decoration: BoxDecoration(
+                                                color: p.surfaceHover,
+                                                borderRadius: BorderRadius.circular(6),
+                                                border: Border.all(color: p.border),
+                                              ),
+                                              child: Icon(Icons.queue_music, size: 18, color: p.accent),
+                                            ),
+                                      title: Text(pl.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                                      subtitle: Text(pl.subtitle ?? 'Плейлист', maxLines: 1, overflow: TextOverflow.ellipsis),
+                                      trailing: pl.isLocal ? const StatusDotBadge(label: 'Локальный') : null,
+                                      onTap: () {
+                                        if (pl.isLocal) {
+                                          controller.openPlaylist(pl.id, navigateDesktopRoute: false);
+                                          Navigator.of(context).push(
+                                            MaterialPageRoute<void>(
+                                              builder: (_) => MobilePlaylistDetailScreen(playlistId: pl.id),
+                                            ),
+                                          );
+                                        } else {
+                                          controller.openAlbum(
+                                            SonaAlbum(
+                                              id: pl.id,
+                                              title: pl.title,
+                                              artist: pl.subtitle ?? 'Плейлист',
+                                              artworkUrl: pl.artworkUrl,
+                                              isPlaylist: true,
+                                            ),
+                                            navigateDesktopRoute: false,
+                                          );
+                                          Navigator.of(context).push(
+                                            MaterialPageRoute<void>(
+                                              builder: (_) => const MobileAlbumDetailScreen(),
+                                            ),
+                                          );
+                                        }
+                                      },
+                                    )),
+                              ],
                             ],
                           ),
           ),
@@ -316,26 +435,35 @@ class MobileLibraryScreen extends ConsumerStatefulWidget {
 }
 
 class _MobileLibraryScreenState extends ConsumerState<MobileLibraryScreen> {
-  int _tab = 1;
+  int _tab = 0;
+  static const _tabs = ['Все треки', 'Избранное', 'Плейлисты', 'Оффлайн', 'Папки', 'Загрузки'];
 
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(sonaControllerProvider);
     final controller = ref.read(sonaControllerProvider.notifier);
+    final services = ref.read(sonaServicesProvider);
     final p = context.palette;
 
     return Padding(
       padding: const EdgeInsets.all(16),
       child: Column(
         children: [
-          SegmentedButton<int>(
-            segments: const [
-              ButtonSegment(value: 0, label: Text('Плейлисты')),
-              ButtonSegment(value: 1, label: Text('Оффлайн')),
-              ButtonSegment(value: 2, label: Text('Папки')),
-            ],
-            selected: {_tab},
-            onSelectionChanged: (s) => setState(() => _tab = s.first),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: List.generate(_tabs.length, (i) {
+                final selected = _tab == i;
+                return Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: ChoiceChip(
+                    label: Text(_tabs[i], style: const TextStyle(fontSize: 12)),
+                    selected: selected,
+                    onSelected: (_) => setState(() => _tab = i),
+                  ),
+                );
+              }),
+            ),
           ),
           const SizedBox(height: 12),
           StudioCard(
@@ -360,7 +488,88 @@ class _MobileLibraryScreenState extends ConsumerState<MobileLibraryScreen> {
           const SizedBox(height: 12),
           Expanded(
             child: switch (_tab) {
-              0 => Column(
+              0 => state.tracks.isEmpty
+                  ? Center(
+                      child: Text('Медиатека пуста', style: TextStyle(fontSize: 13, color: p.textSecondary)),
+                    )
+                  : ListView.builder(
+                      itemCount: state.tracks.length,
+                      itemBuilder: (_, i) {
+                        final t = state.tracks[i];
+                        return ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          onTap: () => controller.playTrack(t, queue: state.tracks),
+                          leading: SonaArtwork(url: t.artworkUrl, size: 42, borderRadius: 6),
+                          title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                          subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              FormatBadge(label: t.format),
+                              TrackMoreButton(track: t),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+              1 => Column(
+                  children: [
+                    if (state.favoriteTracks.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Row(
+                          children: [
+                            FilledButton.icon(
+                              style: FilledButton.styleFrom(backgroundColor: p.accent),
+                              onPressed: () => controller.playTrack(
+                                state.favoriteTracks.first,
+                                queue: state.favoriteTracks,
+                              ),
+                              icon: const Icon(Icons.play_arrow, size: 17),
+                              label: const Text('Играть'),
+                            ),
+                            const SizedBox(width: 8),
+                            OutlinedButton.icon(
+                              onPressed: () => controller.downloadTracks(state.favoriteTracks),
+                              icon: const Icon(Icons.download_outlined, size: 16),
+                              label: const Text('Скачать всё'),
+                            ),
+                          ],
+                        ),
+                      ),
+                    Expanded(
+                      child: state.favoriteTracks.isEmpty
+                          ? Center(
+                              child: Text('В избранном пока пусто',
+                                  style: TextStyle(fontSize: 13, color: p.textSecondary)),
+                            )
+                          : ListView.builder(
+                              itemCount: state.favoriteTracks.length,
+                              itemBuilder: (_, i) {
+                                final t = state.favoriteTracks[i];
+                                return ListTile(
+                                  contentPadding: EdgeInsets.zero,
+                                  onTap: () => controller.playTrack(t, queue: state.favoriteTracks),
+                                  leading: SonaArtwork(url: t.artworkUrl, size: 42, borderRadius: 6),
+                                  title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                                  subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
+                                  trailing: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      IconButton(
+                                        icon: Icon(Icons.favorite, size: 18, color: p.accent),
+                                        onPressed: () => controller.toggleFavorite(t),
+                                      ),
+                                      TrackMoreButton(track: t),
+                                    ],
+                                  ),
+                                );
+                              },
+                            ),
+                    ),
+                  ],
+                ),
+              2 => Column(
                   children: [
                     Row(
                       mainAxisAlignment: MainAxisAlignment.end,
@@ -418,7 +627,7 @@ class _MobileLibraryScreenState extends ConsumerState<MobileLibraryScreen> {
                                   contentPadding: EdgeInsets.zero,
                                   leading: Icon(Icons.queue_music, color: p.accent),
                                   title: Text(pl.name),
-                                  subtitle: Text('${pl.trackCount} треков'),
+                                  subtitle: Text(formatTrackCountRu(pl.trackCount)),
                                   trailing: const Icon(Icons.chevron_right, size: 18),
                                   onTap: () {
                                     controller.openPlaylist(pl.id, navigateDesktopRoute: false);
@@ -434,12 +643,17 @@ class _MobileLibraryScreenState extends ConsumerState<MobileLibraryScreen> {
                     ),
                   ],
                 ),
-              2 => Column(
+              4 => Column(
                   children: [
                     Align(
                       alignment: Alignment.centerRight,
                       child: OutlinedButton.icon(
                         onPressed: () async {
+                          final ok = await AndroidPermissions.requestAudioPermission();
+                          if (!ok) {
+                            controller.showToast('Нет разрешения на доступ к аудиофайлам', isError: true);
+                            return;
+                          }
                           final dir = await FilePicker.platform.getDirectoryPath();
                           if (dir != null) await controller.addLocalFolder(dir);
                         },
@@ -448,20 +662,98 @@ class _MobileLibraryScreenState extends ConsumerState<MobileLibraryScreen> {
                       ),
                     ),
                     Expanded(
-                      child: ListView.builder(
-                        itemCount: state.localFolders.length,
-                        itemBuilder: (_, i) {
-                          final f = state.localFolders[i];
-                          return ListTile(
-                            contentPadding: EdgeInsets.zero,
-                            leading: Icon(Icons.folder_outlined, color: p.accent),
-                            title: Text(f.path, maxLines: 1, overflow: TextOverflow.ellipsis),
-                            subtitle: Text('${f.trackCount} треков'),
-                          );
-                        },
-                      ),
+                      child: state.localFolders.isEmpty
+                          ? Center(
+                              child: Text('Папки не добавлены',
+                                  style: TextStyle(fontSize: 13, color: p.textSecondary)),
+                            )
+                          : ListView.builder(
+                              itemCount: state.localFolders.length,
+                              itemBuilder: (_, i) {
+                                final f = state.localFolders[i];
+                                return ListTile(
+                                  contentPadding: EdgeInsets.zero,
+                                  leading: Icon(Icons.folder_outlined, color: p.accent),
+                                  title: Text(f.path, maxLines: 1, overflow: TextOverflow.ellipsis),
+                                  subtitle: Text(formatTrackCountRu(f.trackCount)),
+                                  trailing: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      IconButton(
+                                        tooltip: 'Пересканировать',
+                                        icon: Icon(Icons.refresh, size: 18, color: p.textSecondary),
+                                        onPressed: () => controller.addLocalFolder(f.path),
+                                      ),
+                                      IconButton(
+                                        tooltip: 'Удалить',
+                                        icon: Icon(Icons.delete_outline, size: 18, color: p.danger),
+                                        onPressed: () => controller.removeLocalFolder(f.path),
+                                      ),
+                                    ],
+                                  ),
+                                );
+                              },
+                            ),
                     ),
                   ],
+                ),
+              5 => ValueListenableBuilder<Map<String, DownloadTaskState>>(
+                  valueListenable: services.downloads.tasks,
+                  builder: (_, map, _) {
+                    final list = map.values.toList();
+                    if (list.isEmpty) {
+                      return Center(
+                        child: Text('Активных загрузок нет',
+                            style: TextStyle(color: p.textSecondary, fontSize: 13)),
+                      );
+                    }
+                    return ListView.separated(
+                      itemCount: list.length,
+                      separatorBuilder: (_, _) => const SizedBox(height: 8),
+                      itemBuilder: (_, i) {
+                        final t = list[i];
+                        return StudioCard(
+                          padding: const EdgeInsets.all(12),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      '${t.title} — ${t.artist}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Text(
+                                    t.status == 'completed'
+                                        ? 'Готово'
+                                        : t.status == 'failed'
+                                            ? 'Ошибка'
+                                            : t.speedLabel,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      color: t.status == 'completed' ? p.statusGreen : p.textSecondary,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 8),
+                              LinearProgressIndicator(
+                                value: t.progress,
+                                backgroundColor: p.border,
+                                color: t.status == 'completed' ? p.statusGreen : p.accent,
+                                minHeight: 3,
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    );
+                  },
                 ),
               _ => ListView.builder(
                   itemCount: state.downloadedTracks.length,
@@ -585,20 +877,36 @@ class MobilePlaylistDetailScreen extends ConsumerWidget {
           ? Center(
               child: Text('Плейлист пуст', style: TextStyle(fontSize: 13, color: p.textSecondary)),
             )
-          : ListView.builder(
+          : ListView(
               padding: const EdgeInsets.all(12),
-              itemCount: tracks.length,
-              itemBuilder: (_, i) {
-                final t = tracks[i];
-                return ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  onTap: () => controller.playTrack(t, queue: tracks),
-                  leading: SonaArtwork(url: t.artworkUrl, size: 42, borderRadius: 6),
-                  title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-                  subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
-                  trailing: TrackMoreButton(track: t, playlistId: playlistId),
-                );
-              },
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: Row(
+                    children: [
+                      FilledButton.icon(
+                        style: FilledButton.styleFrom(backgroundColor: p.accent),
+                        onPressed: () => controller.playTrack(tracks.first, queue: tracks),
+                        icon: const Icon(Icons.play_arrow, size: 17),
+                        label: const Text('Играть'),
+                      ),
+                      const SizedBox(width: 12),
+                      Text(
+                        formatTrackCountRu(tracks.length),
+                        style: TextStyle(fontSize: 12, color: p.textSecondary),
+                      ),
+                    ],
+                  ),
+                ),
+                ...tracks.map((t) => ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      onTap: () => controller.playTrack(t, queue: tracks),
+                      leading: SonaArtwork(url: t.artworkUrl, size: 42, borderRadius: 6),
+                      title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                      subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
+                      trailing: TrackMoreButton(track: t, playlistId: playlistId),
+                    )),
+              ],
             ),
     );
   }
@@ -620,11 +928,14 @@ class MobileAlbumDetailScreen extends ConsumerWidget {
       appBar: AppBar(
         backgroundColor: p.shell,
         elevation: 0,
-        title: Text(album?.title ?? 'Альбом', style: const TextStyle(fontSize: 16)),
+        title: Text(
+          album?.title ?? (album?.isPlaylistCollection == true ? 'Плейлист' : 'Альбом'),
+          style: const TextStyle(fontSize: 16),
+        ),
         actions: [
           if (album != null && tracks.isNotEmpty)
             IconButton(
-              tooltip: 'Скачать альбом',
+              tooltip: album.isPlaylistCollection ? 'Скачать плейлист' : 'Скачать альбом',
               icon: const Icon(Icons.download_outlined, size: 20),
               onPressed: () => controller.downloadAlbum(SonaAlbum(
                 id: album.id,
@@ -654,14 +965,31 @@ class MobileAlbumDetailScreen extends ConsumerWidget {
                               children: [
                                 Text(album.title, maxLines: 2, overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
-                                Text('${album.artist} • ${tracks.length} треков',
+                                Text('${album.artist} • ${formatTrackCountRu(tracks.length)}',
                                     style: TextStyle(fontSize: 12, color: p.textSecondary)),
                                 const SizedBox(height: 8),
-                                FilledButton.icon(
-                                  style: FilledButton.styleFrom(backgroundColor: p.accent),
-                                  onPressed: () => controller.playTrack(tracks.first, queue: tracks),
-                                  icon: const Icon(Icons.play_arrow, size: 17),
-                                  label: const Text('Играть'),
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 6,
+                                  children: [
+                                    FilledButton.icon(
+                                      style: FilledButton.styleFrom(backgroundColor: p.accent),
+                                      onPressed: () => controller.playTrack(tracks.first, queue: tracks),
+                                      icon: const Icon(Icons.play_arrow, size: 17),
+                                      label: const Text('Играть'),
+                                    ),
+                                    OutlinedButton.icon(
+                                      onPressed: () {
+                                        final audio = ref.read(sonaServicesProvider).audio;
+                                        for (final t in tracks) {
+                                          audio.addToQueue(t);
+                                        }
+                                        controller.showToast('Добавлено в очередь (${tracks.length})');
+                                      },
+                                      icon: const Icon(Icons.queue_music, size: 16),
+                                      label: const Text('В очередь'),
+                                    ),
+                                  ],
                                 ),
                               ],
                             ),
@@ -914,10 +1242,16 @@ class _MobileSettingsScreenState extends ConsumerState<MobileSettingsScreen> {
                 valueListenable: audio.crossfadeSeconds,
                 builder: (_, cf, _) => Row(
                   children: [
-                    Text('Crossfade: ${cf.toStringAsFixed(0)} сек',
+                    Text('Плавный переход (Fade): ${cf.toStringAsFixed(1)} сек',
                         style: TextStyle(fontSize: 12, color: p.textSecondary)),
                     Expanded(
-                      child: Slider(min: 0, max: 12, divisions: 12, value: cf, onChanged: audio.setCrossfade),
+                      child: Slider(
+                        min: 0,
+                        max: 4,
+                        divisions: 8,
+                        value: cf.clamp(0.0, 4.0),
+                        onChanged: audio.setCrossfade,
+                      ),
                     ),
                   ],
                 ),

@@ -52,6 +52,9 @@ class Win32Window {
   // If true, closing this window will quit the application.
   void SetQuitOnClose(bool quit_on_close);
 
+  // Sync window frame dark mode ("dark", "light", or "system").
+  void SetThemeMode(const std::string& mode);
+
   // Return a RECT representing the bounds of the current client area.
   RECT GetClientArea();
 
@@ -87,8 +90,10 @@ class Win32Window {
   // Retrieves a class instance pointer for |window|
   static Win32Window* GetThisFromHandle(HWND const window) noexcept;
 
-  // Update the window frame's theme to match the system theme.
-  static void UpdateTheme(HWND const window);
+  // Update the window frame's theme to match Sona / system theme.
+  void UpdateTheme(HWND const window);
+
+  std::string theme_mode_ = "dark";
 
   bool quit_on_close_ = false;
 
