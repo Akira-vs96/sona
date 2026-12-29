@@ -468,10 +468,10 @@ Radiohead - Creep
       expect(first?.codec, 'OPUS');
       expect(source.cachedStreamRouteName, 'tvEmbedded');
       expect(calledClients, [
-        'VISIONOS',
         'IOS',
         'ANDROID',
         'ANDROID_VR',
+        'VISIONOS',
         'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
       ]);
 

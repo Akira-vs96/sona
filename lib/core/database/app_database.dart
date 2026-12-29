@@ -127,9 +127,16 @@ class SonaDatabase {
         track_id TEXT NOT NULL,
         played_at INTEGER NOT NULL,
         position_ms INTEGER NOT NULL DEFAULT 0,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        deleted_at INTEGER
       );
     ''');
+    final histCols = (await _db.customSelect('PRAGMA table_info(play_history)').get())
+        .map((r) => r.read<String>('name'))
+        .toSet();
+    if (!histCols.contains('deleted_at')) {
+      await _db.customStatement('ALTER TABLE play_history ADD COLUMN deleted_at INTEGER;');
+    }
     await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_history_played ON play_history(played_at DESC);');
 
     await _db.customStatement('''
@@ -642,7 +649,7 @@ class SonaDatabase {
           ELSE tracks.artwork_url
         END,
         format = CASE WHEN tracks.format = '' AND excluded.format != '' THEN excluded.format ELSE tracks.format END,
-        deleted_at = NULL
+        deleted_at = CASE WHEN tracks.deleted_at IS NOT NULL AND tracks.deleted_at >= excluded.updated_at THEN tracks.deleted_at ELSE NULL END
       ''',
       [
         trackId,
@@ -715,7 +722,7 @@ class SonaDatabase {
     final rows = await _db.customSelect(
       hasSince
           ? '''
-            SELECT ph.id, ph.track_id, ph.played_at, ph.position_ms, ph.updated_at,
+            SELECT ph.id, ph.track_id, ph.played_at, ph.position_ms, ph.updated_at, ph.deleted_at,
                    t.title, t.artist, t.album, t.duration_ms, t.artwork_url, t.cloud_artwork_url, t.source_type, t.format
             FROM play_history ph
             LEFT JOIN tracks t ON t.id = ph.track_id
@@ -723,7 +730,7 @@ class SonaDatabase {
             ORDER BY ph.played_at DESC LIMIT ?
             '''
           : '''
-            SELECT ph.id, ph.track_id, ph.played_at, ph.position_ms, ph.updated_at,
+            SELECT ph.id, ph.track_id, ph.played_at, ph.position_ms, ph.updated_at, ph.deleted_at,
                    t.title, t.artist, t.album, t.duration_ms, t.artwork_url, t.cloud_artwork_url, t.source_type, t.format
             FROM play_history ph
             LEFT JOIN tracks t ON t.id = ph.track_id
@@ -734,6 +741,7 @@ class SonaDatabase {
     return rows.map((r) {
       final playedAtMs = r.read<int>('played_at');
       final updatedAtMs = r.read<int>('updated_at');
+      final deletedAtMs = r.readNullable<int>('deleted_at');
       final trackId = r.read<String>('track_id');
       final safeArt = SonaTrack.sanitizeRemoteArtworkUrl(
         r.readNullable<String>('artwork_url'),
@@ -752,7 +760,9 @@ class SonaDatabase {
         'source_type': r.readNullable<String>('source_type') ?? (trackId.startsWith('local_') ? 'local' : 'online'),
         'format': r.readNullable<String>('format') ?? 'OPUS',
         'updated_at': DateTime.fromMillisecondsSinceEpoch(updatedAtMs, isUtc: true).toIso8601String(),
-        'deleted_at': null,
+        'deleted_at': deletedAtMs != null
+            ? DateTime.fromMillisecondsSinceEpoch(deletedAtMs, isUtc: true).toIso8601String()
+            : null,
       };
     }).toList(growable: false);
   }
@@ -773,7 +783,10 @@ class SonaDatabase {
     int? deletedAtMs,
   }) async {
     if (deletedAtMs != null) {
-      await _db.customStatement('DELETE FROM play_history WHERE id = ?', [id]);
+      await _db.customStatement(
+        'UPDATE play_history SET deleted_at = ?, updated_at = ? WHERE id = ? AND updated_at <= ?',
+        [deletedAtMs, updatedAtMs, id, updatedAtMs],
+      );
       return;
     }
     await _db.transaction(() async {
@@ -792,12 +805,13 @@ class SonaDatabase {
       }
       await _db.customStatement(
         '''
-        INSERT INTO play_history (id, track_id, played_at, position_ms, updated_at)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO play_history (id, track_id, played_at, position_ms, updated_at, deleted_at)
+        VALUES (?, ?, ?, ?, ?, NULL)
         ON CONFLICT(id) DO UPDATE SET
           played_at = excluded.played_at,
           position_ms = excluded.position_ms,
-          updated_at = excluded.updated_at
+          updated_at = excluded.updated_at,
+          deleted_at = NULL
         WHERE excluded.updated_at >= play_history.updated_at
         ''',
         [id, trackId, playedAtMs, positionMs, updatedAtMs],
@@ -1069,6 +1083,7 @@ class SonaDatabase {
       INNER JOIN (
         SELECT track_id, MAX(played_at) AS last_play
         FROM play_history
+        WHERE deleted_at IS NULL
         GROUP BY track_id
       ) h ON h.track_id = t.id
       WHERE t.deleted_at IS NULL
@@ -1078,6 +1093,22 @@ class SonaDatabase {
       variables: [Variable.withInt(limit)],
     ).get();
     return rows.map(_rowToTrack).toList(growable: false);
+  }
+
+  Future<void> removeFromPlayHistory(String trackId) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _db.customStatement(
+      'UPDATE play_history SET deleted_at = ?, updated_at = ? WHERE track_id = ? AND deleted_at IS NULL',
+      [now, now, trackId],
+    );
+  }
+
+  Future<void> clearPlayHistory() async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _db.customStatement(
+      'UPDATE play_history SET deleted_at = ?, updated_at = ? WHERE deleted_at IS NULL',
+      [now, now],
+    );
   }
 
   // Playlists
@@ -1177,13 +1208,36 @@ class SonaDatabase {
     });
   }
 
+  Future<void> softDeleteTrackFromLibrary(String trackId) async {
+    await softDeleteTracks([trackId]);
+  }
+
   Future<void> softDeleteTracks(List<String> trackIds) async {
     if (trackIds.isEmpty) return;
     final now = DateTime.now().millisecondsSinceEpoch;
     await _db.transaction(() async {
       for (final id in trackIds) {
         await _db.customStatement(
-          'UPDATE tracks SET deleted_at = ?, updated_at = ? WHERE id = ?',
+          'UPDATE tracks SET deleted_at = ?, updated_at = ?, is_favorite = 0, is_downloaded = 0, cached_path = NULL WHERE id = ?',
+          [now, now, id],
+        );
+        await _db.customStatement(
+          '''
+          INSERT INTO favorite_sync (track_id, is_favorite, updated_at, deleted_at)
+          VALUES (?, 0, ?, ?)
+          ON CONFLICT(track_id) DO UPDATE SET
+            is_favorite = 0,
+            updated_at = excluded.updated_at,
+            deleted_at = excluded.deleted_at
+          ''',
+          [id, now, now],
+        );
+        await _db.customStatement(
+          'UPDATE playlist_tracks SET deleted_at = ?, updated_at = ? WHERE track_id = ? AND deleted_at IS NULL',
+          [now, now, id],
+        );
+        await _db.customStatement(
+          'UPDATE play_history SET deleted_at = ?, updated_at = ? WHERE track_id = ? AND deleted_at IS NULL',
           [now, now, id],
         );
       }

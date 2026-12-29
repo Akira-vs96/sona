@@ -816,12 +816,54 @@ class SonaController extends StateNotifier<SonaAppState> {
     showToast('Удалено из кэша: ${track.title}');
   }
 
+  Future<void> deleteTrackFromLibrary(SonaTrack track, {bool deleteFromCloud = false}) async {
+    if (deleteFromCloud && track.cloudSynced && state.sync.isAuthenticated) {
+      try {
+        final quota = await services.cloud.deleteCloudTrack(track, serverUrl: state.sync.serverUrl);
+        state = state.copyWith(cloudQuota: quota);
+      } catch (_) {
+        showToast('Не удалось удалить трек из облака R2', isError: true);
+      }
+    }
+    // Delete ONLY cached offline copy — never delete user's local_path on disk.
+    final cachedPath = track.cachedPath;
+    if (cachedPath != null && cachedPath.isNotEmpty) {
+      final f = File(cachedPath);
+      if (await f.exists()) {
+        try {
+          await f.delete();
+        } catch (_) {}
+      }
+    }
+    await services.db.softDeleteTrackFromLibrary(track.id);
+    _patchSearchTrack(track.id, (t) => t.copyWith(clearCachedPath: true, isDownloaded: false, isFavorite: false));
+    await refreshLibrary();
+    _scheduleAutoSync();
+    showToast('Удалено из медиатеки: ${track.title}');
+  }
+
+  Future<void> removeFromHistory(String trackId) async {
+    await services.db.removeFromPlayHistory(trackId);
+    final recent = await services.db.getRecentlyPlayed(limit: 16);
+    state = state.copyWith(recentlyPlayed: recent);
+    _scheduleAutoSync();
+    showToast('Убрано из истории');
+  }
+
+  Future<void> clearPlayHistory() async {
+    await services.db.clearPlayHistory();
+    state = state.copyWith(recentlyPlayed: const []);
+    _scheduleAutoSync();
+    showToast('История прослушивания очищена');
+  }
+
   Future<void> deleteTracksFromLibrary(List<String> trackIds) async {
     if (trackIds.isEmpty) return;
     final idSet = trackIds.toSet();
     for (final t in state.tracks.where((t) => idSet.contains(t.id))) {
-      if (t.sourceType == TrackSourceType.online && t.cachedPath != null) {
-        final f = File(t.cachedPath!);
+      final cachedPath = t.cachedPath;
+      if (cachedPath != null && cachedPath.isNotEmpty) {
+        final f = File(cachedPath);
         if (await f.exists()) {
           try {
             await f.delete();
@@ -831,6 +873,7 @@ class SonaController extends StateNotifier<SonaAppState> {
     }
     await services.db.softDeleteTracks(trackIds);
     await refreshLibrary();
+    _scheduleAutoSync();
     showToast('Удалено треков: ${trackIds.length}');
   }
 

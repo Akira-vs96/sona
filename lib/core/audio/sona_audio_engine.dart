@@ -432,6 +432,10 @@ class SonaAudioEngine {
         unawaited(platform.setProperty('gapless-audio', 'yes'));
         unawaited(platform.setProperty('replaygain', 'track'));
         unawaited(platform.setProperty('audio-display', 'no'));
+        unawaited(platform.setProperty(
+          'demuxer-lavf-o',
+          'http_persistent=0,reconnect=1,reconnect_streamed=1,reconnect_delay_max=5',
+        ));
       }
 
       unawaited(player.setVolume(volume.value * 100.0));
@@ -458,17 +462,7 @@ class SonaAudioEngine {
       }));
 
       _subs.add(player.stream.duration.listen((dur) {
-        _lastKnownDuration = dur;
-        currentDuration.value = dur;
-        if (dur > Duration.zero) {
-          final cur = currentTrack.value;
-          if (cur != null && cur.durationMs <= 0) {
-            currentTrack.value = cur.copyWith(durationMs: dur.inMilliseconds);
-          }
-        }
-        if (lifecycle.isUiActive.value) {
-          progress.value = PlaybackProgress(position: _lastKnownPosition, duration: dur);
-        }
+        unawaited(handleReportedDuration(dur));
       }));
 
       _subs.add(player.stream.completed.listen((done) {
@@ -533,17 +527,7 @@ class SonaAudioEngine {
         }
       },
       onDurationChanged: (dur) {
-        _lastKnownDuration = dur;
-        currentDuration.value = dur;
-        if (dur > Duration.zero) {
-          final cur = currentTrack.value;
-          if (cur != null && cur.durationMs <= 0) {
-            currentTrack.value = cur.copyWith(durationMs: dur.inMilliseconds);
-          }
-        }
-        if (lifecycle.isUiActive.value) {
-          progress.value = PlaybackProgress(position: _lastKnownPosition, duration: dur);
-        }
+        unawaited(handleReportedDuration(dur));
       },
       onCompleted: () {
         unawaited(_handleTrackCompleted());
@@ -556,6 +540,10 @@ class SonaAudioEngine {
       _mpvIpc = backend;
       await backend.setProperty('replaygain', replayGainEnabled.value ? 'track' : 'no');
       await backend.setProperty('gapless-audio', gaplessEnabled.value ? 'yes' : 'no');
+      await backend.setProperty(
+        'demuxer-lavf-o',
+        'http_persistent=0,reconnect=1,reconnect_streamed=1,reconnect_delay_max=5',
+      );
       _applyAudioFilters();
       debugPrint('SonaAudioEngine using mpv IPC fallback');
     }
@@ -593,7 +581,67 @@ class SonaAudioEngine {
     _syncProgressTimer();
   }
 
+  @visibleForTesting
+  static bool isSuspiciouslyShortDuration({
+    required Duration expected,
+    required Duration actual,
+  }) {
+    if (expected <= const Duration(seconds: 30) || actual <= Duration.zero) {
+      return false;
+    }
+    return actual < const Duration(seconds: 15) ||
+        actual.inMilliseconds < (expected.inMilliseconds * 0.25);
+  }
+
+  @visibleForTesting
+  Future<void> handleReportedDuration(Duration dur) async {
+    final cur = currentTrack.value;
+    final isLocalFile = cur?.playableLocalUri != null &&
+        cur!.playableLocalUri!.isNotEmpty &&
+        File(cur.playableLocalUri!).existsSync();
+
+    if (cur != null &&
+        !isLocalFile &&
+        isSuspiciouslyShortDuration(
+          expected: Duration(milliseconds: cur.durationMs),
+          actual: dur,
+        )) {
+      debugPrint(
+        'SonaAudioEngine: ignoring truncated duration ${dur.inSeconds}s '
+        '(expected ${cur.durationMs ~/ 1000}s) for "${cur.title}" '
+        'on route ${_currentStreamRouteName ?? "unknown"}',
+      );
+      unawaited(_handlePlaybackFailure('truncated_duration_${dur.inSeconds}s'));
+      return;
+    }
+
+    _lastKnownDuration = dur;
+    currentDuration.value = dur;
+    if (dur > Duration.zero && cur != null && cur.durationMs <= 0) {
+      currentTrack.value = cur.copyWith(durationMs: dur.inMilliseconds);
+    }
+    if (lifecycle.isUiActive.value) {
+      progress.value = PlaybackProgress(position: _lastKnownPosition, duration: dur);
+    }
+  }
+
   Future<void> _handleTrackCompleted() async {
+    final cur = currentTrack.value;
+    final isLocalFile = cur?.playableLocalUri != null &&
+        cur!.playableLocalUri!.isNotEmpty &&
+        File(cur.playableLocalUri!).existsSync();
+    if (cur != null &&
+        !isLocalFile &&
+        _failedStreamRoutes.length < _maxFallbackRetries &&
+        !_isRetryingStream &&
+        isSuspiciouslyShortDuration(
+          expected: Duration(milliseconds: cur.durationMs),
+          actual: _lastKnownPosition,
+        )) {
+      await _handlePlaybackFailure('premature_eof_${_lastKnownPosition.inSeconds}s');
+      return;
+    }
+
     if (sleepTimer.value.endOfTrack) {
       sleepTimer.value = const SleepTimerState();
       await pause();
@@ -682,6 +730,13 @@ class SonaAudioEngine {
             if (_lastKnownPosition > Duration.zero) {
               await mpvIpc.seek(_lastKnownPosition);
             }
+            _hasOpenedCurrentInPlayer = true;
+            isPlaying.value = true;
+            seekRevision.value++;
+            _syncProgressTimer();
+            _notifyMetadataChanged();
+            return;
+          } else if (!_enableNativePlayer) {
             _hasOpenedCurrentInPlayer = true;
             isPlaying.value = true;
             seekRevision.value++;

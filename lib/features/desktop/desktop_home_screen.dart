@@ -82,6 +82,12 @@ class DesktopHomeScreen extends ConsumerWidget {
                   children: [
                     Text('Продолжить прослушивание', style: Theme.of(context).textTheme.headlineSmall),
                     const Spacer(),
+                    if (recentlyPlayed.isNotEmpty)
+                      TextButton.icon(
+                        onPressed: () => showClearHistoryDialog(context, ref),
+                        icon: Icon(Icons.history_toggle_off, size: 15, color: p.textSecondary),
+                        label: Text('Очистить историю', style: TextStyle(fontSize: 12, color: p.textSecondary)),
+                      ),
                     TextButton(
                       onPressed: () => controller.navigateDesktop(DesktopRoute.library),
                       child: Text('Показать все', style: TextStyle(fontSize: 12, color: p.textSecondary)),
@@ -118,33 +124,57 @@ class DesktopHomeScreen extends ConsumerWidget {
                       separatorBuilder: (_, _) => const SizedBox(width: 14),
                       itemBuilder: (ctx, i) {
                         final t = continueTracks[i];
-                        return InkWell(
-                          onTap: () => controller.playTrack(t, queue: continueTracks),
-                          borderRadius: BorderRadius.circular(8),
-                          child: SizedBox(
-                            width: 144,
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                SonaArtwork(url: t.effectiveArtworkUrl, size: 144, borderRadius: 8),
-                                const SizedBox(height: 8),
-                                Text(
-                                  t.title,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w500,
-                                    color: p.textPrimary,
+                        return GestureDetector(
+                          onSecondaryTapDown: (d) => showTrackContextMenu(
+                            ctx,
+                            ref,
+                            d.globalPosition,
+                            t,
+                            isHistoryItem: recentlyPlayed.isNotEmpty,
+                          ),
+                          child: InkWell(
+                            onTap: () => controller.playTrack(t, queue: continueTracks),
+                            borderRadius: BorderRadius.circular(8),
+                            child: SizedBox(
+                              width: 144,
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  SonaArtwork(url: t.effectiveArtworkUrl, size: 144, borderRadius: 8),
+                                  const SizedBox(height: 8),
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment: CrossAxisAlignment.start,
+                                          children: [
+                                            Text(
+                                              t.title,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                fontSize: 13,
+                                                fontWeight: FontWeight.w500,
+                                                color: p.textPrimary,
+                                              ),
+                                            ),
+                                            Text(
+                                              t.artist,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(fontSize: 11, color: p.textSecondary),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                      TrackMoreButton(
+                                        track: t,
+                                        isHistoryItem: recentlyPlayed.isNotEmpty,
+                                      ),
+                                    ],
                                   ),
-                                ),
-                                Text(
-                                  t.artist,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(fontSize: 11, color: p.textSecondary),
-                                ),
-                              ],
+                                ],
+                              ),
                             ),
                           ),
                         );

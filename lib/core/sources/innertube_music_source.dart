@@ -75,10 +75,10 @@ class InnerTubeMusicSource implements MusicSource {
 
   List<_StreamRoute> _orderedStreamRoutes() {
     const defaults = [
-      _StreamRoute.visionOs,
       _StreamRoute.ios,
       _StreamRoute.android,
       _StreamRoute.androidVr,
+      _StreamRoute.visionOs,
       _StreamRoute.tvEmbedded,
       _StreamRoute.piped,
       _StreamRoute.invidious,
@@ -519,7 +519,12 @@ class InnerTubeMusicSource implements MusicSource {
           bitrateKbps: quality == StreamingQuality.kbps192 ? 128 : 192,
           mimeType: 'application/x-mpegURL',
           isHls: true,
-          headers: const {'User-Agent': _kVisionOsUserAgent},
+          headers: {
+            'User-Agent': _kVisionOsUserAgent,
+            'Origin': 'https://www.youtube.com',
+            'Referer': 'https://www.youtube.com/',
+            if (_webSessionCookie != null) 'Cookie': _webSessionCookie!,
+          },
         );
       }
       if (status == 'LOGIN_REQUIRED' && attempt == 0) continue;

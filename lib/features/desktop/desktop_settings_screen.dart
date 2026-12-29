@@ -5,6 +5,7 @@ import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
 import 'package:sona/shared/widgets/eq_panel.dart';
 import 'package:sona/shared/widgets/studio_badges.dart';
+import 'package:sona/shared/widgets/track_context_menu.dart';
 
 class DesktopSettingsScreen extends ConsumerStatefulWidget {
   const DesktopSettingsScreen({super.key});
@@ -405,10 +406,21 @@ class _DesktopSettingsScreenState extends ConsumerState<DesktopSettingsScreen> {
                               ),
                             ],
                           ),
-                          OutlinedButton.icon(
-                            onPressed: controller.clearCache,
-                            icon: Icon(Icons.delete_sweep_outlined, size: 16, color: p.danger),
-                            label: Text('Очистить кэш (${state.cacheUsedGb.toStringAsFixed(2)} ГБ)'),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: [
+                              OutlinedButton.icon(
+                                onPressed: controller.clearCache,
+                                icon: Icon(Icons.delete_sweep_outlined, size: 16, color: p.danger),
+                                label: Text('Очистить кэш (${state.cacheUsedGb.toStringAsFixed(2)} ГБ)'),
+                              ),
+                              OutlinedButton.icon(
+                                onPressed: () => showClearHistoryDialog(context, ref),
+                                icon: Icon(Icons.history_toggle_off, size: 16, color: p.textSecondary),
+                                label: const Text('Очистить историю прослушивания'),
+                              ),
+                            ],
                           ),
                           const SizedBox(height: 14),
                           Text('Тема оформления', style: TextStyle(fontSize: 12, color: p.textSecondary)),

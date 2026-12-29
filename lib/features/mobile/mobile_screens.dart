@@ -104,7 +104,18 @@ class MobileHomeScreen extends ConsumerWidget {
           ),
           const SizedBox(height: 14),
         ],
-        Text('Продолжить прослушивание', style: Theme.of(context).textTheme.titleMedium),
+        Row(
+          children: [
+            Expanded(
+              child: Text('Продолжить прослушивание', style: Theme.of(context).textTheme.titleMedium),
+            ),
+            if (recentlyPlayed.isNotEmpty)
+              TextButton(
+                onPressed: () => showClearHistoryDialog(context, ref),
+                child: Text('Очистить', style: TextStyle(fontSize: 12, color: p.textSecondary)),
+              ),
+          ],
+        ),
         const SizedBox(height: 10),
         if (gridTracks.isEmpty)
           StudioCard(
@@ -132,8 +143,24 @@ class MobileHomeScreen extends ConsumerWidget {
                   children: [
                     Expanded(child: SonaArtwork(url: t.effectiveArtworkUrl, size: 160, borderRadius: 8)),
                     const SizedBox(height: 6),
-                    Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500)),
-                    Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: p.textSecondary)),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500)),
+                              Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: p.textSecondary)),
+                            ],
+                          ),
+                        ),
+                        TrackMoreButton(
+                          track: t,
+                          isHistoryItem: recentlyPlayed.isNotEmpty,
+                          iconSize: 15,
+                        ),
+                      ],
+                    ),
                   ],
                 ),
               );
@@ -1577,10 +1604,21 @@ class _MobileSettingsScreenState extends ConsumerState<MobileSettingsScreen> {
                   ),
                 ],
               ),
-              OutlinedButton.icon(
-                onPressed: controller.clearCache,
-                icon: Icon(Icons.delete_sweep_outlined, size: 16, color: p.danger),
-                label: const Text('Очистить кэш'),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: controller.clearCache,
+                    icon: Icon(Icons.delete_sweep_outlined, size: 16, color: p.danger),
+                    label: const Text('Очистить кэш'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () => showClearHistoryDialog(context, ref),
+                    icon: Icon(Icons.history_toggle_off, size: 16, color: p.textSecondary),
+                    label: const Text('Очистить историю прослушивания'),
+                  ),
+                ],
               ),
             ],
           ),
