@@ -60,6 +60,7 @@ class SonaTrack {
   String get sourceTag {
     if (sourceType == TrackSourceType.local) return 'LOCAL';
     if (id.startsWith('sc_')) return 'SC';
+    if (id.startsWith('au_')) return 'AU';
     if (id.startsWith('yt_')) return 'YT';
     return 'ONLINE';
   }

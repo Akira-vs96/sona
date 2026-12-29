@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:sona/core/import/playlist_import_service.dart';
 import 'package:sona/core/models/sona_models.dart';
+import 'package:sona/core/sources/audius_music_source.dart';
 import 'package:sona/core/sources/composite_music_source.dart';
 import 'package:sona/core/sources/download_manager.dart';
 import 'package:sona/core/sources/innertube_music_source.dart';
@@ -350,6 +351,11 @@ Radiohead - Creep
           });
         }
         if (opts.uri.path.contains('/player')) {
+          final data = opts.data as Map<String, dynamic>;
+          final clientName = data['context']?['client']?['clientName'] as String?;
+          if (clientName != 'IOS') {
+            return _jsonResponse({'error': 'skip non-ios'}, statusCode: 403);
+          }
           final headerVd = opts.headers['X-Goog-Visitor-Id'] as String?;
           seenVisitorHeaders.add(headerVd);
           if (headerVd == 'IOS_TOKEN_1') {
@@ -461,13 +467,91 @@ Radiohead - Creep
       expect(first?.url, 'https://cdn.example.com/audio.opus');
       expect(first?.codec, 'OPUS');
       expect(source.cachedStreamRouteName, 'tvEmbedded');
-      expect(calledClients, ['IOS', 'ANDROID', 'ANDROID_VR', 'TVHTML5_SIMPLY_EMBEDDED_PLAYER']);
+      expect(calledClients, [
+        'VISIONOS',
+        'IOS',
+        'ANDROID',
+        'ANDROID_VR',
+        'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
+      ]);
 
       // Next call should try the cached working route FIRST (1 request total)
       calledClients.clear();
       final second = await source.resolveStream(track, StreamingQuality.flac);
       expect(second?.url, 'https://cdn.example.com/audio.opus');
       expect(calledClients, ['TVHTML5_SIMPLY_EMBEDDED_PLAYER']);
+    });
+
+    test('pickHlsAudioRendition extracts URI before TYPE=AUDIO and respects preferLow', () {
+      const manifest = '''
+#EXTM3U
+#EXT-X-MEDIA:URI="https://manifest.googlevideo.com/audio_low.m3u8",TYPE=AUDIO,GROUP-ID="233",NAME="English",DEFAULT=YES
+#EXT-X-MEDIA:URI="https://manifest.googlevideo.com/audio_high.m3u8",TYPE=AUDIO,GROUP-ID="234",NAME="English",DEFAULT=YES
+#EXT-X-MEDIA:URI="https://manifest.googlevideo.com/audio_alt.m3u8",TYPE=AUDIO,GROUP-ID="235",NAME="Spanish",DEFAULT=NO
+''';
+      expect(
+        pickHlsAudioRendition(manifest),
+        'https://manifest.googlevideo.com/audio_high.m3u8',
+      );
+      expect(
+        pickHlsAudioRendition(manifest, preferLow: true),
+        'https://manifest.googlevideo.com/audio_low.m3u8',
+      );
+    });
+
+    test('resolveStream prefers VISIONOS hlsManifestUrl and extracts audio-only playlist', () async {
+      final dio = Dio();
+      dio.httpClientAdapter = _MockHttpAdapter((opts) {
+        if (opts.uri.path.contains('/embed/')) {
+          return ResponseBody.fromString(
+            '"VISITOR_DATA":"VIS_TEST_123"',
+            200,
+            headers: const {
+              'content-type': ['text/html'],
+              'set-cookie': ['__Secure-YNID=abc123; Path=/; HttpOnly'],
+            },
+          );
+        }
+        if (opts.uri.path.contains('/player')) {
+          final data = opts.data as Map<String, dynamic>;
+          final clientName = data['context']['client']['clientName'] as String;
+          if (clientName == 'VISIONOS') {
+            return _jsonResponse({
+              'playabilityStatus': {'status': 'OK'},
+              'streamingData': {
+                'hlsManifestUrl': 'https://manifest.googlevideo.com/master.m3u8',
+              },
+            });
+          }
+        }
+        if (opts.uri.host == 'manifest.googlevideo.com' && opts.uri.path == '/master.m3u8') {
+          return ResponseBody.fromString(
+            '#EXTM3U\n#EXT-X-MEDIA:URI="https://manifest.googlevideo.com/audio_234.m3u8",TYPE=AUDIO,GROUP-ID="234",DEFAULT=YES\n',
+            200,
+            headers: const {
+              'content-type': ['application/x-mpegURL'],
+            },
+          );
+        }
+        return _jsonResponse({}, statusCode: 404);
+      });
+
+      final source = InnerTubeMusicSource(dio: dio);
+      const track = SonaTrack(
+        id: 'yt_vision01',
+        sourceType: TrackSourceType.online,
+        title: 'VisionOS Test',
+        artist: 'Artist',
+        album: 'Album',
+        durationMs: 200000,
+        format: 'STREAM',
+      );
+      final resolved = await source.resolveStream(track, StreamingQuality.flac);
+      expect(resolved?.url, 'https://manifest.googlevideo.com/audio_234.m3u8');
+      expect(resolved?.isHls, isTrue);
+      expect(resolved?.codec, 'AAC');
+      expect(resolved?.headers['User-Agent'], contains('Safari/605.1.15'));
+      expect(source.cachedStreamRouteName, 'visionOs');
     });
   });
 
@@ -609,6 +693,48 @@ seg2.m4s
         'https://cdn.test/track/high/seg1.m4s',
         'https://cdn.test/track/high/seg2.m4s',
       ]);
+    });
+
+    test('parseHlsPlaylist prefers EXT-X-MEDIA TYPE=AUDIO over EXT-X-STREAM-INF', () {
+      const master = '''
+#EXTM3U
+#EXT-X-MEDIA:URI="audio_234/index.m3u8",TYPE=AUDIO,GROUP-ID="234",DEFAULT=YES
+#EXT-X-STREAM-INF:BANDWIDTH=2000000
+video_1080/index.m3u8
+''';
+      final parsed = parseHlsPlaylist(master, Uri.parse('https://cdn.test/track/master.m3u8'));
+      expect(parsed.isMaster, isTrue);
+      expect(parsed.bestVariantUrl, 'https://cdn.test/track/audio_234/index.m3u8');
+    });
+
+    test('AudiusMusicSource parses search results and resolves stream URL', () async {
+      const sampleJson = '''
+{
+  "data": [
+    {
+      "id": "abc123",
+      "title": "Midnight Drive",
+      "duration": 215,
+      "user": {"name": "Synthwave Lab"},
+      "artwork": {"480x480": "https://cdn.audius.co/art480.jpg"}
+    }
+  ]
+}
+''';
+      final tracks = parseAudiusSearchJson(sampleJson, 10);
+      expect(tracks.length, 1);
+      expect(tracks.first.id, 'au_abc123');
+      expect(tracks.first.sourceTag, 'AU');
+      expect(tracks.first.artist, 'Synthwave Lab');
+      expect(tracks.first.durationMs, 215000);
+      expect(tracks.first.artworkUrl, 'https://cdn.audius.co/art480.jpg');
+
+      final audius = AudiusMusicSource();
+      expect(audius.supportsTrack(tracks.first), isTrue);
+      final resolved = await audius.resolveStream(tracks.first, StreamingQuality.flac);
+      expect(resolved?.url, 'https://api.audius.co/v1/tracks/abc123/stream?app_name=sona');
+      expect(resolved?.codec, 'MP3');
+      expect(resolved?.bitrateKbps, 320);
     });
   });
 

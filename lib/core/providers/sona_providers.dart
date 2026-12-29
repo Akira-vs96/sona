@@ -18,6 +18,7 @@ import 'package:sona/core/import/playlist_import_service.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/rust/sona_rust_bridge.dart';
 import 'package:sona/core/sources/artwork_cache.dart';
+import 'package:sona/core/sources/audius_music_source.dart';
 import 'package:sona/core/sources/composite_music_source.dart';
 import 'package:sona/core/sources/download_manager.dart';
 import 'package:sona/core/sources/innertube_music_source.dart';
@@ -243,9 +244,11 @@ class SonaServices {
     }
     final innerTube = InnerTubeMusicSource();
     final soundCloud = SoundCloudMusicSource();
+    final audius = AudiusMusicSource();
     final source = CompositeMusicSource(
       innerTube: innerTube,
       soundCloud: soundCloud,
+      audius: audius,
       localSearch: (q) => db.searchLocalTracks(q, filter: SourceFilter.local),
     );
     final importService = PlaylistImportService(compositeSource: source);

@@ -6,12 +6,15 @@ import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/sources/music_source.dart';
 import 'package:sona/core/sources/native_http_post.dart';
 
-enum _StreamRoute { ios, android, androidVr, tvEmbedded, piped, invidious }
+enum _StreamRoute { visionOs, ios, android, androidVr, tvEmbedded, piped, invidious }
+
+const _kVisionOsUserAgent =
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
 
 /// Hybrid online provider using YouTube Music InnerTube (WEB_REMIX) + standard
 /// YouTube InnerTube (WEB) video/remix search, multi-tier stream resolution
-/// (IOS -> ANDROID -> ANDROID_VR -> TV_EMBEDDED -> Piped -> Invidious) via the
-/// OS native TLS stack with session route caching and paginated playlists.
+/// (VISIONOS HLS -> IOS -> ANDROID -> ANDROID_VR -> TV_EMBEDDED -> Piped -> Invidious)
+/// via the OS native TLS stack with session route caching and paginated playlists.
 class InnerTubeMusicSource implements MusicSource {
   InnerTubeMusicSource({Dio? dio})
       : _useNativeHttp = dio == null,
@@ -31,6 +34,9 @@ class InnerTubeMusicSource implements MusicSource {
   String? _workingPipedInstance;
   String? _workingInvidiousInstance;
   String? _iosVisitorData;
+  String? _webSessionCookie;
+  String? _webSessionVisitorData;
+  DateTime? _webSessionFetchedAt;
 
   static const _pipedInstances = [
     'https://pipedapi.kavin.rocks',
@@ -67,6 +73,7 @@ class InnerTubeMusicSource implements MusicSource {
 
   List<_StreamRoute> _orderedStreamRoutes() {
     const defaults = [
+      _StreamRoute.visionOs,
       _StreamRoute.ios,
       _StreamRoute.android,
       _StreamRoute.androidVr,
@@ -347,6 +354,7 @@ class InnerTubeMusicSource implements MusicSource {
       ResolvedStream? resolved;
       try {
         resolved = switch (route) {
+          _StreamRoute.visionOs => await _resolveViaVisionOs(videoId, quality),
           _StreamRoute.ios => await _resolveViaIos(videoId, quality),
           _StreamRoute.android => await _resolveViaAndroid(videoId, quality),
           _StreamRoute.androidVr => await _resolveViaAndroidVr(videoId, quality),
@@ -367,6 +375,144 @@ class InnerTubeMusicSource implements MusicSource {
       }
     }
     return null;
+  }
+
+  /// Bootstraps anonymous web session cookies + VISITOR_DATA from the embed page.
+  Future<void> _ensureWebSession({bool forceRefresh = false}) async {
+    final fetchedAt = _webSessionFetchedAt;
+    if (!forceRefresh &&
+        _webSessionCookie != null &&
+        fetchedAt != null &&
+        DateTime.now().difference(fetchedAt) < const Duration(minutes: 30)) {
+      return;
+    }
+    const headers = {
+      'Cookie': 'PREF=hl=en&tz=UTC; SOCS=CAI',
+      'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    };
+    const embedUrl = 'https://www.youtube.com/embed/dQw4w9WgXcQ';
+    try {
+      String body = '';
+      List<String> setCookies = const [];
+
+      if (_useNativeHttp) {
+        final nativeResp = await nativeGetText(embedUrl, headers);
+        if (nativeResp != null && nativeResp.body.isNotEmpty) {
+          body = nativeResp.body;
+          setCookies = nativeResp.setCookies;
+        }
+      }
+
+      if (body.isEmpty) {
+        final resp = await _dio.get<String>(
+          embedUrl,
+          options: Options(
+            responseType: ResponseType.plain,
+            receiveTimeout: const Duration(seconds: 6),
+            headers: headers,
+          ),
+        );
+        body = resp.data ?? '';
+        setCookies = resp.headers.map['set-cookie'] ?? const <String>[];
+      }
+
+      final pairs = <String>['PREF=hl=en&tz=UTC', 'SOCS=CAI'];
+      for (final c in setCookies) {
+        final pair = c.split(';').first.trim();
+        if (pair.contains('=')) pairs.add(pair);
+      }
+      final vd = RegExp(r'"(?:VISITOR_DATA|visitorData)"\s*:\s*"([^"]+)"').firstMatch(body)?.group(1);
+      _webSessionCookie = pairs.join('; ');
+      _webSessionVisitorData = vd;
+      _webSessionFetchedAt = DateTime.now();
+    } catch (_) {}
+  }
+
+  /// VISIONOS client returns an HLS manifest whose audio-only playlist plays
+  /// reliably in libmpv (direct `googlevideo` URLs from IOS/ANDROID get 403).
+  Future<ResolvedStream?> _resolveViaVisionOs(String videoId, StreamingQuality quality) async {
+    for (var attempt = 0; attempt < 2; attempt++) {
+      await _ensureWebSession(forceRefresh: attempt > 0);
+      final vd = _webSessionVisitorData;
+      final data = await _postPlayerJson(
+        'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+        {
+          'context': {
+            'client': {
+              'clientName': 'VISIONOS',
+              'clientVersion': '1.02',
+              'deviceMake': 'Apple',
+              'deviceModel': 'RealityDevice17,1',
+              'userAgent': _kVisionOsUserAgent,
+              'osName': 'visionOS',
+              'osVersion': '26.5.23O471',
+              'hl': 'en',
+              'timeZone': 'UTC',
+              'utcOffsetMinutes': 0,
+            },
+          },
+          'videoId': videoId,
+          'playbackContext': {
+            'contentPlaybackContext': {'html5Preference': 'HTML5_PREF_WANTS'},
+          },
+          'contentCheckOk': true,
+          'racyCheckOk': true,
+        },
+        {
+          'Content-Type': 'application/json',
+          'User-Agent': _kVisionOsUserAgent,
+          'Origin': 'https://www.youtube.com',
+          'X-YouTube-Client-Name': '101',
+          'X-YouTube-Client-Version': '1.02',
+          if (_webSessionCookie != null) 'Cookie': _webSessionCookie!,
+          if (vd != null && vd.isNotEmpty) 'X-Goog-Visitor-Id': vd,
+        },
+      );
+      final status = data?['playabilityStatus']?['status'] as String?;
+      final hlsUrl = data?['streamingData']?['hlsManifestUrl'] as String?;
+      if (hlsUrl != null && hlsUrl.isNotEmpty) {
+        final audioUrl = await _pickHlsAudioPlaylist(hlsUrl, quality);
+        return ResolvedStream(
+          url: audioUrl ?? hlsUrl,
+          codec: 'AAC',
+          bitrateKbps: quality == StreamingQuality.kbps192 ? 128 : 192,
+          mimeType: 'application/x-mpegURL',
+          isHls: true,
+          headers: const {'User-Agent': _kVisionOsUserAgent},
+        );
+      }
+      if (status == 'LOGIN_REQUIRED' && attempt == 0) continue;
+      break;
+    }
+    return null;
+  }
+
+  Future<String?> _pickHlsAudioPlaylist(String masterUrl, StreamingQuality quality) async {
+    const headers = {'User-Agent': _kVisionOsUserAgent};
+    try {
+      String? body;
+      if (_useNativeHttp) {
+        final nativeResp = await nativeGetText(masterUrl, headers);
+        if (nativeResp != null && nativeResp.body.isNotEmpty) {
+          body = nativeResp.body;
+        }
+      }
+      if (body == null || body.isEmpty) {
+        final resp = await _dio.get<String>(
+          masterUrl,
+          options: Options(
+            responseType: ResponseType.plain,
+            receiveTimeout: const Duration(seconds: 6),
+            headers: headers,
+          ),
+        );
+        body = resp.data;
+      }
+      return pickHlsAudioRendition(body ?? '', preferLow: quality == StreamingQuality.kbps192);
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<ResolvedStream?> _resolveViaAndroid(String videoId, StreamingQuality quality) async {
@@ -1476,6 +1622,36 @@ ResolvedStream? pickBestPipedAudioFormat(List<dynamic> streams, StreamingQuality
     bitrateKbps: bitrate != null && bitrate > 0 ? (bitrate / 1000).round() : null,
     mimeType: mime,
   );
+}
+
+/// Pure selector for extracting an audio-only rendition URI from an HLS master
+/// playlist (`#EXT-X-MEDIA:...TYPE=AUDIO...`). Handles any attribute order
+/// (YouTube places `URI="..."` before `TYPE=AUDIO`).
+String? pickHlsAudioRendition(String m3u8Content, {bool preferLow = false}) {
+  final candidates = <({String uri, int groupRank, bool isDefault})>[];
+  final uriRegex = RegExp(r'URI="([^"]+)"');
+  final groupRegex = RegExp(r'GROUP-ID="([^"]+)"');
+
+  for (final rawLine in m3u8Content.split(RegExp(r'\r?\n'))) {
+    final line = rawLine.trim();
+    if (!line.startsWith('#EXT-X-MEDIA:') || !line.contains('TYPE=AUDIO')) continue;
+    final uriMatch = uriRegex.firstMatch(line);
+    final uri = uriMatch?.group(1);
+    if (uri == null || uri.isEmpty) continue;
+
+    final groupId = groupRegex.firstMatch(line)?.group(1) ?? '';
+    final numericGroup = int.tryParse(RegExp(r'\d+').firstMatch(groupId)?.group(0) ?? '') ?? 0;
+    final isDefault = line.contains('DEFAULT=YES');
+    candidates.add((uri: uri, groupRank: numericGroup, isDefault: isDefault));
+  }
+
+  if (candidates.isEmpty) return null;
+
+  candidates.sort((a, b) {
+    if (a.isDefault != b.isDefault) return a.isDefault ? -1 : 1;
+    return preferLow ? a.groupRank.compareTo(b.groupRank) : b.groupRank.compareTo(a.groupRank);
+  });
+  return candidates.first.uri;
 }
 
 /// Backward-compatible helper returning only the resolved URL string.

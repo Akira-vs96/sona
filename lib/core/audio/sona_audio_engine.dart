@@ -6,6 +6,7 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:sona/core/audio/lifecycle_controller.dart';
+import 'package:sona/core/audio/mpv_ipc_backend.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/sources/music_source.dart';
 
@@ -49,6 +50,8 @@ class SonaAudioEngine {
   final Random _rng;
 
   Player? _player;
+  MpvIpcBackend? _mpvIpc;
+  Future<void>? _mpvIpcInitFuture;
   final List<StreamSubscription<dynamic>> _subs = [];
   Timer? _progressTimer;
   Timer? _sleepTimer;
@@ -153,6 +156,7 @@ class SonaAudioEngine {
         final clamped = vol.clamp(0.0, 1.0);
         volume.value = clamped;
         unawaited(_player?.setVolume(clamped * 100.0));
+        unawaited(_mpvIpc?.setVolume(clamped * 100.0));
       }
 
       final dev = settings['audio_device'];
@@ -199,6 +203,8 @@ class SonaAudioEngine {
         final platform = _player?.platform;
         if (platform is NativePlayer) {
           unawaited(platform.setProperty('replaygain', enabled ? 'track' : 'no'));
+        } else if (_mpvIpc != null) {
+          unawaited(_mpvIpc!.setProperty('replaygain', enabled ? 'track' : 'no'));
         }
       }
 
@@ -209,6 +215,8 @@ class SonaAudioEngine {
         final platform = _player?.platform;
         if (platform is NativePlayer) {
           unawaited(platform.setProperty('gapless-audio', enabled ? 'yes' : 'no'));
+        } else if (_mpvIpc != null) {
+          unawaited(_mpvIpc!.setProperty('gapless-audio', enabled ? 'yes' : 'no'));
         }
       }
 
@@ -361,6 +369,17 @@ class SonaAudioEngine {
         }
       }));
 
+      _subs.add(player.stream.error.listen((err) {
+        final msg = err.trim();
+        if (msg.isEmpty) return;
+        debugPrint('SonaAudioEngine playback error: $msg');
+        isPlaying.value = false;
+        _hasOpenedCurrentInPlayer = false;
+        _syncProgressTimer();
+        onPlaybackError?.call('Ошибка воспроизведения: $msg');
+        _notifyMetadataChanged();
+      }));
+
       _subs.add(player.stream.audioDevices.listen((devices) {
         final names = devices.map((d) => d.description.isNotEmpty ? d.description : d.name).toList();
         if (names.isNotEmpty) {
@@ -382,6 +401,56 @@ class SonaAudioEngine {
       _applyAudioFilters();
     } catch (e) {
       debugPrint('SonaAudioEngine init warning: $e');
+      if (Platform.isLinux || Platform.isMacOS) {
+        _mpvIpcInitFuture = _initMpvIpcFallback();
+      }
+    }
+  }
+
+  Future<void> _initMpvIpcFallback() async {
+    final backend = await MpvIpcBackend.start(
+      initialVolumePercent: volume.value * 100.0,
+      onPlayingChanged: (playing) {
+        isPlaying.value = playing;
+        _syncProgressTimer();
+        _notifyMetadataChanged();
+      },
+      onBufferingChanged: (buf) {
+        isBuffering.value = buf;
+      },
+      onPositionChanged: (pos) {
+        _lastKnownPosition = pos;
+        if (isPlaying.value) {
+          final now = DateTime.now();
+          if (now.difference(_lastPositionPersistAt).inSeconds >= 5) {
+            _lastPositionPersistAt = now;
+            _schedulePersist({'audio_position_ms': pos.inMilliseconds.toString()});
+          }
+        }
+      },
+      onDurationChanged: (dur) {
+        _lastKnownDuration = dur;
+        if (lifecycle.isUiActive.value) {
+          progress.value = PlaybackProgress(position: _lastKnownPosition, duration: dur);
+        }
+      },
+      onCompleted: () {
+        unawaited(_handleTrackCompleted());
+      },
+      onError: (msg) {
+        isPlaying.value = false;
+        _hasOpenedCurrentInPlayer = false;
+        _syncProgressTimer();
+        onPlaybackError?.call(msg);
+        _notifyMetadataChanged();
+      },
+    );
+    if (backend != null) {
+      _mpvIpc = backend;
+      await backend.setProperty('replaygain', replayGainEnabled.value ? 'track' : 'no');
+      await backend.setProperty('gapless-audio', gaplessEnabled.value ? 'yes' : 'no');
+      _applyAudioFilters();
+      debugPrint('SonaAudioEngine using mpv IPC fallback');
     }
   }
 
@@ -495,6 +564,7 @@ class SonaAudioEngine {
 
     final localUri = track.playableLocalUri;
     String? targetUri;
+    Map<String, String> streamHeaders = const {};
     SonaTrack effectiveTrack = track;
     if (localUri != null && localUri.isNotEmpty && File(localUri).existsSync()) {
       targetUri = localUri;
@@ -504,6 +574,7 @@ class SonaAudioEngine {
         final resolved = await musicSource.resolveStream(track, streamingQuality.value);
         targetUri = resolved?.url;
         if (resolved != null) {
+          streamHeaders = resolved.headers;
           effectiveTrack = track.copyWith(
             format: resolved.codec,
             bitrateKbps: resolved.bitrateKbps ?? track.bitrateKbps,
@@ -527,13 +598,18 @@ class SonaAudioEngine {
       return;
     }
 
+    if (_player == null && _mpvIpc == null && _mpvIpcInitFuture != null) {
+      await _mpvIpcInitFuture;
+    }
+
     final player = _player;
+    final mpvIpc = _mpvIpc;
     if (player != null) {
       try {
         if (crossfadeSeconds.value > 0.2 && isPlaying.value) {
-          await _crossfadeOpen(player, targetUri);
+          await _crossfadeOpen(player, targetUri, headers: streamHeaders);
         } else {
-          await player.open(Media(targetUri), play: true);
+          await player.open(Media(targetUri, httpHeaders: streamHeaders), play: true);
         }
         if (initialPosition > Duration.zero) {
           await player.seek(initialPosition);
@@ -546,8 +622,28 @@ class SonaAudioEngine {
         _notifyMetadataChanged();
         return;
       }
+    } else if (mpvIpc != null) {
+      try {
+        await mpvIpc.open(targetUri, headers: streamHeaders, play: true);
+        if (initialPosition > Duration.zero) {
+          await mpvIpc.seek(initialPosition);
+        }
+        _hasOpenedCurrentInPlayer = true;
+        isPlaying.value = true;
+      } catch (e) {
+        isPlaying.value = false;
+        onPlaybackError?.call('Ошибка воспроизведения «${track.title}»: $e');
+        _notifyMetadataChanged();
+        return;
+      }
+    } else if (_enableNativePlayer) {
+      isPlaying.value = false;
+      _hasOpenedCurrentInPlayer = false;
+      onPlaybackError?.call('Аудиодвижок недоступен: установите libmpv2 или mpv');
+      _notifyMetadataChanged();
+      return;
     } else {
-      // Headless / test mode
+      // Headless / unit test mode
       _hasOpenedCurrentInPlayer = true;
       isPlaying.value = true;
     }
@@ -557,7 +653,11 @@ class SonaAudioEngine {
     _notifyMetadataChanged();
   }
 
-  Future<void> _crossfadeOpen(Player player, String uri) async {
+  Future<void> _crossfadeOpen(
+    Player player,
+    String uri, {
+    Map<String, String> headers = const {},
+  }) async {
     _crossfadeTimer?.cancel();
     final targetVol = volume.value * 100.0;
     final fadeMs = (crossfadeSeconds.value * 400).round().clamp(150, 2000);
@@ -567,7 +667,7 @@ class SonaAudioEngine {
       await player.setVolume(targetVol * (i / steps));
       await Future<void>.delayed(stepDur);
     }
-    await player.open(Media(uri), play: true);
+    await player.open(Media(uri, httpHeaders: headers), play: true);
     for (var i = 1; i <= steps; i++) {
       await player.setVolume(targetVol * (i / steps));
       await Future<void>.delayed(stepDur);
@@ -584,6 +684,7 @@ class SonaAudioEngine {
 
   Future<void> pause() async {
     await _player?.pause();
+    await _mpvIpc?.pause();
     isPlaying.value = false;
     _syncProgressTimer();
     _schedulePersist({'audio_position_ms': _lastKnownPosition.inMilliseconds.toString()});
@@ -604,6 +705,7 @@ class SonaAudioEngine {
       return;
     }
     await _player?.play();
+    await _mpvIpc?.play();
     isPlaying.value = true;
     _syncProgressTimer();
     _notifyMetadataChanged();
@@ -614,6 +716,7 @@ class SonaAudioEngine {
     _lastKnownPosition = clamped;
     progress.value = PlaybackProgress(position: clamped, duration: _lastKnownDuration);
     await _player?.seek(clamped);
+    await _mpvIpc?.seek(clamped);
     _schedulePersist({'audio_position_ms': clamped.inMilliseconds.toString()});
     _notifyMetadataChanged();
   }
@@ -649,6 +752,7 @@ class SonaAudioEngine {
     final clamped = value.clamp(0.0, 1.0);
     volume.value = clamped;
     await _player?.setVolume(clamped * 100.0);
+    await _mpvIpc?.setVolume(clamped * 100.0);
     _schedulePersist({'audio_volume': clamped.toStringAsFixed(3)});
     _notifyMetadataChanged();
   }
@@ -762,6 +866,8 @@ class SonaAudioEngine {
     final platform = _player?.platform;
     if (platform is NativePlayer) {
       unawaited(platform.setProperty('replaygain', enabled ? 'track' : 'no'));
+    } else if (_mpvIpc != null) {
+      unawaited(_mpvIpc!.setProperty('replaygain', enabled ? 'track' : 'no'));
     }
     _schedulePersist({'audio_replay_gain': enabled ? '1' : '0'});
   }
@@ -771,6 +877,8 @@ class SonaAudioEngine {
     final platform = _player?.platform;
     if (platform is NativePlayer) {
       unawaited(platform.setProperty('gapless-audio', enabled ? 'yes' : 'no'));
+    } else if (_mpvIpc != null) {
+      unawaited(_mpvIpc!.setProperty('gapless-audio', enabled ? 'yes' : 'no'));
     }
     _schedulePersist({'audio_gapless': enabled ? '1' : '0'});
   }
@@ -825,9 +933,6 @@ class SonaAudioEngine {
   }
 
   void _applyAudioFilters() {
-    final platform = _player?.platform;
-    if (platform is! NativePlayer) return;
-
     final filters = <String>[];
     if (preampDb.value.abs() > 0.05) {
       filters.add('volume=${preampDb.value.toStringAsFixed(1)}dB');
@@ -840,7 +945,12 @@ class SonaAudioEngine {
       }
     }
     final afValue = filters.isEmpty ? '' : 'lavfi=[${filters.join(',')}]';
-    unawaited(platform.setProperty('af', afValue));
+    final platform = _player?.platform;
+    if (platform is NativePlayer) {
+      unawaited(platform.setProperty('af', afValue));
+    } else if (_mpvIpc != null) {
+      unawaited(_mpvIpc!.setProperty('af', afValue));
+    }
   }
 
   Future<void> dispose() async {
@@ -856,6 +966,7 @@ class SonaAudioEngine {
       await s.cancel();
     }
     await _player?.dispose();
+    await _mpvIpc?.dispose();
     currentTrack.dispose();
     isPlaying.dispose();
     isBuffering.dispose();

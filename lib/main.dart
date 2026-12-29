@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:media_kit/media_kit.dart';
+import 'package:path/path.dart' as p;
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
@@ -19,7 +20,9 @@ Future<void> main(List<String> args) async {
   PaintingBinding.instance.imageCache.maximumSize = 150;
 
   try {
-    MediaKit.ensureInitialized();
+    MediaKit.ensureInitialized(
+      libmpv: Platform.isLinux ? _findLinuxLibMpv() : null,
+    );
   } catch (e) {
     debugPrint('MediaKit init warning: $e');
   }
@@ -47,6 +50,24 @@ Future<void> main(List<String> args) async {
     startStopwatch.stop();
     debugPrint('SONA_COLD_START_FIRST_FRAME_MS=${startStopwatch.elapsedMilliseconds}');
   });
+}
+
+String? _findLinuxLibMpv() {
+  final exeDir = File(Platform.resolvedExecutable).parent.path;
+  final home = Platform.environment['HOME'];
+  final candidates = <String>[
+    p.join(exeDir, 'lib', 'libmpv.so.2'),
+    p.join(exeDir, 'lib', 'libmpv.so.1'),
+    p.join(exeDir, '..', 'lib', 'libmpv.so.2'),
+    if (home != null && home.isNotEmpty)
+      p.join(home, '.local', 'sysroot', 'usr', 'lib', 'x86_64-linux-gnu', 'libmpv.so.2'),
+  ];
+  for (final candidate in candidates) {
+    if (File(candidate).existsSync()) {
+      return candidate;
+    }
+  }
+  return null;
 }
 
 Future<void> _seedBenchmarkData(SonaServices services) async {

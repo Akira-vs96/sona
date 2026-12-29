@@ -1,26 +1,29 @@
 import 'package:sona/core/models/sona_models.dart';
+import 'package:sona/core/sources/audius_music_source.dart';
 import 'package:sona/core/sources/innertube_music_source.dart';
 import 'package:sona/core/sources/music_source.dart';
 import 'package:sona/core/sources/soundcloud_music_source.dart';
 
-/// Aggregates YouTube / YouTube Music, SoundCloud, and local tracks with
+/// Aggregates YouTube / YouTube Music, SoundCloud, Audius, and local tracks with
 /// smart deduplication and relevance ranking.
 class CompositeMusicSource implements MusicSource {
   CompositeMusicSource({
     required this.innerTube,
     required this.soundCloud,
+    this.audius,
     this.localSearch,
   });
 
   final InnerTubeMusicSource innerTube;
   final SoundCloudMusicSource soundCloud;
+  final AudiusMusicSource? audius;
   final Future<List<SonaTrack>> Function(String query)? localSearch;
 
   @override
   String get id => 'composite';
 
   @override
-  String get displayName => 'YouTube + SoundCloud + Local';
+  String get displayName => 'YouTube + SoundCloud + Audius + Local';
 
   @override
   bool supportsTrack(SonaTrack track) => true;
@@ -69,13 +72,17 @@ class CompositeMusicSource implements MusicSource {
           localSearch != null ? localSearch!(trimmed) : Future.value(const <SonaTrack>[]),
           _safe(() => innerTube.searchWithMode(trimmed, limit: limit)),
           _safe(() => soundCloud.search(trimmed, limit: (limit ~/ 2).clamp(8, 15))),
+          audius != null
+              ? _safe(() => audius!.search(trimmed, limit: 8))
+              : Future.value(const SearchResults()),
         ]);
         final locals = futures[0] as List<SonaTrack>;
         final yt = futures[1] as SearchResults;
         final sc = futures[2] as SearchResults;
+        final au = futures[3] as SearchResults;
 
         final ranked = deduplicateAndRankTracks(
-          [...locals, ...yt.tracks, ...sc.tracks],
+          [...locals, ...yt.tracks, ...sc.tracks, ...au.tracks],
           trimmed,
         );
         return SearchResults(
@@ -102,6 +109,9 @@ class CompositeMusicSource implements MusicSource {
 
   @override
   Future<ResolvedStream?> resolveStream(SonaTrack track, StreamingQuality quality) {
+    if (audius?.supportsTrack(track) == true) {
+      return audius!.resolveStream(track, quality);
+    }
     if (soundCloud.supportsTrack(track)) {
       return soundCloud.resolveStream(track, quality);
     }

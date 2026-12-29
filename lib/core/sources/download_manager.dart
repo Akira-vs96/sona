@@ -31,6 +31,30 @@ HlsPlaylist parseHlsPlaylist(String content, Uri baseUri) {
       .where((l) => l.isNotEmpty)
       .toList();
 
+  // Prefer audio-only #EXT-X-MEDIA:TYPE=AUDIO renditions (e.g. YouTube VISIONOS HLS)
+  final audioCandidates = <({String uri, int groupRank, bool isDefault})>[];
+  final uriRegex = RegExp(r'URI="([^"]+)"');
+  final groupRegex = RegExp(r'GROUP-ID="([^"]+)"');
+  for (final line in lines) {
+    if (!line.startsWith('#EXT-X-MEDIA:') || !line.contains('TYPE=AUDIO')) continue;
+    final uri = uriRegex.firstMatch(line)?.group(1);
+    if (uri == null || uri.isEmpty) continue;
+    final groupId = groupRegex.firstMatch(line)?.group(1) ?? '';
+    final numericGroup = int.tryParse(RegExp(r'\d+').firstMatch(groupId)?.group(0) ?? '') ?? 0;
+    final isDefault = line.contains('DEFAULT=YES');
+    audioCandidates.add((uri: uri, groupRank: numericGroup, isDefault: isDefault));
+  }
+  if (audioCandidates.isNotEmpty) {
+    audioCandidates.sort((a, b) {
+      if (a.isDefault != b.isDefault) return a.isDefault ? -1 : 1;
+      return b.groupRank.compareTo(a.groupRank);
+    });
+    return HlsPlaylist(
+      isMaster: true,
+      bestVariantUrl: baseUri.resolve(audioCandidates.first.uri).toString(),
+    );
+  }
+
   final isMaster = lines.any((l) => l.startsWith('#EXT-X-STREAM-INF'));
   if (isMaster) {
     String? bestUrl;
