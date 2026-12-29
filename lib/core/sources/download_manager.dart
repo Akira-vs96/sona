@@ -5,10 +5,13 @@ import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+import 'package:sona/core/audio/sona_stream_proxy.dart';
+import 'package:sona/core/audio/stream_diagnostics_log.dart';
 import 'package:sona/core/database/app_database.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/sources/artwork_cache.dart';
 import 'package:sona/core/sources/music_source.dart';
+import 'package:sona/core/sources/native_http_post.dart';
 
 /// Parsed HLS `.m3u8` playlist (either master variants or ordered media segments).
 class HlsPlaylist {
@@ -94,18 +97,45 @@ HlsPlaylist parseHlsPlaylist(String content, Uri baseUri) {
   return HlsPlaylist(isMaster: false, segmentUrls: segments);
 }
 
+class _DownloadHttpException implements Exception {
+  const _DownloadHttpException(this.message, {this.statusCode});
+  final String message;
+  final int? statusCode;
+  @override
+  String toString() => message;
+}
+
 class DownloadManager {
   DownloadManager({
     required this.db,
     required this.musicSource,
     Dio? dio,
-  }) : _dio = dio ?? Dio();
+    ProxyRangeFetcher? rangeFetcher,
+    ProxyTextFetcher? textFetcher,
+    bool? useNativeTransport,
+    this.chunkSizeBytes = 512 * 1024,
+    this.chunkTimeout = const Duration(seconds: 8),
+    StreamDiagnosticsLog? diagnostics,
+  })  : _dio = dio ?? Dio(),
+        _rangeFetcher = rangeFetcher ?? nativeFetchRange,
+        _textFetcher = textFetcher ?? nativeGetText,
+        _useNativeTransport = useNativeTransport ?? (dio == null || rangeFetcher != null),
+        _diagnostics = diagnostics ?? StreamDiagnosticsLog.instance;
 
   final SonaDatabase db;
   final MusicSource musicSource;
   final Dio _dio;
+  final ProxyRangeFetcher _rangeFetcher;
+  final ProxyTextFetcher _textFetcher;
+  final bool _useNativeTransport;
+  final int chunkSizeBytes;
+  final Duration chunkTimeout;
+  final StreamDiagnosticsLog _diagnostics;
   Future<ResolvedStream?> Function(SonaTrack track)? onResolveCloudStream;
   Future<void> Function(SonaTrack track)? onCloudTrackDownloaded;
+  Future<SonaTrack?> Function(SonaTrack track)? onAutoMatchLocalTrack;
+
+  static const int _maxFailoverAttempts = 8;
 
   final ValueNotifier<Map<String, DownloadTaskState>> tasks = ValueNotifier(const {});
   String? _cacheDirPath;
@@ -123,13 +153,34 @@ class DownloadManager {
     return dir.path;
   }
 
+  String _friendlyFailureReason(Object e) {
+    if (e is _DownloadHttpException) {
+      if (e.statusCode == 403) return 'Сервер отклонил загрузку (403)';
+      if (e.statusCode == 404) return 'Аудиопоток не найден (404)';
+    }
+    final s = e.toString().toLowerCase();
+    if (s.contains('unavailable')) return 'Нет доступного аудиопотока';
+    if (s.contains('truncated')) return 'Поток оборвался при скачивании';
+    if (s.contains('empty')) return 'Получен пустой аудиофайл';
+    if (s.contains('403')) return 'Сервер отклонил загрузку (403)';
+    if (s.contains('timeout')) return 'Превышено время ожидания';
+    if (s.contains('не найден онлайн')) return e.toString();
+    if (e is _DownloadHttpException) return e.message;
+    return 'Поток недоступен, попробуйте позже';
+  }
+
   Future<void> downloadTrack(
     SonaTrack track, {
     StreamingQuality quality = StreamingQuality.kbps320,
     int maxCacheBytes = 4 * 1024 * 1024 * 1024,
   }) async {
     if (track.isOfflineAvailable) return;
-    if (track.sourceType == TrackSourceType.local && !track.cloudSynced) return;
+    if (track.sourceType == TrackSourceType.local &&
+        !track.cloudSynced &&
+        (track.matchedOnlineId == null || track.matchedOnlineId!.isEmpty) &&
+        onAutoMatchLocalTrack == null) {
+      return;
+    }
     final current = tasks.value[track.id];
     if (current != null && (current.status == 'downloading' || current.status == 'queued')) {
       return;
@@ -145,107 +196,382 @@ class DownloadManager {
 
     try {
       await db.upsertTrack(track);
-      final ResolvedStream? resolved;
-      if (track.cloudSynced && !track.hasLocalFile && onResolveCloudStream != null) {
-        resolved = await onResolveCloudStream!(track);
-      } else {
-        resolved = await musicSource.resolveStream(track, quality);
-      }
-      if (resolved == null || resolved.url.isEmpty) {
-        throw Exception('Audio stream URL unavailable');
-      }
 
-      // Persist honest resolved codec/bitrate metadata
-      final updatedTrack = track.copyWith(
-        format: resolved.codec,
-        bitrateKbps: resolved.bitrateKbps ?? track.bitrateKbps,
-        sampleRate: resolved.sampleRate ?? track.sampleRate,
-      );
-      await db.upsertTrack(updatedTrack);
-
-      final cacheDir = await getCacheDirectory();
-      final isHls = resolved.isHls || resolved.url.toLowerCase().contains('.m3u8');
-      final ext = isHls
-          ? 'ts'
-          : switch (resolved.codec.toUpperCase()) {
-              'FLAC' => 'flac',
-              'OPUS' => 'opus',
-              'AAC' => 'm4a',
-              'M4A' => 'm4a',
-              'MP3' => 'mp3',
-              'OGG' => 'ogg',
-              'WAV' => 'wav',
-              _ => 'webm',
-            };
-      final safeId = track.id.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
-      final outPath = p.join(cacheDir, '$safeId.$ext');
-      final tmpPath = '$outPath.part';
-
-      try {
-        if (isHls) {
-          await _downloadHlsToFile(track, resolved, tmpPath);
-        } else {
-          await _downloadProgressiveToFile(track, resolved, tmpPath);
-        }
-
-        final tmpFile = File(tmpPath);
-        final size = await tmpFile.length();
-        if (size <= 0) {
-          throw Exception('Downloaded audio file is empty');
-        }
-        if (track.durationMs > 30000) {
-          final minPlausibleBytes = ((track.durationMs / 1000.0) * 4000).round();
-          if (size < minPlausibleBytes) {
-            throw Exception(
-              'Downloaded audio file appears truncated ($size bytes for ${track.durationMs}ms)',
+      // Determine effective source track (handle Level 1 auto-match for remote local tracks).
+      SonaTrack resolveTarget = track;
+      if (track.sourceType == TrackSourceType.local && !track.cloudSynced && !track.hasLocalFile) {
+        if (track.matchedOnlineId != null && track.matchedOnlineId!.isNotEmpty) {
+          resolveTarget = SonaTrack(
+            id: track.matchedOnlineId!,
+            sourceType: TrackSourceType.online,
+            title: track.title,
+            artist: track.artist,
+            album: track.album,
+            durationMs: track.durationMs,
+            format: track.format,
+            artworkUrl: track.artworkUrl,
+          );
+        } else if (onAutoMatchLocalTrack != null) {
+          final matched = await onAutoMatchLocalTrack!(track);
+          if (matched == null) {
+            throw const _DownloadHttpException(
+              'Трек не найден онлайн — загрузите его в облако (R2) на исходном устройстве',
             );
           }
+          resolveTarget = matched;
         }
-        await tmpFile.rename(outPath);
-
-        // Cache artwork locally before marking downloaded so R2 relay cleanup never loses covers.
-        try {
-          final cachedArtPath =
-              await ArtworkCache.cacheArtwork(track.effectiveArtworkUrl, dio: _dio);
-          if (cachedArtPath != null && track.cloudSynced) {
-            await db.setLocalArtworkUrl(track.id, cachedArtPath);
-          }
-        } catch (_) {}
-
-        await db.markDownloaded(track.id, outPath, size);
-        await _enforceQuota(maxCacheBytes);
-
-        if (track.cloudSynced && onCloudTrackDownloaded != null) {
-          unawaited(onCloudTrackDownloaded!(track));
-        }
-
-        _updateTask(DownloadTaskState(
-          trackId: track.id,
-          title: track.title,
-          artist: track.artist,
-          status: 'completed',
-          progress: 1.0,
-          downloadedBytes: size,
-          totalBytes: size,
-        ));
-      } catch (_) {
-        final tmpFile = File(tmpPath);
-        if (await tmpFile.exists()) {
-          try {
-            await tmpFile.delete();
-          } catch (_) {}
-        }
-        rethrow;
       }
+
+      final cacheDir = await getCacheDirectory();
+      final safeId = track.id.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
+      final excludedRoutes = <String>{};
+      Object? lastError;
+      String? savedPath;
+      int savedSize = 0;
+
+      final isCloudTrack = track.cloudSynced && !track.hasLocalFile && onResolveCloudStream != null;
+      final maxAttempts = isCloudTrack ? 2 : _maxFailoverAttempts;
+
+      for (var attempt = 0; attempt < maxAttempts; attempt++) {
+        final ResolvedStream? resolved;
+        if (isCloudTrack) {
+          resolved = await onResolveCloudStream!(track);
+        } else {
+          resolved = await musicSource.resolveStream(
+            resolveTarget,
+            quality,
+            excludeRoutes: Set<String>.from(excludedRoutes),
+          );
+        }
+        if (resolved == null || resolved.url.isEmpty) {
+          lastError ??= const _DownloadHttpException('Audio stream URL unavailable');
+          break;
+        }
+
+        final routeName = resolved.routeName ?? 'direct_$attempt';
+        _diagnostics.record(
+          event: 'download_attempt',
+          track: track.title,
+          route: routeName,
+          contentType: resolved.mimeType,
+          detail: 'attempt=${attempt + 1} hls=${resolved.isHls} native=$_useNativeTransport',
+        );
+
+        final isHls = resolved.isHls || resolved.url.toLowerCase().contains('.m3u8');
+        final ext = isHls
+            ? 'ts'
+            : switch (resolved.codec.toUpperCase()) {
+                'FLAC' => 'flac',
+                'OPUS' => 'opus',
+                'AAC' => 'm4a',
+                'M4A' => 'm4a',
+                'MP3' => 'mp3',
+                'OGG' => 'ogg',
+                'WAV' => 'wav',
+                _ => 'webm',
+              };
+        final outPath = p.join(cacheDir, '$safeId.$ext');
+        final tmpPath = '$outPath.part';
+
+        try {
+          if (isHls) {
+            if (_useNativeTransport) {
+              await _downloadHlsNative(track, resolved, tmpPath);
+            } else {
+              await _downloadHlsToFile(track, resolved, tmpPath);
+            }
+          } else {
+            if (_useNativeTransport) {
+              await _downloadProgressiveNative(track, resolved, tmpPath);
+            } else {
+              await _downloadProgressiveToFile(track, resolved, tmpPath);
+            }
+          }
+
+          final tmpFile = File(tmpPath);
+          final size = await tmpFile.length();
+          if (size <= 0) {
+            throw const _DownloadHttpException('Downloaded audio file is empty');
+          }
+          if (track.durationMs > 30000) {
+            final minPlausibleBytes = ((track.durationMs / 1000.0) * 4000).round();
+            if (size < minPlausibleBytes) {
+              throw _DownloadHttpException(
+                'Downloaded audio file appears truncated ($size bytes for ${track.durationMs}ms)',
+              );
+            }
+          }
+          await tmpFile.rename(outPath);
+
+          // Persist honest resolved codec/bitrate metadata only after a valid download.
+          final updatedTrack = track.copyWith(
+            format: resolved.codec,
+            bitrateKbps: resolved.bitrateKbps ?? track.bitrateKbps,
+            sampleRate: resolved.sampleRate ?? track.sampleRate,
+          );
+          await db.upsertTrack(updatedTrack);
+          savedPath = outPath;
+          savedSize = size;
+          break;
+        } catch (e) {
+          lastError = e;
+          final tmpFile = File(tmpPath);
+          if (await tmpFile.exists()) {
+            try {
+              await tmpFile.delete();
+            } catch (_) {}
+          }
+          _diagnostics.record(
+            event: 'download_failover',
+            track: track.title,
+            route: routeName,
+            detail: e.toString(),
+          );
+          if (isCloudTrack) break;
+          excludedRoutes.add(routeName);
+          musicSource.invalidateStreamCache(resolveTarget, failedRoute: routeName);
+        }
+      }
+
+      if (savedPath == null) {
+        throw lastError ?? const _DownloadHttpException('Audio stream URL unavailable');
+      }
+
+      // Cache artwork locally before marking downloaded so R2 relay cleanup never loses covers.
+      try {
+        final cachedArtPath =
+            await ArtworkCache.cacheArtwork(track.effectiveArtworkUrl, dio: _dio);
+        if (cachedArtPath != null && track.cloudSynced) {
+          await db.setLocalArtworkUrl(track.id, cachedArtPath);
+        }
+      } catch (_) {}
+
+      await db.markDownloaded(track.id, savedPath, savedSize);
+      await _enforceQuota(maxCacheBytes);
+
+      if (track.cloudSynced && onCloudTrackDownloaded != null) {
+        unawaited(onCloudTrackDownloaded!(track));
+      }
+
+      _diagnostics.record(
+        event: 'download_ok',
+        track: track.title,
+        contentLength: savedSize,
+        detail: p.basename(savedPath),
+      );
+      _updateTask(DownloadTaskState(
+        trackId: track.id,
+        title: track.title,
+        artist: track.artist,
+        status: 'completed',
+        progress: 1.0,
+        downloadedBytes: savedSize,
+        totalBytes: savedSize,
+      ));
     } catch (e) {
+      _diagnostics.record(
+        event: 'download_failed',
+        track: track.title,
+        detail: e.toString(),
+      );
       _updateTask(DownloadTaskState(
         trackId: track.id,
         title: track.title,
         artist: track.artist,
         status: 'failed',
         progress: 0.0,
-        error: e.toString(),
+        error: _friendlyFailureReason(e),
       ));
+    }
+  }
+
+  /// Downloads a progressive audio file in 512 KB `Range` chunks through the
+  /// OS native TLS stack (`HttpURLConnection` / `URLSession` / `curl`) with
+  /// one retry per failed chunk.
+  Future<void> _downloadProgressiveNative(
+    SonaTrack track,
+    ResolvedStream resolved,
+    String tmpPath,
+  ) async {
+    final sink = File(tmpPath).openWrite();
+    var cursor = 0;
+    int? totalBytes;
+    final startedAt = DateTime.now();
+    var lastTick = startedAt;
+
+    try {
+      while (true) {
+        final endByte = totalBytes != null
+            ? ((cursor + chunkSizeBytes - 1) < totalBytes ? cursor + chunkSizeBytes - 1 : totalBytes - 1)
+            : (cursor + chunkSizeBytes - 1);
+        if (totalBytes != null && cursor >= totalBytes) break;
+
+        NativeRangeResponse? chunk = await _rangeFetcher(
+          resolved.url,
+          resolved.headers,
+          startByte: cursor,
+          endByte: endByte,
+          timeout: chunkTimeout,
+        );
+        if (chunk == null || (chunk.statusCode != 200 && chunk.statusCode != 206) || chunk.bytes.isEmpty) {
+          chunk = await _rangeFetcher(
+            resolved.url,
+            resolved.headers,
+            startByte: cursor,
+            endByte: endByte,
+            timeout: chunkTimeout,
+          );
+        }
+        if (chunk == null) {
+          throw const _DownloadHttpException('Timeout fetching audio chunk');
+        }
+        if (chunk.statusCode != 200 && chunk.statusCode != 206) {
+          throw _DownloadHttpException(
+            'HTTP ${chunk.statusCode} while downloading audio',
+            statusCode: chunk.statusCode,
+          );
+        }
+        if (chunk.bytes.isEmpty) break;
+
+        totalBytes ??= chunk.totalBytes;
+        sink.add(chunk.bytes);
+        cursor += chunk.bytes.length;
+
+        // If server ignored Range and returned the full body with 200 OK, stop after writing it.
+        if (chunk.statusCode == 200 && cursor > 0 && (totalBytes == null || cursor >= totalBytes)) {
+          break;
+        }
+
+        final now = DateTime.now();
+        if (now.difference(lastTick).inMilliseconds >= 200 ||
+            (totalBytes != null && cursor >= totalBytes)) {
+          lastTick = now;
+          final elapsedSec = now.difference(startedAt).inMilliseconds / 1000.0;
+          final speed = elapsedSec > 0.05 ? (cursor / elapsedSec).round() : 0;
+          _updateTask(DownloadTaskState(
+            trackId: track.id,
+            title: track.title,
+            artist: track.artist,
+            status: 'downloading',
+            progress: (totalBytes != null && totalBytes > 0)
+                ? (cursor / totalBytes).clamp(0.0, 1.0)
+                : 0.0,
+            speedBytesPerSec: speed,
+            downloadedBytes: cursor,
+            totalBytes: totalBytes ?? 0,
+          ));
+        }
+
+        if (totalBytes != null && cursor >= totalBytes) break;
+        if (chunk.statusCode == 206 && chunk.bytes.length < (endByte - (cursor - chunk.bytes.length) + 1)) {
+          // Short partial response at EOF.
+          break;
+        }
+      }
+      await sink.flush();
+    } finally {
+      await sink.close();
+    }
+  }
+
+  /// Downloads HLS `.m3u8` playlist and segments through the OS native TLS stack
+  /// with bounded concurrency (3) and streaming writes to `tmpPath`.
+  Future<void> _downloadHlsNative(
+    SonaTrack track,
+    ResolvedStream resolved,
+    String tmpPath,
+  ) async {
+    var playlistUrl = resolved.url;
+    var playlistResp = await _textFetcher(
+      playlistUrl,
+      resolved.headers,
+      timeout: chunkTimeout,
+    );
+    if (playlistResp == null || playlistResp.statusCode < 200 || playlistResp.statusCode >= 300) {
+      throw _DownloadHttpException(
+        'HTTP ${playlistResp?.statusCode ?? 0} fetching HLS playlist',
+        statusCode: playlistResp?.statusCode,
+      );
+    }
+    var parsed = parseHlsPlaylist(playlistResp.body, Uri.parse(playlistUrl));
+
+    if (parsed.isMaster && parsed.bestVariantUrl != null) {
+      playlistUrl = parsed.bestVariantUrl!;
+      playlistResp = await _textFetcher(
+        playlistUrl,
+        resolved.headers,
+        timeout: chunkTimeout,
+      );
+      if (playlistResp == null || playlistResp.statusCode < 200 || playlistResp.statusCode >= 300) {
+        throw _DownloadHttpException(
+          'HTTP ${playlistResp?.statusCode ?? 0} fetching HLS variant',
+          statusCode: playlistResp?.statusCode,
+        );
+      }
+      parsed = parseHlsPlaylist(playlistResp.body, Uri.parse(playlistUrl));
+    }
+
+    final segments = parsed.segmentUrls;
+    if (segments.isEmpty) {
+      throw const _DownloadHttpException('HLS playlist contains no media segments');
+    }
+
+    final sink = File(tmpPath).openWrite();
+    var totalBytes = 0;
+    var completed = 0;
+    final startedAt = DateTime.now();
+    const batchSize = 3;
+
+    try {
+      for (var i = 0; i < segments.length; i += batchSize) {
+        final batch = segments.sublist(i, (i + batchSize).clamp(0, segments.length));
+        final buffers = await Future.wait(
+          batch.map((segUrl) async {
+            var seg = await _rangeFetcher(
+              segUrl,
+              resolved.headers,
+              startByte: 0,
+              endByte: 2 * 1024 * 1024 - 1,
+              timeout: chunkTimeout,
+            );
+            if (seg == null || (seg.statusCode != 200 && seg.statusCode != 206) || seg.bytes.isEmpty) {
+              seg = await _rangeFetcher(
+                segUrl,
+                resolved.headers,
+                startByte: 0,
+                endByte: 2 * 1024 * 1024 - 1,
+                timeout: chunkTimeout,
+              );
+            }
+            if (seg == null || (seg.statusCode != 200 && seg.statusCode != 206)) {
+              throw _DownloadHttpException(
+                'HTTP ${seg?.statusCode ?? 0} fetching HLS segment',
+                statusCode: seg?.statusCode,
+              );
+            }
+            return seg.bytes;
+          }),
+        );
+        for (final buf in buffers) {
+          sink.add(buf);
+          totalBytes += buf.length;
+          completed++;
+        }
+        final elapsedSec = DateTime.now().difference(startedAt).inMilliseconds / 1000.0;
+        final speed = elapsedSec > 0.05 ? (totalBytes / elapsedSec).round() : 0;
+        _updateTask(DownloadTaskState(
+          trackId: track.id,
+          title: track.title,
+          artist: track.artist,
+          status: 'downloading',
+          progress: (completed / segments.length).clamp(0.0, 1.0),
+          speedBytesPerSec: speed,
+          downloadedBytes: totalBytes,
+        ));
+      }
+      await sink.flush();
+    } finally {
+      await sink.close();
     }
   }
 

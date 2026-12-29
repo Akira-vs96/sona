@@ -1667,32 +1667,58 @@ SonaTrack? _parseResponsiveItem(Map<String, dynamic> item) {
   if (flex.length > 1) {
     final runs =
         flex[1]?['musicResponsiveListItemFlexColumnRenderer']?['text']?['runs'] as List? ?? const [];
+    String? browseArtist;
     for (final r in runs) {
       final bId = r['navigationEndpoint']?['browseEndpoint']?['browseId'] as String?;
+      final text = (r['text'] as String? ?? '').trim();
       if (bId != null && bId.startsWith('MPREb_')) {
         albumId = bId;
-        break;
+      } else if (browseArtist == null &&
+          bId != null &&
+          bId.startsWith('UC') &&
+          text.isNotEmpty &&
+          _parseDurationMs(text) == 0) {
+        browseArtist = text;
       }
+    }
+    if (browseArtist != null && browseArtist.isNotEmpty) {
+      artist = browseArtist;
     }
     final textParts = runs
         .map((r) => (r['text'] as String? ?? '').trim())
-        .where((s) => s.isNotEmpty && s != '•' && s != '&')
+        .where((s) => s.isNotEmpty && s != '•' && s != '&' && s != ',')
         .toList();
-    if (textParts.isNotEmpty) {
-      final first = textParts.first.toLowerCase();
-      final offset = (first == 'song' || first == 'video') && textParts.length > 1 ? 1 : 0;
-      artist = textParts[offset];
-      if (textParts.length > offset + 1) {
-        final maybeDur = _parseDurationMs(textParts.last);
-        final candidateAlbum = maybeDur > 0
-            ? (textParts.length > offset + 2 ? textParts[offset + 1] : null)
-            : textParts[offset + 1];
-        if (maybeDur > 0) {
-          durationMs = maybeDur;
-        }
-        if (candidateAlbum != null &&
-            !RegExp(r'\b(views|plays|watching|просмотр)', caseSensitive: false)
-                .hasMatch(candidateAlbum)) {
+    final metaParts = <String>[];
+    for (final part in textParts) {
+      final lower = part.toLowerCase();
+      if (lower == 'song' ||
+          lower == 'video' ||
+          lower == 'песня' ||
+          lower == 'видео' ||
+          lower == 'трек') {
+        continue;
+      }
+      final maybeDur = _parseDurationMs(part);
+      if (maybeDur > 0) {
+        durationMs = maybeDur;
+        continue;
+      }
+      if (RegExp(r'\b(views|plays|watching|просмотр|прослуш)', caseSensitive: false)
+          .hasMatch(part)) {
+        continue;
+      }
+      metaParts.add(part);
+    }
+    if (metaParts.isNotEmpty) {
+      var albumIdx = 1;
+      if (browseArtist == null) {
+        artist = metaParts.first;
+      } else if (metaParts.first != browseArtist) {
+        albumIdx = 0;
+      }
+      if (metaParts.length > albumIdx) {
+        final candidateAlbum = metaParts[albumIdx];
+        if (candidateAlbum.isNotEmpty && candidateAlbum != artist) {
           album = candidateAlbum;
         }
       }

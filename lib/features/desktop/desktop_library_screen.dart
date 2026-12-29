@@ -5,6 +5,7 @@ import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
 import 'package:sona/core/utils/ru_plurals.dart';
+import 'package:sona/shared/widgets/multi_select_bar.dart';
 import 'package:sona/shared/widgets/sona_artwork.dart';
 import 'package:sona/shared/widgets/studio_badges.dart';
 import 'package:sona/shared/widgets/track_context_menu.dart';
@@ -22,8 +23,14 @@ class DesktopLibraryScreen extends ConsumerStatefulWidget {
 
 class _DesktopLibraryScreenState extends ConsumerState<DesktopLibraryScreen> {
   late int _tab = widget.initialTab;
-  final Set<String> _selectedIds = {};
+  final TrackSelectionController _selection = TrackSelectionController();
   _LibrarySortColumn _sortColumn = _LibrarySortColumn.title;
+
+  @override
+  void dispose() {
+    _selection.dispose();
+    super.dispose();
+  }
   bool _sortAscending = true;
   static const _tabs = ['Все треки', 'Скачано', 'Локальные папки', 'Очередь загрузок'];
 
@@ -107,7 +114,9 @@ class _DesktopLibraryScreenState extends ConsumerState<DesktopLibraryScreen> {
     final downloadedTracks = tracks.where((t) => t.isOfflineAvailable).toList(growable: false);
     final displayed = _sortTracks(_tab == 1 ? downloadedTracks : tracks);
 
-    return Padding(
+    return EscapeClearSelection(
+      onClear: _selection.clear,
+      child: Padding(
       padding: const EdgeInsets.fromLTRB(24, 18, 24, 12),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -206,92 +215,17 @@ class _DesktopLibraryScreenState extends ConsumerState<DesktopLibraryScreen> {
               );
             }),
           ),
-          if (_selectedIds.isNotEmpty) ...[
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 6,
-              runSpacing: 4,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                Text('${_selectedIds.length} выбрано', style: TextStyle(fontSize: 12, color: p.textSecondary)),
-                TextButton.icon(
-                  onPressed: () async {
-                    final selected = tracks.where((t) => _selectedIds.contains(t.id)).toList();
-                    setState(() => _selectedIds.clear());
-                    for (final t in selected.where((t) => !t.isOfflineAvailable)) {
-                      await controller.downloadTrack(t, showFeedback: false);
-                    }
-                    controller.showToast('Скачивание завершено (${formatTrackCountRu(selected.length)})', isSuccess: true);
-                  },
-                  icon: const Icon(Icons.download_outlined, size: 15),
-                  label: const Text('Скачать'),
-                ),
-                TextButton.icon(
-                  onPressed: () async {
-                    final selected = tracks.where((t) => _selectedIds.contains(t.id)).toList();
-                    setState(() => _selectedIds.clear());
-                    await controller.uploadTracksToCloud(selected);
-                  },
-                  icon: const Icon(Icons.cloud_upload_outlined, size: 15),
-                  label: const Text('В облако'),
-                ),
-                TextButton.icon(
-                  onPressed: () async {
-                    final selected = tracks.where((t) => _selectedIds.contains(t.id)).toList();
-                    await showAddToPlaylistDialog(context, ref, selected);
-                    if (mounted) setState(() => _selectedIds.clear());
-                  },
-                  icon: const Icon(Icons.playlist_add, size: 15),
-                  label: const Text('В плейлист'),
-                ),
-                TextButton(
-                  onPressed: () {
-                    for (final id in _selectedIds) {
-                      final match = tracks.where((t) => t.id == id);
-                      if (match.isNotEmpty) services.audio.addToQueue(match.first);
-                    }
-                    controller.showToast('Добавлено в очередь: ${_selectedIds.length}');
-                    setState(() => _selectedIds.clear());
-                  },
-                  child: const Text('В очередь'),
-                ),
-                TextButton.icon(
-                  onPressed: () async {
-                    final count = _selectedIds.length;
-                    final confirmed = await showDialog<bool>(
-                      context: context,
-                      builder: (ctx) => AlertDialog(
-                        title: const Text('Удалить треки?', style: TextStyle(fontSize: 15)),
-                        content: Text('Выбранные треки ($count шт.) будут скрыты из медиатеки.'),
-                        actions: [
-                          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Отмена')),
-                          FilledButton(
-                            style: FilledButton.styleFrom(backgroundColor: ctx.palette.danger),
-                            onPressed: () => Navigator.pop(ctx, true),
-                            child: const Text('Удалить'),
-                          ),
-                        ],
-                      ),
-                    );
-                    if (confirmed == true) {
-                      final ids = _selectedIds.toList();
-                      setState(() => _selectedIds.clear());
-                      await controller.deleteTracksFromLibrary(ids);
-                    }
-                  },
-                  icon: Icon(Icons.delete_outline, size: 15, color: p.danger),
-                  label: Text('Удалить', style: TextStyle(color: p.danger)),
-                ),
-                IconButton(
-                  tooltip: 'Снять выделение',
-                  icon: Icon(Icons.close, size: 16, color: p.textSecondary),
-                  visualDensity: VisualDensity.compact,
-                  onPressed: () => setState(() => _selectedIds.clear()),
-                ),
-              ],
-            ),
-          ],
-          const SizedBox(height: 12),
+          const SizedBox(height: 8),
+          MultiSelectActionBar(
+            selection: _selection,
+            allTracks: displayed,
+            deleteLabel: 'Удалить из медиатеки',
+            confirmDeleteTitle: 'Удалить треки?',
+            confirmDeleteBody: 'Выбранные треки ({n} шт.) будут скрыты из медиатеки.',
+            onDelete: (selected) =>
+                controller.deleteTracksFromLibrary(selected.map((t) => t.id).toList()),
+          ),
+          const SizedBox(height: 4),
           Expanded(
             child: switch (_tab) {
               2 => _buildFoldersTab(localFolders, controller, p),
@@ -301,6 +235,7 @@ class _DesktopLibraryScreenState extends ConsumerState<DesktopLibraryScreen> {
           ),
         ],
       ),
+    ),
     );
   }
 
@@ -340,29 +275,24 @@ class _DesktopLibraryScreenState extends ConsumerState<DesktopLibraryScreen> {
         child: Text('Список пуст', style: TextStyle(color: p.textSecondary, fontSize: 13)),
       );
     }
-    final allChecked = tracks.isNotEmpty && tracks.every((t) => _selectedIds.contains(t.id));
-    return Column(
-      children: [
-        Container(
-          height: 34,
-          padding: const EdgeInsets.symmetric(horizontal: 8),
-          decoration: BoxDecoration(
-            border: Border(bottom: BorderSide(color: p.border, width: 1)),
-          ),
-          child: Row(
-            children: [
-              Checkbox(
-                value: allChecked,
-                onChanged: (v) {
-                  setState(() {
-                    if (v == true) {
-                      _selectedIds.addAll(tracks.map((t) => t.id));
-                    } else {
-                      _selectedIds.removeAll(tracks.map((t) => t.id));
-                    }
-                  });
-                },
+    return ListenableBuilder(
+      listenable: _selection,
+      builder: (context, _) {
+        final allChecked = tracks.isNotEmpty && tracks.every((t) => _selection.contains(t.id));
+        return Column(
+          children: [
+            Container(
+              height: 34,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              decoration: BoxDecoration(
+                border: Border(bottom: BorderSide(color: p.border, width: 1)),
               ),
+              child: Row(
+                children: [
+                  Checkbox(
+                    value: allChecked,
+                    onChanged: (_) => _selection.toggleSelectAll(tracks),
+                  ),
               const SizedBox(width: 42),
               Expanded(
                 flex: 3,
@@ -401,29 +331,26 @@ class _DesktopLibraryScreenState extends ConsumerState<DesktopLibraryScreen> {
               itemExtent: 48,
             itemBuilder: (ctx, i) {
               final t = tracks[i];
-              final checked = _selectedIds.contains(t.id);
+              final checked = _selection.contains(t.id);
               return GestureDetector(
                 onSecondaryTapDown: (d) => showTrackContextMenu(ctx, ref, d.globalPosition, t),
                 child: InkWell(
-                  onTap: () => controller.playTrack(t, queue: tracks),
+                  onTap: () => _selection.handleDesktopTap(
+                    tracks,
+                    t,
+                    () => controller.playTrack(t, queue: tracks),
+                  ),
                   child: Container(
                     padding: const EdgeInsets.symmetric(horizontal: 8),
                     decoration: BoxDecoration(
+                      color: checked ? p.accent.withAlpha(22) : null,
                       border: Border(bottom: BorderSide(color: p.border.withAlpha(110), width: 1)),
                     ),
                     child: Row(
                       children: [
                         Checkbox(
                           value: checked,
-                          onChanged: (v) {
-                            setState(() {
-                              if (v == true) {
-                                _selectedIds.add(t.id);
-                              } else {
-                                _selectedIds.remove(t.id);
-                              }
-                            });
-                          },
+                          onChanged: (_) => _selection.toggle(t.id),
                         ),
                         SonaArtwork(url: t.effectiveArtworkUrl, size: 32, borderRadius: 4),
                         const SizedBox(width: 10),
@@ -484,6 +411,8 @@ class _DesktopLibraryScreenState extends ConsumerState<DesktopLibraryScreen> {
         ),
         ),
       ],
+    );
+      },
     );
   }
 

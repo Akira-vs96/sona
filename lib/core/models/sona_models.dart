@@ -39,6 +39,7 @@ class SonaTrack {
     this.cloudSha256,
     this.cloudSizeBytes = 0,
     this.cloudArtworkUrl,
+    this.matchedOnlineId,
   });
 
   final String id;
@@ -65,6 +66,7 @@ class SonaTrack {
   final String? cloudSha256;
   final int cloudSizeBytes;
   final String? cloudArtworkUrl;
+  final String? matchedOnlineId;
 
   String get sourceTag {
     if (sourceType == TrackSourceType.local) return 'LOCAL';
@@ -176,6 +178,7 @@ class SonaTrack {
     int? cloudSizeBytes,
     String? cloudArtworkUrl,
     bool clearCloudMeta = false,
+    String? matchedOnlineId,
   }) {
     return SonaTrack(
       id: id,
@@ -202,6 +205,7 @@ class SonaTrack {
       cloudSha256: clearCloudMeta ? null : (cloudSha256 ?? this.cloudSha256),
       cloudSizeBytes: clearCloudMeta ? 0 : (cloudSizeBytes ?? this.cloudSizeBytes),
       cloudArtworkUrl: clearCloudMeta ? null : (cloudArtworkUrl ?? this.cloudArtworkUrl),
+      matchedOnlineId: matchedOnlineId ?? this.matchedOnlineId,
     );
   }
 

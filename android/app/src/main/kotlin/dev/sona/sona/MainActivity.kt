@@ -260,23 +260,37 @@ class MainActivity : AudioServiceActivity() {
                         executor.execute {
                             var conn: HttpURLConnection? = null
                             try {
-                                conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                                    requestMethod = "GET"
-                                    instanceFollowRedirects = true
-                                    connectTimeout = minOf(timeoutMs, 3000)
-                                    readTimeout = timeoutMs
-                                    headers.forEach { (k, v) -> setRequestProperty(k, v) }
-                                    setRequestProperty("Range", "bytes=$startByte-$endByte")
+                                var currentUrl = urlStr
+                                var statusCode = 0
+                                for (hop in 0..4) {
+                                    conn?.disconnect()
+                                    conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                                        requestMethod = "GET"
+                                        instanceFollowRedirects = false
+                                        connectTimeout = minOf(timeoutMs, 3000)
+                                        readTimeout = timeoutMs
+                                        headers.forEach { (k, v) -> setRequestProperty(k, v) }
+                                        setRequestProperty("Range", "bytes=$startByte-$endByte")
+                                    }
+                                    statusCode = conn.responseCode
+                                    if (statusCode in listOf(301, 302, 303, 307, 308)) {
+                                        val loc = conn.getHeaderField("Location")
+                                        if (!loc.isNullOrEmpty()) {
+                                            currentUrl = URL(URL(currentUrl), loc).toString()
+                                            continue
+                                        }
+                                    }
+                                    break
                                 }
-                                val statusCode = conn.responseCode
-                                val contentRange = conn.getHeaderField("Content-Range") ?: ""
-                                val contentLength = conn.getHeaderField("Content-Length") ?: ""
-                                val contentType = conn.getHeaderField("Content-Type") ?: ""
+                                val activeConn = conn!!
+                                val contentRange = activeConn.getHeaderField("Content-Range") ?: ""
+                                val contentLength = activeConn.getHeaderField("Content-Length") ?: ""
+                                val contentType = activeConn.getHeaderField("Content-Type") ?: ""
                                 val maxBytes = ((endByte - startByte) + 1L).coerceIn(1L, 4L * 1024L * 1024L) + 65536L
                                 val out = ByteArrayOutputStream()
                                 if (statusCode in 200..299) {
                                     val buf = ByteArray(16384)
-                                    conn.inputStream?.use { input ->
+                                    activeConn.inputStream?.use { input ->
                                         var total = 0L
                                         while (total < maxBytes) {
                                             val n = input.read(buf, 0, minOf(buf.size.toLong(), maxBytes - total).toInt())

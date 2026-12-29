@@ -19,6 +19,7 @@ function createMockEnv() {
   const users = new Map();
   const devices = new Map();
   const cloudTracks = new Map(); // key: `${userId}::${trackId}`
+  const libraryTracks = new Map(); // key: `${userId}::${trackId}`
   const r2 = new Map(); // key: r2Key -> { bytes: Uint8Array, httpMetadata, customMetadata, httpEtag }
   let putCalls = 0;
   let deleteCalls = 0;
@@ -158,6 +159,13 @@ function createMockEnv() {
             const list = [...devices.values()].filter((d) => d.user_id === args[0]);
             return { results: list };
           }
+          if (norm.includes("FROM library_tracks WHERE user_id = ? AND updated_at > ?")) {
+            const list = [...libraryTracks.values()]
+              .filter((r) => r.user_id === args[0] && r.updated_at > args[1])
+              .sort((a, b) => a.updated_at.localeCompare(b.updated_at))
+              .slice(0, 500);
+            return { results: list };
+          }
           if (norm.includes("FROM cloud_tracks WHERE user_id = ? AND updated_at > ?")) {
             const list = [...cloudTracks.values()].filter((r) => r.user_id === args[0] && r.updated_at > args[1]);
             return { results: list };
@@ -188,6 +196,28 @@ function createMockEnv() {
           if (norm.startsWith("DELETE FROM devices WHERE id = ? AND user_id = ?")) {
             const d = devices.get(args[0]);
             if (d && d.user_id === args[1]) devices.delete(args[0]);
+            return { success: true };
+          }
+          if (norm.startsWith("INSERT INTO library_tracks")) {
+            const key = `${args[0]}::${args[1]}`;
+            const prev = libraryTracks.get(key);
+            const incomingUpdatedAt = args[10];
+            if (!prev || incomingUpdatedAt >= prev.updated_at) {
+              libraryTracks.set(key, {
+                user_id: args[0],
+                track_id: args[1],
+                source_type: args[2] || prev?.source_type || "online",
+                title: args[3] && args[3] !== "Track" ? args[3] : (prev?.title || args[3]),
+                artist: args[4] && args[4] !== "Unknown Artist" ? args[4] : (prev?.artist || args[4]),
+                album: args[5] && args[5] !== "Album" ? args[5] : (prev?.album || args[5]),
+                duration_ms: args[6] > 0 ? args[6] : (prev?.duration_ms || 0),
+                artwork_url: args[7] ?? prev?.artwork_url ?? null,
+                format: args[8] || prev?.format || "OPUS",
+                added_at: prev?.added_at || args[9],
+                updated_at: incomingUpdatedAt,
+                deleted_at: args[11] ?? null,
+              });
+            }
             return { success: true };
           }
           if (norm.startsWith("INSERT INTO cloud_tracks")) {
@@ -291,6 +321,7 @@ function createMockEnv() {
   return {
     env: { DB: db, MUSIC_BUCKET, JWT_SECRET: SECRET },
     cloudTracks,
+    libraryTracks,
     r2,
     stats: () => ({ putCalls, deleteCalls, r2Count: r2.size, authRateLimitWrites }),
   };
@@ -304,11 +335,11 @@ async function req(env, method, path, { token, headers = {}, body } = {}) {
   return worker.fetch(new Request(`https://sona.test${path}`, init), env);
 }
 
-test("GET /health reports 0.5.0 without touching DB or R2", async () => {
+test("GET /health reports 0.6.3 without touching DB or R2", async () => {
   const resp = await worker.fetch(new Request("https://sona.test/health"), {});
   assert.equal(resp.status, 200);
   const data = await resp.json();
-  assert.equal(data.version, "0.5.0");
+  assert.equal(data.version, "0.6.3");
   assert.equal(data.status, "ok");
 });
 
@@ -559,4 +590,104 @@ test("enforces 100 MiB file limit (413), 5.5 GB quota including artwork (507), r
     body: artOverflow,
   });
   assert.equal(art507.status, 507);
+});
+
+test("library_tracks delta sync: LWW, tombstones, 200 batch limit, benchmark exclusion & artist duration sanitize", async () => {
+  const mock = createMockEnv();
+  const regRes = await req(mock.env, "POST", "/api/v1/auth/register", {
+    headers: { "Content-Type": "application/json", "CF-Connecting-IP": "10.8.0.1" },
+    body: JSON.stringify({ email: "lib@sona.dev", password: "password123", device_id: "dev-lib-a" }),
+  });
+  const { token } = await regRes.json();
+
+  // > 200 library_tracks -> 413
+  const tooMany = await req(mock.env, "POST", "/api/v1/sync/delta", {
+    token,
+    headers: { "Content-Type": "application/json", "CF-Connecting-IP": "10.8.0.2" },
+    body: JSON.stringify({
+      library_tracks: Array.from({ length: 201 }, (_, i) => ({ track_id: `yt_${i}` })),
+    }),
+  });
+  assert.equal(tooMany.status, 413);
+
+  const t1 = "2026-12-29T10:00:00.000Z";
+  const t2 = "2026-12-29T10:05:00.000Z";
+  const pushRes = await req(mock.env, "POST", "/api/v1/sync/delta", {
+    token,
+    headers: { "Content-Type": "application/json", "CF-Connecting-IP": "10.8.0.3" },
+    body: JSON.stringify({
+      library_tracks: [
+        {
+          track_id: "yt_abc123",
+          source_type: "online",
+          title: "High Enough",
+          artist: "3:52",
+          album: "Every Where Is Some Where",
+          duration_ms: 232000,
+          artwork_url: "https://i.ytimg.com/vi/abc123/hq.jpg",
+          format: "OPUS",
+          added_at: t1,
+          updated_at: t1,
+        },
+        {
+          track_id: "local_deadbeef",
+          source_type: "local",
+          title: "My Demo",
+          artist: "Indie Artist",
+          album: "Demos",
+          duration_ms: 180000,
+          artwork_url: "/home/user/Music/cover.jpg",
+          format: "FLAC",
+          added_at: t1,
+          updated_at: t1,
+        },
+        {
+          track_id: "bench_001",
+          source_type: "local",
+          title: "Bench Track 1",
+          artist: "Sona Audio Lab",
+          album: "Benchmark Suite",
+          duration_ms: 1000,
+          format: "FLAC",
+          added_at: t1,
+          updated_at: t1,
+        },
+      ],
+    }),
+  });
+  assert.equal(pushRes.status, 200);
+  const pulled = await pushRes.json();
+  assert.equal(pulled.library_tracks.length, 2);
+  const online = pulled.library_tracks.find((t) => t.track_id === "yt_abc123");
+  const local = pulled.library_tracks.find((t) => t.track_id === "local_deadbeef");
+  assert.equal(online.artist, "");
+  assert.equal(online.artwork_url, "https://i.ytimg.com/vi/abc123/hq.jpg");
+  assert.equal(local.artwork_url, null);
+
+  // Older LWW update is ignored; tombstone at t2 wins
+  const delRes = await req(mock.env, "POST", "/api/v1/sync/delta", {
+    token,
+    headers: { "Content-Type": "application/json", "CF-Connecting-IP": "10.8.0.4" },
+    body: JSON.stringify({
+      library_tracks: [
+        {
+          track_id: "yt_abc123",
+          title: "Stale Title",
+          artist: "K.Flay",
+          updated_at: "2026-12-29T09:59:00.000Z",
+        },
+        {
+          track_id: "local_deadbeef",
+          title: "My Demo",
+          artist: "Indie Artist",
+          updated_at: t2,
+          deleted_at: t2,
+        },
+      ],
+    }),
+  });
+  assert.equal(delRes.status, 200);
+  const afterDel = await delRes.json();
+  assert.equal(afterDel.library_tracks.find((t) => t.track_id === "yt_abc123").title, "High Enough");
+  assert.equal(afterDel.library_tracks.find((t) => t.track_id === "local_deadbeef").deleted_at, t2);
 });

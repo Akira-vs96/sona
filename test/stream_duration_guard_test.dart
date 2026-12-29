@@ -179,7 +179,7 @@ void main() {
       await dm.downloadTrack(track);
       final task = dm.tasks.value[track.id];
       expect(task?.status, 'failed');
-      expect(task?.error, contains('truncated'));
+      expect(task?.error, 'Поток оборвался при скачивании');
 
       final downloaded = await db.getDownloadedTracks();
       expect(downloaded, isEmpty);
