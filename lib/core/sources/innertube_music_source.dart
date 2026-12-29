@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:isolate';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/sources/music_source.dart';
 import 'package:sona/core/sources/native_http_post.dart';
@@ -37,6 +38,7 @@ class InnerTubeMusicSource implements MusicSource {
   String? _webSessionCookie;
   String? _webSessionVisitorData;
   DateTime? _webSessionFetchedAt;
+  String? lastFailureReason;
 
   static const _pipedInstances = [
     'https://pipedapi.kavin.rocks',
@@ -367,6 +369,8 @@ class InnerTubeMusicSource implements MusicSource {
     Set<String> excludeRoutes = const {},
   }) async {
     final videoId = track.id.startsWith('yt_') ? track.id.substring(3) : track.id;
+    lastFailureReason = null;
+    final failures = <String>[];
 
     for (final route in _orderedStreamRoutes()) {
       if (excludeRoutes.contains(route.name)) continue;
@@ -381,8 +385,10 @@ class InnerTubeMusicSource implements MusicSource {
           _StreamRoute.piped => await _resolveViaPiped(videoId, quality),
           _StreamRoute.invidious => await _resolveViaInvidious(videoId, quality),
         };
-      } catch (_) {
+      } catch (e) {
         resolved = null;
+        failures.add('${route.name}: $e');
+        debugPrint('InnerTube route ${route.name} failed for $videoId: $e');
       }
 
       if (resolved != null && resolved.url.isNotEmpty) {
@@ -398,10 +404,16 @@ class InnerTubeMusicSource implements MusicSource {
           routeName: route.name,
         );
       }
+      if (!failures.any((f) => f.startsWith('${route.name}:'))) {
+        failures.add('${route.name}: empty');
+        debugPrint('InnerTube route ${route.name} returned no stream for $videoId');
+      }
       if (_preferredStreamRoute == route) {
         _preferredStreamRoute = null;
       }
     }
+    lastFailureReason = failures.join(' | ');
+    debugPrint('InnerTube all routes failed for $videoId: $lastFailureReason');
     return null;
   }
 
@@ -568,7 +580,22 @@ class InnerTubeMusicSource implements MusicSource {
       },
     );
     final formats = data?['streamingData']?['adaptiveFormats'];
-    if (formats is List) return pickBestAudioFormat(formats, quality);
+    if (formats is List) {
+      final resolved = pickBestAudioFormat(formats, quality);
+      if (resolved != null) {
+        return ResolvedStream(
+          url: resolved.url,
+          codec: resolved.codec,
+          bitrateKbps: resolved.bitrateKbps,
+          sampleRate: resolved.sampleRate,
+          mimeType: resolved.mimeType,
+          isHls: resolved.isHls,
+          headers: const {
+            'User-Agent': 'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip',
+          },
+        );
+      }
+    }
     return null;
   }
 
@@ -602,7 +629,23 @@ class InnerTubeMusicSource implements MusicSource {
       },
     );
     final formats = data?['streamingData']?['adaptiveFormats'];
-    if (formats is List) return pickBestAudioFormat(formats, quality);
+    if (formats is List) {
+      final resolved = pickBestAudioFormat(formats, quality);
+      if (resolved != null) {
+        return ResolvedStream(
+          url: resolved.url,
+          codec: resolved.codec,
+          bitrateKbps: resolved.bitrateKbps,
+          sampleRate: resolved.sampleRate,
+          mimeType: resolved.mimeType,
+          isHls: resolved.isHls,
+          headers: const {
+            'User-Agent':
+                'com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+          },
+        );
+      }
+    }
     return null;
   }
 
@@ -641,7 +684,20 @@ class InnerTubeMusicSource implements MusicSource {
       final formats = data?['streamingData']?['adaptiveFormats'];
       if (formats is List) {
         final resolved = pickBestAudioFormat(formats, quality);
-        if (resolved != null) return resolved;
+        if (resolved != null) {
+          return ResolvedStream(
+            url: resolved.url,
+            codec: resolved.codec,
+            bitrateKbps: resolved.bitrateKbps,
+            sampleRate: resolved.sampleRate,
+            mimeType: resolved.mimeType,
+            isHls: resolved.isHls,
+            headers: const {
+              'User-Agent':
+                  'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)',
+            },
+          );
+        }
       }
       if (status == 'LOGIN_REQUIRED' && attempt == 0) {
         continue;

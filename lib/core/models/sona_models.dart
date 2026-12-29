@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 enum TrackSourceType { online, local }
 
@@ -80,14 +81,33 @@ class SonaTrack {
       (isDownloaded && cachedPath != null && cachedPath!.isNotEmpty) ||
       (sourceType == TrackSourceType.local && !cloudSynced && isDownloaded);
 
+  static bool isRemoteArtworkUrl(String? url) {
+    if (url == null || url.isEmpty) return false;
+    return url.startsWith('http://') || url.startsWith('https://');
+  }
+
+  static bool isLocalDiskPath(String? url) {
+    if (url == null || url.isEmpty) return false;
+    if (url.startsWith('file://') || url.startsWith('/')) return true;
+    return RegExp(r'^[A-Za-z]:[\\/]').hasMatch(url);
+  }
+
+  /// Never leaks local disk paths (`/home/...`, `C:\...`, `/data/...`) over sync.
+  static String? sanitizeRemoteArtworkUrl(String? url, {String? cloudArtworkUrl}) {
+    if (isRemoteArtworkUrl(url)) return url;
+    if (isRemoteArtworkUrl(cloudArtworkUrl)) return cloudArtworkUrl;
+    return null;
+  }
+
   String? get effectiveArtworkUrl {
     final art = artworkUrl;
-    if (art != null && art.isNotEmpty) {
-      if (!art.startsWith('file://') || hasLocalFile) {
-        return art;
-      }
+    if (isRemoteArtworkUrl(art)) return art;
+    if (art != null && art.isNotEmpty && isLocalDiskPath(art)) {
+      final path = art.startsWith('file://') ? art.replaceFirst('file://', '') : art;
+      if (File(path).existsSync()) return art;
     }
-    return (cloudArtworkUrl != null && cloudArtworkUrl!.isNotEmpty) ? cloudArtworkUrl : art;
+    if (isRemoteArtworkUrl(cloudArtworkUrl)) return cloudArtworkUrl;
+    return null;
   }
 
   String? get playableLocalUri => hasLocalFile ? localPath : cachedPath;

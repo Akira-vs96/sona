@@ -35,14 +35,18 @@ class DesktopHomeScreen extends ConsumerWidget {
                     padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
                     child: Row(
                       children: [
-                        SonaArtwork(url: remoteOffer.track.artworkUrl, size: 42, borderRadius: 6),
+                        SonaArtwork(url: remoteOffer.track.effectiveArtworkUrl, size: 42, borderRadius: 6),
                         const SizedBox(width: 12),
                         Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                'Продолжить с ${remoteOffer.deviceName}',
+                                remoteOffer.deviceName.trim().isEmpty ||
+                                        remoteOffer.deviceName == 'Другое устройство' ||
+                                        remoteOffer.deviceName == 'Sona Device'
+                                    ? 'Продолжить с другого устройства'
+                                    : 'Продолжить с ${remoteOffer.deviceName}',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: p.accent),

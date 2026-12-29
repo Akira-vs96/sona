@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/sources/audius_music_source.dart';
 import 'package:sona/core/sources/innertube_music_source.dart';
@@ -127,14 +128,72 @@ class CompositeMusicSource implements MusicSource {
     SonaTrack track,
     StreamingQuality quality, {
     Set<String> excludeRoutes = const {},
-  }) {
+  }) async {
     if (audius?.supportsTrack(track) == true) {
       return audius!.resolveStream(track, quality);
     }
     if (soundCloud.supportsTrack(track)) {
       return soundCloud.resolveStream(track, quality);
     }
-    return innerTube.resolveStream(track, quality, excludeRoutes: excludeRoutes);
+    final ytStream = await innerTube.resolveStream(track, quality, excludeRoutes: excludeRoutes);
+    if (ytStream != null && ytStream.url.isNotEmpty) return ytStream;
+
+    // Cross-source fallback when InnerTube/Piped/Invidious are blocked (e.g. Android 4G).
+    final queryParts = <String>[
+      if (track.artist.trim().isNotEmpty && track.artist != 'Unknown Artist') track.artist.trim(),
+      if (track.title.trim().isNotEmpty && track.title != 'Track') track.title.trim(),
+    ];
+    final fallbackQuery = queryParts.join(' ');
+    if (fallbackQuery.isEmpty) return null;
+
+    if (!excludeRoutes.contains('soundcloud_fallback')) {
+      try {
+        final scResults = await soundCloud.search(fallbackQuery, limit: 3);
+        for (final candidate in scResults.tracks) {
+          final stream = await soundCloud.resolveStream(candidate, quality);
+          if (stream != null && stream.url.isNotEmpty) {
+            debugPrint('CompositeMusicSource: SoundCloud fallback matched "$fallbackQuery"');
+            return ResolvedStream(
+              url: stream.url,
+              codec: stream.codec,
+              bitrateKbps: stream.bitrateKbps,
+              sampleRate: stream.sampleRate,
+              mimeType: stream.mimeType,
+              isHls: stream.isHls,
+              headers: stream.headers,
+              routeName: 'soundcloud_fallback',
+            );
+          }
+        }
+      } catch (e) {
+        debugPrint('CompositeMusicSource: SoundCloud fallback failed: $e');
+      }
+    }
+
+    if (audius != null && !excludeRoutes.contains('audius_fallback')) {
+      try {
+        final auResults = await audius!.search(fallbackQuery, limit: 3);
+        for (final candidate in auResults.tracks) {
+          final stream = await audius!.resolveStream(candidate, quality);
+          if (stream != null && stream.url.isNotEmpty) {
+            debugPrint('CompositeMusicSource: Audius fallback matched "$fallbackQuery"');
+            return ResolvedStream(
+              url: stream.url,
+              codec: stream.codec,
+              bitrateKbps: stream.bitrateKbps,
+              sampleRate: stream.sampleRate,
+              mimeType: stream.mimeType,
+              isHls: stream.isHls,
+              headers: stream.headers,
+              routeName: 'audius_fallback',
+            );
+          }
+        }
+      } catch (e) {
+        debugPrint('CompositeMusicSource: Audius fallback failed: $e');
+      }
+    }
+    return null;
   }
 
   @override

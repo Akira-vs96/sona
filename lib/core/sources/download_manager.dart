@@ -105,6 +105,7 @@ class DownloadManager {
   final MusicSource musicSource;
   final Dio _dio;
   Future<ResolvedStream?> Function(SonaTrack track)? onResolveCloudStream;
+  Future<void> Function(SonaTrack track)? onCloudTrackDownloaded;
 
   final ValueNotifier<Map<String, DownloadTaskState>> tasks = ValueNotifier(const {});
   String? _cacheDirPath;
@@ -188,11 +189,21 @@ class DownloadManager {
       final size = await tmpFile.length();
       await tmpFile.rename(outPath);
 
-      // Best-effort offline artwork caching (keeps original remote URL in SQLite for sync)
-      unawaited(ArtworkCache.cacheArtwork(track.effectiveArtworkUrl, dio: _dio));
+      // Cache artwork locally before marking downloaded so R2 relay cleanup never loses covers.
+      try {
+        final cachedArtPath =
+            await ArtworkCache.cacheArtwork(track.effectiveArtworkUrl, dio: _dio);
+        if (cachedArtPath != null && track.cloudSynced) {
+          await db.setLocalArtworkUrl(track.id, cachedArtPath);
+        }
+      } catch (_) {}
 
       await db.markDownloaded(track.id, outPath, size);
       await _enforceQuota(maxCacheBytes);
+
+      if (track.cloudSynced && onCloudTrackDownloaded != null) {
+        unawaited(onCloudTrackDownloaded!(track));
+      }
 
       _updateTask(DownloadTaskState(
         trackId: track.id,

@@ -5,15 +5,18 @@ import 'package:audio_service/audio_service.dart';
 import 'package:audio_session/audio_session.dart';
 import 'package:flutter/foundation.dart';
 import 'package:sona/core/audio/sona_audio_engine.dart';
+import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/platform/android_permissions.dart';
+import 'package:sona/core/sources/artwork_cache.dart';
 
 /// Mobile background playback integration for Android MediaSession / Foreground Service
 /// and iOS AVAudioSession / MPNowPlayingInfoCenter.
-/// Emits `mediaItem` only when track/metadata changes and `playbackState` only on
-/// state transitions (play/pause/buffering/seek/skip), avoiding 3 Hz IPC spam.
+/// Emits `mediaItem` only when track/metadata/duration/artwork changes and `playbackState`
+/// only on state transitions (play/pause/buffering/seek/skip), avoiding 3 Hz IPC spam.
 class SonaAudioHandler extends BaseAudioHandler with SeekHandler {
   SonaAudioHandler(this.engine) {
     engine.currentTrack.addListener(_onTrackChanged);
+    engine.currentDuration.addListener(_onTrackChanged);
     engine.isPlaying.addListener(_broadcastPlaybackState);
     engine.isBuffering.addListener(_broadcastPlaybackState);
     engine.seekRevision.addListener(_broadcastPlaybackState);
@@ -24,6 +27,14 @@ class SonaAudioHandler extends BaseAudioHandler with SeekHandler {
   final SonaAudioEngine engine;
   String? _lastMediaItemSignature;
   double? _volumeBeforeDuck;
+  bool _notificationPermissionRequested = false;
+  String? _cachingArtworkUrl;
+
+  void _ensureNotificationPermissionRequested() {
+    if (_notificationPermissionRequested || !Platform.isAndroid) return;
+    _notificationPermissionRequested = true;
+    unawaited(AndroidPermissions.requestNotificationPermission());
+  }
 
   Future<void> _configureAudioSession() async {
     try {
@@ -56,10 +67,49 @@ class SonaAudioHandler extends BaseAudioHandler with SeekHandler {
     }
   }
 
+  Uri? _resolveNotificationArtUri(SonaTrack track) {
+    final art = track.effectiveArtworkUrl;
+    if (art == null || art.isEmpty) return null;
+    if (SonaTrack.isLocalDiskPath(art)) {
+      final path = art.startsWith('file://') ? art.replaceFirst('file://', '') : art;
+      if (File(path).existsSync()) {
+        return Uri.file(path);
+      }
+      return null;
+    }
+    if (SonaTrack.isRemoteArtworkUrl(art)) {
+      final cached = ArtworkCache.lookupSync(art);
+      if (cached != null) {
+        return Uri.file(cached.path);
+      }
+      if (art.contains('/api/v1/cloud/artwork/')) {
+        if (_cachingArtworkUrl != art) {
+          _cachingArtworkUrl = art;
+          unawaited(ArtworkCache.cacheArtwork(art).then((path) {
+            if (_cachingArtworkUrl == art) _cachingArtworkUrl = null;
+            if (path != null && engine.currentTrack.value?.id == track.id) {
+              _lastMediaItemSignature = null;
+              _onTrackChanged();
+            }
+          }));
+        }
+        return null;
+      }
+      return Uri.tryParse(art);
+    }
+    return null;
+  }
+
   void _onTrackChanged() {
     final track = engine.currentTrack.value;
     if (track != null) {
-      final sig = '${track.id}|${track.title}|${track.artist}|${track.album}|${track.durationMs}|${track.artworkUrl ?? ''}';
+      final engineDur = engine.currentDuration.value;
+      final effectiveDuration = engineDur > Duration.zero
+          ? engineDur
+          : Duration(milliseconds: track.durationMs > 0 ? track.durationMs : 0);
+      final artUri = _resolveNotificationArtUri(track);
+      final sig =
+          '${track.id}|${track.title}|${track.artist}|${track.album}|${effectiveDuration.inMilliseconds}|${artUri?.toString() ?? ''}';
       if (sig != _lastMediaItemSignature) {
         _lastMediaItemSignature = sig;
         mediaItem.add(MediaItem(
@@ -67,8 +117,8 @@ class SonaAudioHandler extends BaseAudioHandler with SeekHandler {
           title: track.title,
           artist: track.artist,
           album: track.album,
-          duration: Duration(milliseconds: track.durationMs),
-          artUri: track.artworkUrl != null ? Uri.tryParse(track.artworkUrl!) : null,
+          duration: effectiveDuration,
+          artUri: artUri,
         ));
       }
     }
@@ -77,6 +127,13 @@ class SonaAudioHandler extends BaseAudioHandler with SeekHandler {
 
   void _broadcastPlaybackState() {
     final playing = engine.isPlaying.value;
+    if (playing) {
+      _ensureNotificationPermissionRequested();
+    }
+    final hasTrack = engine.currentTrack.value != null;
+    final processingState = engine.isBuffering.value
+        ? AudioProcessingState.buffering
+        : (hasTrack ? AudioProcessingState.ready : AudioProcessingState.idle);
     playbackState.add(PlaybackState(
       controls: [
         MediaControl.skipToPrevious,
@@ -89,17 +146,18 @@ class SonaAudioHandler extends BaseAudioHandler with SeekHandler {
         MediaAction.seekBackward,
       },
       androidCompactActionIndices: const [0, 1, 2],
-      processingState: engine.isBuffering.value
-          ? AudioProcessingState.buffering
-          : AudioProcessingState.ready,
+      processingState: processingState,
       playing: playing,
-      updatePosition: engine.progress.value.position,
+      updatePosition: engine.currentPosition,
       speed: playing ? 1.0 : 0.0,
     ));
   }
 
   @override
-  Future<void> play() => engine.resume();
+  Future<void> play() {
+    _ensureNotificationPermissionRequested();
+    return engine.resume();
+  }
 
   @override
   Future<void> pause() => engine.pause();
@@ -116,16 +174,13 @@ class SonaAudioHandler extends BaseAudioHandler with SeekHandler {
   static Future<SonaAudioHandler?> initIfMobile(SonaAudioEngine engine) async {
     if (!Platform.isAndroid && !Platform.isIOS) return null;
     try {
-      if (Platform.isAndroid) {
-        unawaited(AndroidPermissions.requestNotificationPermission());
-      }
       return await AudioService.init(
         builder: () => SonaAudioHandler(engine),
         config: const AudioServiceConfig(
           androidNotificationChannelId: 'dev.sona.audio',
           androidNotificationChannelName: 'Sona Playback',
-          androidNotificationOngoing: true,
-          androidStopForegroundOnPause: true,
+          androidNotificationOngoing: false,
+          androidStopForegroundOnPause: false,
         ),
       );
     } catch (e) {

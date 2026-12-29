@@ -94,6 +94,33 @@ class _DesktopSettingsScreenState extends ConsumerState<DesktopSettingsScreen> {
                               onRefresh: controller.refreshCloudQuota,
                               maxWidth: double.infinity,
                             ),
+                            const SizedBox(height: 8),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 6,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                OutlinedButton.icon(
+                                  onPressed: () => showReclaimCloudDialog(context, ref),
+                                  icon: const Icon(Icons.cleaning_services_outlined, size: 15),
+                                  label: const Text('Освободить облако', style: TextStyle(fontSize: 12)),
+                                ),
+                              ],
+                            ),
+                            SwitchListTile(
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              title: const Text(
+                                'Авто-очистка облака после скачивания',
+                                style: TextStyle(fontSize: 12),
+                              ),
+                              subtitle: Text(
+                                'Удалять копию из R2 после оффлайн-скачивания на это устройство (локальный файл и обложка сохраняются)',
+                                style: TextStyle(fontSize: 10, color: p.textSecondary),
+                              ),
+                              value: state.autoCleanupCloudAfterDownload,
+                              onChanged: controller.setAutoCleanupCloudAfterDownload,
+                            ),
                             const SizedBox(height: 12),
                             if (state.sync.devices.isEmpty)
                               Text(

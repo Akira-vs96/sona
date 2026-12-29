@@ -61,14 +61,18 @@ class MobileHomeScreen extends ConsumerWidget {
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
             child: Row(
               children: [
-                SonaArtwork(url: remoteOffer.track.artworkUrl, size: 40, borderRadius: 6),
+                SonaArtwork(url: remoteOffer.track.effectiveArtworkUrl, size: 40, borderRadius: 6),
                 const SizedBox(width: 10),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        'С ${remoteOffer.deviceName}',
+                        remoteOffer.deviceName.trim().isEmpty ||
+                                remoteOffer.deviceName == 'Другое устройство' ||
+                                remoteOffer.deviceName == 'Sona Device'
+                            ? 'С другого устройства'
+                            : 'С ${remoteOffer.deviceName}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: p.accent),
@@ -123,7 +127,7 @@ class MobileHomeScreen extends ConsumerWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Expanded(child: SonaArtwork(url: t.artworkUrl, size: 160, borderRadius: 8)),
+                    Expanded(child: SonaArtwork(url: t.effectiveArtworkUrl, size: 160, borderRadius: 8)),
                     const SizedBox(height: 6),
                     Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500)),
                     Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: p.textSecondary)),
@@ -349,7 +353,7 @@ class _MobileSearchScreenState extends ConsumerState<MobileSearchScreen> {
                                 ...state.searchResults.tracks.map((t) => ListTile(
                                       contentPadding: EdgeInsets.zero,
                                       onTap: () => controller.playTrack(t, queue: state.searchResults.tracks),
-                                      leading: SonaArtwork(url: t.artworkUrl, size: 42, borderRadius: 6),
+                                      leading: SonaArtwork(url: t.effectiveArtworkUrl, size: 42, borderRadius: 6),
                                       title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
                                       subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
                                       trailing: Row(
@@ -497,6 +501,20 @@ class _MobileLibraryScreenState extends ConsumerState<MobileLibraryScreen> {
                     onRefresh: controller.refreshCloudQuota,
                     maxWidth: double.infinity,
                   ),
+                  const SizedBox(height: 4),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton.icon(
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      onPressed: () => showReclaimCloudDialog(context, ref),
+                      icon: const Icon(Icons.cleaning_services_outlined, size: 15),
+                      label: const Text('Освободить облако', style: TextStyle(fontSize: 12)),
+                    ),
+                  ),
                 ],
               ],
             ),
@@ -574,7 +592,7 @@ class _MobileLibraryScreenState extends ConsumerState<MobileLibraryScreen> {
                                 return ListTile(
                                   contentPadding: EdgeInsets.zero,
                                   onTap: () => controller.playTrack(t, queue: state.favoriteTracks),
-                                  leading: SonaArtwork(url: t.artworkUrl, size: 42, borderRadius: 6),
+                                  leading: SonaArtwork(url: t.effectiveArtworkUrl, size: 42, borderRadius: 6),
                                   title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
                                   subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
                                   trailing: Row(
@@ -856,7 +874,7 @@ class _MobileLibraryScreenState extends ConsumerState<MobileLibraryScreen> {
                     return ListTile(
                       contentPadding: EdgeInsets.zero,
                       onTap: () => controller.playTrack(t, queue: state.downloadedTracks),
-                      leading: SonaArtwork(url: t.artworkUrl, size: 42, borderRadius: 6),
+                      leading: SonaArtwork(url: t.effectiveArtworkUrl, size: 42, borderRadius: 6),
                       title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
                       subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
                       trailing: Row(
@@ -1180,6 +1198,26 @@ class _MobileSettingsScreenState extends ConsumerState<MobileSettingsScreen> {
                   quota: state.cloudQuota,
                   onRefresh: controller.refreshCloudQuota,
                   maxWidth: double.infinity,
+                ),
+                const SizedBox(height: 8),
+                OutlinedButton.icon(
+                  onPressed: () => showReclaimCloudDialog(context, ref),
+                  icon: const Icon(Icons.cleaning_services_outlined, size: 15),
+                  label: const Text('Освободить облако', style: TextStyle(fontSize: 12)),
+                ),
+                SwitchListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text(
+                    'Авто-очистка облака после скачивания',
+                    style: TextStyle(fontSize: 12),
+                  ),
+                  subtitle: Text(
+                    'Удалять копию из R2 после оффлайн-скачивания на телефон (файл и обложка сохраняются)',
+                    style: TextStyle(fontSize: 10, color: p.textSecondary),
+                  ),
+                  value: state.autoCleanupCloudAfterDownload,
+                  onChanged: controller.setAutoCleanupCloudAfterDownload,
                 ),
                 const SizedBox(height: 10),
                 if (state.sync.devices.isNotEmpty) ...[
