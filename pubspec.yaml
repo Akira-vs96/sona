@@ -1,7 +1,7 @@
 name: sona
 description: Minimalist, studio-grade cross-platform music player for Windows, Linux, Android, and iOS.
 publish_to: "none"
-version: 0.3.4+7
+version: 0.4.0+8
 
 environment:
   sdk: ">=3.7.0 <4.0.0"
