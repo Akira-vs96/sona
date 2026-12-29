@@ -907,7 +907,20 @@ class SonaController extends StateNotifier<SonaAppState> {
     _patchSearchTrack(track.id, (t) => t.copyWith(clearCachedPath: true, isDownloaded: false, isFavorite: false));
     await refreshLibrary();
     _scheduleAutoSync();
-    showToast('Удалено из медиатеки: ${track.title}');
+    showToast(
+      'Удалено из медиатеки: ${track.title}',
+      actionLabel: (!deleteFromCloud && cachedPath == null) ? 'Отменить' : null,
+      onAction: (!deleteFromCloud && cachedPath == null)
+          ? () => unawaited(undoDeleteTrackFromLibrary(track.id))
+          : null,
+    );
+  }
+
+  Future<void> undoDeleteTrackFromLibrary(String trackId) async {
+    await services.db.restoreTrackFromTombstone(trackId);
+    await refreshLibrary();
+    _scheduleAutoSync();
+    showToast('Трек восстановлен', isSuccess: true);
   }
 
   Future<void> removeFromHistory(String trackId) async {
@@ -915,7 +928,30 @@ class SonaController extends StateNotifier<SonaAppState> {
     final recent = await services.db.getRecentlyPlayed(limit: 16);
     state = state.copyWith(recentlyPlayed: recent);
     _scheduleAutoSync();
-    showToast('Убрано из истории');
+    showToast(
+      'Убрано из истории',
+      actionLabel: 'Отменить',
+      onAction: () => unawaited(undoRemoveFromHistory(trackId)),
+    );
+  }
+
+  Future<void> undoRemoveFromHistory(String trackId) async {
+    await services.db.restorePlayHistoryTrack(trackId);
+    final recent = await services.db.getRecentlyPlayed(limit: 16);
+    state = state.copyWith(recentlyPlayed: recent);
+    _scheduleAutoSync();
+    showToast('Возвращено в историю', isSuccess: true);
+  }
+
+  Future<void> cleanBrokenEntries() async {
+    final removed = await services.db.cleanBrokenPlaceholderTracks();
+    await refreshLibrary();
+    if (removed > 0) {
+      _scheduleAutoSync();
+      showToast('Очищено битых записей: $removed', isSuccess: true);
+    } else {
+      showToast('Битых записей не найдено');
+    }
   }
 
   Future<void> clearPlayHistory() async {

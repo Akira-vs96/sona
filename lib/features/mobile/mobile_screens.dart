@@ -121,9 +121,10 @@ class MobileHomeScreen extends ConsumerWidget {
         ),
         const SizedBox(height: 10),
         if (gridTracks.isEmpty)
-          StudioCard(
-            child: Text('Добавьте треки в медиатеку или найдите их во вкладке «Поиск».',
-                style: TextStyle(fontSize: 12, color: p.textSecondary)),
+          const EmptyStateView(
+            icon: Icons.library_music_outlined,
+            title: 'История пуста',
+            subtitle: 'Добавьте треки в медиатеку или найдите их во вкладке «Поиск».',
           )
         else
           GridView.builder(
@@ -172,27 +173,38 @@ class MobileHomeScreen extends ConsumerWidget {
         const SizedBox(height: 20),
         Text('Недавно добавленные', style: Theme.of(context).textTheme.titleMedium),
         const SizedBox(height: 8),
-        ...tracks.take(20).map((t) => ListTile(
-              contentPadding: EdgeInsets.zero,
-              dense: true,
-              onTap: () => controller.playTrack(t, queue: tracks),
-              leading: SonaArtwork(url: t.effectiveArtworkUrl, size: 42, borderRadius: 6),
-              title: Row(
-                children: [
-                  Flexible(child: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis)),
-                  if (t.cloudSynced) ...[
-                    const SizedBox(width: 4),
-                    const CloudSyncBadge(size: 13),
-                  ],
-                ],
+        ...tracks.take(20).map((t) => Dismissible(
+              key: ValueKey('mobile_recent_${t.id}'),
+              direction: DismissDirection.endToStart,
+              background: Container(
+                alignment: Alignment.centerRight,
+                padding: const EdgeInsets.only(right: 16),
+                color: p.danger.withAlpha(32),
+                child: Icon(Icons.delete_outline, color: p.danger, size: 20),
               ),
-              subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
-              trailing: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  FormatBadge(label: t.format),
-                  TrackMoreButton(track: t),
-                ],
+              onDismissed: (_) => controller.removeFromHistory(t.id),
+              child: ListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                onTap: () => controller.playTrack(t, queue: tracks),
+                leading: SonaArtwork(url: t.effectiveArtworkUrl, size: 42, borderRadius: 8),
+                title: Row(
+                  children: [
+                    Flexible(child: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis)),
+                    if (t.cloudSynced) ...[
+                      const SizedBox(width: 4),
+                      const CloudSyncBadge(size: 13),
+                    ],
+                  ],
+                ),
+                subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    FormatBadge(label: t.format),
+                    TrackMoreButton(track: t, isHistoryItem: recentlyPlayed.isNotEmpty),
+                  ],
+                ),
               ),
             )),
       ],
@@ -1620,6 +1632,11 @@ class _MobileSettingsScreenState extends ConsumerState<MobileSettingsScreen> {
                     onPressed: () => showClearHistoryDialog(context, ref),
                     icon: Icon(Icons.history_toggle_off, size: 16, color: p.textSecondary),
                     label: const Text('Очистить историю прослушивания'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: controller.cleanBrokenEntries,
+                    icon: Icon(Icons.cleaning_services_outlined, size: 16, color: p.textSecondary),
+                    label: const Text('Очистить битые записи'),
                   ),
                 ],
               ),

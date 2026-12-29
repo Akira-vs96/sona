@@ -523,7 +523,17 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
                                     ),
                                   ),
                                   const UpdateBanner(margin: EdgeInsets.fromLTRB(20, 12, 20, 0)),
-                                  Expanded(child: body),
+                                  Expanded(
+                                    child: AnimatedSwitcher(
+                                      duration: const Duration(milliseconds: 160),
+                                      switchInCurve: Curves.easeOut,
+                                      switchOutCurve: Curves.easeIn,
+                                      child: KeyedSubtree(
+                                        key: ValueKey(state.desktopRoute),
+                                        child: body,
+                                      ),
+                                    ),
+                                  ),
                                 ],
                               ),
                             ),

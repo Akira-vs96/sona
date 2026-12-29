@@ -1087,6 +1087,7 @@ class SonaDatabase {
         GROUP BY track_id
       ) h ON h.track_id = t.id
       WHERE t.deleted_at IS NULL
+        AND NOT (TRIM(t.title) IN ('', 'Track') AND TRIM(t.artist) IN ('', 'Unknown Artist'))
       ORDER BY h.last_play DESC
       LIMIT ?
       ''',
@@ -1101,6 +1102,47 @@ class SonaDatabase {
       'UPDATE play_history SET deleted_at = ?, updated_at = ? WHERE track_id = ? AND deleted_at IS NULL',
       [now, now, trackId],
     );
+  }
+
+  Future<void> restorePlayHistoryTrack(String trackId) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _db.customStatement(
+      'UPDATE play_history SET deleted_at = NULL, updated_at = ? WHERE track_id = ?',
+      [now, trackId],
+    );
+  }
+
+  Future<void> restoreTrackFromTombstone(String trackId) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _db.transaction(() async {
+      await _db.customStatement(
+        'UPDATE tracks SET deleted_at = NULL, updated_at = ? WHERE id = ?',
+        [now, trackId],
+      );
+      await _db.customStatement(
+        'UPDATE playlist_tracks SET deleted_at = NULL, updated_at = ? WHERE track_id = ?',
+        [now, trackId],
+      );
+      await _db.customStatement(
+        'UPDATE play_history SET deleted_at = NULL, updated_at = ? WHERE track_id = ?',
+        [now, trackId],
+      );
+    });
+  }
+
+  Future<int> cleanBrokenPlaceholderTracks() async {
+    final rows = await _db.customSelect(
+      '''
+      SELECT id FROM tracks
+      WHERE deleted_at IS NULL
+        AND TRIM(title) IN ('', 'Track')
+        AND TRIM(artist) IN ('', 'Unknown Artist')
+      ''',
+    ).get();
+    final ids = rows.map((r) => r.read<String>('id')).toList(growable: false);
+    if (ids.isEmpty) return 0;
+    await softDeleteTracks(ids);
+    return ids.length;
   }
 
   Future<void> clearPlayHistory() async {

@@ -422,6 +422,11 @@ class _DesktopSettingsScreenState extends ConsumerState<DesktopSettingsScreen> {
                                 icon: Icon(Icons.history_toggle_off, size: 16, color: p.textSecondary),
                                 label: const Text('Очистить историю прослушивания'),
                               ),
+                              OutlinedButton.icon(
+                                onPressed: controller.cleanBrokenEntries,
+                                icon: Icon(Icons.cleaning_services_outlined, size: 16, color: p.textSecondary),
+                                label: const Text('Очистить битые записи'),
+                              ),
                             ],
                           ),
                           const SizedBox(height: 14),
