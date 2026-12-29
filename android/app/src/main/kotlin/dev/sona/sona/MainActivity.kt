@@ -1,16 +1,23 @@
 package dev.sona.sona
 
 import android.Manifest
+import android.content.ContentUris
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
+import android.util.Size
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.ryanheise.audioservice.AudioServiceActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.BufferedReader
+import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
@@ -171,5 +178,208 @@ class MainActivity : AudioServiceActivity() {
                     else -> result.notImplemented()
                 }
             }
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dev.sona.player/media_store")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "listAudioFolders" -> {
+                        executor.execute {
+                            try {
+                                val folders = queryMediaStoreFolders()
+                                mainHandler.post { result.success(folders) }
+                            } catch (e: Exception) {
+                                mainHandler.post { result.error("MEDIA_STORE_ERROR", e.message, null) }
+                            }
+                        }
+                    }
+
+                    "scanAudioFolder" -> {
+                        val folderPath = call.argument<String>("folderPath") ?: ""
+                        val coverCacheDir = call.argument<String>("coverCacheDir")
+                        executor.execute {
+                            try {
+                                val tracks = scanMediaStoreFolder(folderPath, coverCacheDir)
+                                mainHandler.post { result.success(tracks) }
+                            } catch (e: Exception) {
+                                mainHandler.post { result.error("MEDIA_STORE_ERROR", e.message, null) }
+                            }
+                        }
+                    }
+
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    private fun queryMediaStoreFolders(): List<Map<String, Any>> {
+        val counts = linkedMapOf<String, Int>()
+        val names = mutableMapOf<String, String>()
+        val projection = if (Build.VERSION.SDK_INT >= 29) {
+            arrayOf(
+                MediaStore.Audio.Media.DATA,
+                MediaStore.Audio.Media.BUCKET_DISPLAY_NAME,
+            )
+        } else {
+            arrayOf(MediaStore.Audio.Media.DATA)
+        }
+        val selection = "${MediaStore.Audio.Media.IS_MUSIC} != 0 OR ${MediaStore.Audio.Media.DURATION} > 0"
+        contentResolver.query(
+            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+            projection,
+            selection,
+            null,
+            null,
+        )?.use { cursor ->
+            val dataIdx = cursor.getColumnIndex(MediaStore.Audio.Media.DATA)
+            val bucketIdx = if (Build.VERSION.SDK_INT >= 29) {
+                cursor.getColumnIndex(MediaStore.Audio.Media.BUCKET_DISPLAY_NAME)
+            } else {
+                -1
+            }
+            while (cursor.moveToNext()) {
+                if (dataIdx < 0) continue
+                val filePath = cursor.getString(dataIdx) ?: continue
+                if (filePath.isBlank()) continue
+                val parent = File(filePath).parent ?: continue
+                counts[parent] = (counts[parent] ?: 0) + 1
+                if (!names.containsKey(parent)) {
+                    val bucket = if (bucketIdx >= 0) cursor.getString(bucketIdx) else null
+                    names[parent] = if (!bucket.isNullOrBlank()) bucket else File(parent).name
+                }
+            }
+        }
+        return counts.entries
+            .map { (path, count) ->
+                mapOf<String, Any>(
+                    "path" to path,
+                    "name" to (names[path] ?: File(path).name),
+                    "trackCount" to count,
+                    "isExternal" to !path.startsWith("/storage/emulated/0"),
+                )
+            }
+            .sortedWith(compareByDescending<Map<String, Any>> { (it["trackCount"] as Int) }
+                .thenBy { (it["name"] as String).lowercase() })
+    }
+
+    private fun scanMediaStoreFolder(
+        rawFolderPath: String,
+        coverCacheDir: String?,
+    ): List<Map<String, Any?>> {
+        val cleanFolder = rawFolderPath.trimEnd('/')
+        if (cleanFolder.isEmpty()) return emptyList()
+        val cacheDir = coverCacheDir?.takeIf { it.isNotBlank() }?.let { path ->
+            File(path).apply { if (!exists()) mkdirs() }
+        }
+        val projection = arrayOf(
+            MediaStore.Audio.Media._ID,
+            MediaStore.Audio.Media.TITLE,
+            MediaStore.Audio.Media.ARTIST,
+            MediaStore.Audio.Media.ALBUM,
+            MediaStore.Audio.Media.DURATION,
+            MediaStore.Audio.Media.SIZE,
+            MediaStore.Audio.Media.MIME_TYPE,
+            MediaStore.Audio.Media.DATA,
+        )
+        val selection = "${MediaStore.Audio.Media.DATA} LIKE ?"
+        val selectionArgs = arrayOf("$cleanFolder/%")
+        val tracks = mutableListOf<Map<String, Any?>>()
+
+        contentResolver.query(
+            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+            projection,
+            selection,
+            selectionArgs,
+            "${MediaStore.Audio.Media.TITLE} ASC",
+        )?.use { cursor ->
+            val idIdx = cursor.getColumnIndex(MediaStore.Audio.Media._ID)
+            val titleIdx = cursor.getColumnIndex(MediaStore.Audio.Media.TITLE)
+            val artistIdx = cursor.getColumnIndex(MediaStore.Audio.Media.ARTIST)
+            val albumIdx = cursor.getColumnIndex(MediaStore.Audio.Media.ALBUM)
+            val durIdx = cursor.getColumnIndex(MediaStore.Audio.Media.DURATION)
+            val sizeIdx = cursor.getColumnIndex(MediaStore.Audio.Media.SIZE)
+            val mimeIdx = cursor.getColumnIndex(MediaStore.Audio.Media.MIME_TYPE)
+            val dataIdx = cursor.getColumnIndex(MediaStore.Audio.Media.DATA)
+
+            while (cursor.moveToNext()) {
+                if (dataIdx < 0) continue
+                val filePath = cursor.getString(dataIdx) ?: continue
+                if (filePath.isBlank()) continue
+                val mediaId = if (idIdx >= 0) cursor.getLong(idIdx) else -1L
+                val title = if (titleIdx >= 0) cursor.getString(titleIdx) ?: "" else ""
+                val artist = if (artistIdx >= 0) cursor.getString(artistIdx) ?: "" else ""
+                val album = if (albumIdx >= 0) cursor.getString(albumIdx) ?: "" else ""
+                val durationMs = if (durIdx >= 0) cursor.getLong(durIdx) else 0L
+                val sizeBytes = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else 0L
+                val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) ?: "" else ""
+                val format = detectAudioFormat(filePath, mime)
+                val artworkPath = if (cacheDir != null) {
+                    extractArtworkToCache(mediaId, filePath, cacheDir)
+                } else {
+                    null
+                }
+                tracks.add(
+                    mapOf(
+                        "path" to filePath,
+                        "title" to title,
+                        "artist" to artist,
+                        "album" to album,
+                        "durationMs" to durationMs,
+                        "sizeBytes" to sizeBytes,
+                        "format" to format,
+                        "artworkPath" to artworkPath,
+                    )
+                )
+            }
+        }
+        return tracks
+    }
+
+    private fun detectAudioFormat(filePath: String, mimeType: String): String {
+        val ext = File(filePath).extension.uppercase()
+        if (ext.isNotEmpty()) return ext
+        return when (mimeType.lowercase()) {
+            "audio/flac" -> "FLAC"
+            "audio/mpeg" -> "MP3"
+            "audio/opus" -> "OPUS"
+            "audio/ogg" -> "OGG"
+            "audio/mp4", "audio/m4a", "audio/aac" -> "M4A"
+            "audio/wav", "audio/x-wav" -> "WAV"
+            else -> "AUDIO"
+        }
+    }
+
+    private fun extractArtworkToCache(mediaId: Long, filePath: String, cacheDir: File): String? {
+        val hash = filePath.hashCode().toUInt().toString(16).padStart(8, '0')
+        val outFile = File(cacheDir, "ms_$hash.jpg")
+        if (outFile.exists() && outFile.length() > 0) return outFile.absolutePath
+
+        if (Build.VERSION.SDK_INT >= 29 && mediaId >= 0L) {
+            try {
+                val uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, mediaId)
+                val bmp = contentResolver.loadThumbnail(uri, Size(512, 512), null)
+                FileOutputStream(outFile).use { os ->
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 88, os)
+                }
+                bmp.recycle()
+                if (outFile.exists() && outFile.length() > 0) return outFile.absolutePath
+            } catch (_: Exception) {
+                // Fall back to MediaMetadataRetriever below
+            }
+        }
+
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(filePath)
+            val pic = retriever.embeddedPicture ?: return null
+            if (pic.isEmpty()) return null
+            FileOutputStream(outFile).use { os -> os.write(pic) }
+            outFile.absolutePath
+        } catch (_: Exception) {
+            null
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Exception) {
+            }
+        }
     }
 }

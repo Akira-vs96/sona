@@ -1,7 +1,10 @@
+import 'dart:io';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:sona/core/models/sona_models.dart';
+import 'package:sona/core/platform/android_media_store.dart';
 import 'package:sona/core/platform/android_permissions.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
@@ -696,8 +699,134 @@ class _MobileLibraryScreenState extends ConsumerState<MobileLibraryScreen> {
                             controller.showToast('Нет разрешения на доступ к аудиофайлам', isError: true);
                             return;
                           }
-                          final dir = await FilePicker.platform.getDirectoryPath();
-                          if (dir != null) await controller.addLocalFolder(dir);
+                          if (!Platform.isAndroid) {
+                            final dir = await FilePicker.platform.getDirectoryPath();
+                            if (dir != null) await controller.addLocalFolder(dir);
+                            return;
+                          }
+                          final discovered = await AndroidMediaStore.listAudioFolders();
+                          if (!context.mounted) return;
+                          if (discovered.isEmpty) {
+                            final dir = await FilePicker.platform.getDirectoryPath();
+                            if (dir != null) await controller.addLocalFolder(dir);
+                            return;
+                          }
+                          final existing = state.localFolders.map((f) => f.path).toSet();
+                          final selected = <String>{
+                            for (final f in discovered)
+                              if (existing.contains(f.path)) f.path,
+                          };
+                          final result = await showModalBottomSheet<List<String>?>(
+                            context: context,
+                            isScrollControlled: true,
+                            builder: (sheetCtx) {
+                              return StatefulBuilder(
+                                builder: (ctx, setSheetState) => SafeArea(
+                                  child: Padding(
+                                    padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
+                                    child: ConstrainedBox(
+                                      constraints: BoxConstraints(
+                                        maxHeight: MediaQuery.of(ctx).size.height * 0.72,
+                                      ),
+                                      child: Column(
+                                        mainAxisSize: MainAxisSize.min,
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          const Text(
+                                            'Папки с музыкой на устройстве',
+                                            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                                          ),
+                                          const SizedBox(height: 4),
+                                          Text(
+                                            'Выберите папки через MediaStore (включая SD-карту и Telegram)',
+                                            style: TextStyle(fontSize: 12, color: p.textSecondary),
+                                          ),
+                                          const SizedBox(height: 10),
+                                          Flexible(
+                                            child: ListView.builder(
+                                              shrinkWrap: true,
+                                              itemCount: discovered.length,
+                                              itemBuilder: (_, idx) {
+                                                final folder = discovered[idx];
+                                                final checked = selected.contains(folder.path);
+                                                return CheckboxListTile(
+                                                  value: checked,
+                                                  dense: true,
+                                                  contentPadding: EdgeInsets.zero,
+                                                  controlAffinity: ListTileControlAffinity.leading,
+                                                  title: Row(
+                                                    children: [
+                                                      Icon(
+                                                        folder.isExternal
+                                                            ? Icons.sd_storage_outlined
+                                                            : Icons.folder_outlined,
+                                                        size: 17,
+                                                        color: folder.isExternal ? p.accent : p.textSecondary,
+                                                      ),
+                                                      const SizedBox(width: 6),
+                                                      Expanded(
+                                                        child: Text(
+                                                          folder.name,
+                                                          maxLines: 1,
+                                                          overflow: TextOverflow.ellipsis,
+                                                        ),
+                                                      ),
+                                                      const SizedBox(width: 6),
+                                                      FormatBadge(label: formatTrackCountRu(folder.trackCount)),
+                                                    ],
+                                                  ),
+                                                  subtitle: Text(
+                                                    folder.path,
+                                                    maxLines: 1,
+                                                    overflow: TextOverflow.ellipsis,
+                                                    style: TextStyle(fontSize: 10, color: p.textSecondary),
+                                                  ),
+                                                  onChanged: (v) {
+                                                    setSheetState(() {
+                                                      if (v == true) {
+                                                        selected.add(folder.path);
+                                                      } else {
+                                                        selected.remove(folder.path);
+                                                      }
+                                                    });
+                                                  },
+                                                );
+                                              },
+                                            ),
+                                          ),
+                                          const SizedBox(height: 10),
+                                          Row(
+                                            children: [
+                                              TextButton.icon(
+                                                onPressed: () => Navigator.of(sheetCtx).pop(const <String>[]),
+                                                icon: const Icon(Icons.folder_open, size: 16),
+                                                label: const Text('Выбрать вручную'),
+                                              ),
+                                              const Spacer(),
+                                              FilledButton(
+                                                style: FilledButton.styleFrom(backgroundColor: p.accent),
+                                                onPressed: selected.isEmpty
+                                                    ? null
+                                                    : () => Navigator.of(sheetCtx).pop(selected.toList()),
+                                                child: Text('Добавить (${selected.length})'),
+                                              ),
+                                            ],
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              );
+                            },
+                          );
+                          if (result == null) return;
+                          if (result.isEmpty) {
+                            final dir = await FilePicker.platform.getDirectoryPath();
+                            if (dir != null) await controller.addLocalFolder(dir);
+                          } else {
+                            await controller.addLocalFolders(result);
+                          }
                         },
                         icon: const Icon(Icons.add, size: 16),
                         label: const Text('Добавить папку'),

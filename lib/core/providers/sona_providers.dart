@@ -16,6 +16,7 @@ import 'package:sona/core/audio/windows_smtc_service.dart';
 import 'package:sona/core/database/app_database.dart';
 import 'package:sona/core/import/playlist_import_service.dart';
 import 'package:sona/core/models/sona_models.dart';
+import 'package:sona/core/platform/android_media_store.dart';
 import 'package:sona/core/platform/android_permissions.dart';
 import 'package:sona/core/rust/sona_rust_bridge.dart';
 import 'package:sona/core/sources/artwork_cache.dart';
@@ -839,6 +840,17 @@ class SonaController extends StateNotifier<SonaAppState> {
     showToast('Оффлайн-кэш очищен', isSuccess: true);
   }
 
+  Future<List<SonaTrack>> _scanSingleFolder(String folderPath, String? coverCache) async {
+    if (Platform.isAndroid) {
+      final mediaTracks =
+          await AndroidMediaStore.scanAudioFolder(folderPath, coverCacheDir: coverCache);
+      if (mediaTracks.isNotEmpty) {
+        return mediaTracks;
+      }
+    }
+    return SonaRustBridge.scanDirectory(folderPath, coverCacheDir: coverCache);
+  }
+
   Future<void> addLocalFolder(String folderPath) async {
     if (folderPath.trim().isEmpty) return;
     if (Platform.isAndroid) {
@@ -854,7 +866,7 @@ class SonaController extends StateNotifier<SonaAppState> {
       coverCache = p.join(base.path, 'covers');
     } catch (_) {}
 
-    final scanned = await SonaRustBridge.scanDirectory(folderPath, coverCacheDir: coverCache);
+    final scanned = await _scanSingleFolder(folderPath, coverCache);
     await services.db.upsertTracksBatch(scanned);
     final existingPaths = scanned
         .map((t) => t.localPath)
@@ -864,7 +876,60 @@ class SonaController extends StateNotifier<SonaAppState> {
     await services.db.pruneMissingLocalTracksInFolder(folderPath, existingPaths);
     await services.db.upsertLocalFolder(folderPath, scanned.length);
     await refreshLibrary();
-    showToast('Просканировано треков: ${scanned.length}', isSuccess: true);
+    if (scanned.isNotEmpty && state.sync.isAuthenticated && !state.offlineMode) {
+      showToast(
+        'Просканировано треков: ${scanned.length}',
+        isSuccess: true,
+        actionLabel: 'Загрузить в облако',
+        onAction: () => uploadFolderToCloud(folderPath),
+      );
+    } else {
+      showToast('Просканировано треков: ${scanned.length}', isSuccess: true);
+    }
+  }
+
+  Future<void> addLocalFolders(List<String> folderPaths) async {
+    final cleaned = folderPaths.map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
+    if (cleaned.isEmpty) return;
+    if (Platform.isAndroid) {
+      final granted = await AndroidPermissions.requestAudioPermission();
+      if (!granted) {
+        showToast('Нет разрешения на доступ к аудиофайлам', isError: true);
+        return;
+      }
+    }
+    String? coverCache;
+    try {
+      final base = await getApplicationSupportDirectory();
+      coverCache = p.join(base.path, 'covers');
+    } catch (_) {}
+
+    var totalTracks = 0;
+    final addedTracks = <SonaTrack>[];
+    for (final folderPath in cleaned) {
+      final scanned = await _scanSingleFolder(folderPath, coverCache);
+      await services.db.upsertTracksBatch(scanned);
+      final existingPaths = scanned
+          .map((t) => t.localPath)
+          .whereType<String>()
+          .where((s) => s.isNotEmpty)
+          .toSet();
+      await services.db.pruneMissingLocalTracksInFolder(folderPath, existingPaths);
+      await services.db.upsertLocalFolder(folderPath, scanned.length);
+      totalTracks += scanned.length;
+      addedTracks.addAll(scanned);
+    }
+    await refreshLibrary();
+    if (totalTracks > 0 && state.sync.isAuthenticated && !state.offlineMode) {
+      showToast(
+        'Добавлено папок: ${cleaned.length} ($totalTracks треков)',
+        isSuccess: true,
+        actionLabel: 'Загрузить в облако',
+        onAction: () => uploadTracksToCloud(addedTracks),
+      );
+    } else {
+      showToast('Добавлено папок: ${cleaned.length} ($totalTracks треков)', isSuccess: true);
+    }
   }
 
   Future<void> removeLocalFolder(String folderPath) async {
