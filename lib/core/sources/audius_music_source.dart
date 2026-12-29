@@ -9,8 +9,8 @@ class AudiusMusicSource implements MusicSource {
   AudiusMusicSource({Dio? dio})
       : _dio = dio ??
             Dio(BaseOptions(
-              connectTimeout: const Duration(seconds: 4),
-              receiveTimeout: const Duration(seconds: 4),
+              connectTimeout: const Duration(seconds: 3),
+              receiveTimeout: const Duration(seconds: 3),
             ));
 
   static const String _apiBase = 'https://api.audius.co/v1';

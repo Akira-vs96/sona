@@ -12,17 +12,59 @@ enum _StreamRoute { visionOs, ios, android, androidVr, tvEmbedded, piped, invidi
 const _kVisionOsUserAgent =
     'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
 
+/// Pre-open validation for a probed audio stream URL. Rejects HTTP errors,
+/// suspiciously tiny progressive files (< 300 KB for >30s tracks), and
+/// truncated HLS playlists (e.g. 6-second manifests from VISIONOS).
+@visibleForTesting
+bool isStreamProbeValid({
+  required StreamProbeResult? probe,
+  required int expectedDurationMs,
+  required bool isHls,
+}) {
+  if (probe == null) return false;
+  if (probe.statusCode != 200 && probe.statusCode != 206) return false;
+
+  if (isHls) {
+    if (!probe.bodyPreview.contains('#EXTM3U')) return false;
+    if (expectedDurationMs > 30000) {
+      final matches = RegExp(r'#EXTINF:\s*([0-9]+(?:\.[0-9]+)?)').allMatches(probe.bodyPreview);
+      if (matches.isNotEmpty) {
+        var totalSec = 0.0;
+        for (final m in matches) {
+          totalSec += double.tryParse(m.group(1)!) ?? 0.0;
+        }
+        final minExpectedSec = (expectedDurationMs / 1000.0) * 0.25;
+        if (totalSec > 0 && (totalSec < 15.0 || totalSec < minExpectedSec)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  if (expectedDurationMs > 30000) {
+    final total = probe.totalBytes;
+    if (total != null && total > 0 && total < 300 * 1024) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /// Hybrid online provider using YouTube Music InnerTube (WEB_REMIX) + standard
 /// YouTube InnerTube (WEB) video/remix search, multi-tier stream resolution
-/// (VISIONOS HLS -> IOS -> ANDROID -> ANDROID_VR -> TV_EMBEDDED -> Piped -> Invidious)
-/// via the OS native TLS stack with session route caching and paginated playlists.
+/// (ANDROID -> IOS -> ANDROID_VR -> VISIONOS HLS -> TV_EMBEDDED -> Piped -> Invidious)
+/// via the OS native TLS stack with pre-open byte probing, session route caching,
+/// and paginated playlists.
 class InnerTubeMusicSource implements MusicSource {
-  InnerTubeMusicSource({Dio? dio})
-      : _useNativeHttp = dio == null,
+  InnerTubeMusicSource({
+    Dio? dio,
+    this.streamProbe,
+  })  : _useNativeHttp = dio == null,
         _dio = dio ??
             Dio(BaseOptions(
-              connectTimeout: const Duration(seconds: 7),
-              receiveTimeout: const Duration(seconds: 10),
+              connectTimeout: const Duration(seconds: 3),
+              receiveTimeout: const Duration(seconds: 5),
               headers: const {
                 'User-Agent':
                     'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
@@ -31,6 +73,11 @@ class InnerTubeMusicSource implements MusicSource {
 
   final bool _useNativeHttp;
   final Dio _dio;
+  final Future<StreamProbeResult?> Function(
+    String url,
+    Map<String, String> headers, {
+    required bool isHls,
+  })? streamProbe;
   _StreamRoute? _preferredStreamRoute;
   String? _workingPipedInstance;
   String? _workingInvidiousInstance;
@@ -75,8 +122,8 @@ class InnerTubeMusicSource implements MusicSource {
 
   List<_StreamRoute> _orderedStreamRoutes() {
     const defaults = [
-      _StreamRoute.ios,
       _StreamRoute.android,
+      _StreamRoute.ios,
       _StreamRoute.androidVr,
       _StreamRoute.visionOs,
       _StreamRoute.tvEmbedded,
@@ -88,6 +135,55 @@ class InnerTubeMusicSource implements MusicSource {
     return [pinned, ...defaults.where((r) => r != pinned)];
   }
 
+  Future<StreamProbeResult?> _probeResolvedStream(ResolvedStream stream) async {
+    final customProbe = streamProbe;
+    if (customProbe != null) {
+      return customProbe(stream.url, stream.headers, isHls: stream.isHls);
+    }
+    if (_useNativeHttp) {
+      return nativeProbeStream(
+        stream.url,
+        stream.headers,
+        isHls: stream.isHls,
+        timeout: const Duration(seconds: 2),
+      );
+    }
+    try {
+      final resp = await _dio.get<String>(
+        stream.url,
+        options: Options(
+          responseType: ResponseType.plain,
+          sendTimeout: const Duration(seconds: 2),
+          receiveTimeout: const Duration(seconds: 2),
+          validateStatus: (_) => true,
+          headers: {
+            ...stream.headers,
+            if (!stream.isHls) 'Range': 'bytes=0-1',
+          },
+        ),
+      );
+      final statusCode = resp.statusCode ?? 0;
+      final contentRange = resp.headers.value('content-range');
+      final contentLengthStr = resp.headers.value('content-length');
+      final body = resp.data ?? '';
+      return StreamProbeResult(
+        statusCode: statusCode,
+        contentLength: contentLengthStr != null ? int.tryParse(contentLengthStr) : null,
+        totalBytes: parseTotalBytesFromHeaders(
+          statusCode: statusCode,
+          contentRange: contentRange,
+          contentLength: contentLengthStr,
+        ),
+        contentType: resp.headers.value('content-type') ?? '',
+        bodyPreview: stream.isHls
+            ? (body.length > 65536 ? body.substring(0, 65536) : body)
+            : '',
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Sends player/visitor POST JSON using the OS native TLS stack when enabled
   /// (avoiding Dart BoringSSL bot-checks), falling back to Dio otherwise.
   Future<Map<String, dynamic>?> _postPlayerJson(
@@ -96,13 +192,22 @@ class InnerTubeMusicSource implements MusicSource {
     Map<String, String> headers,
   ) async {
     if (_useNativeHttp) {
-      final nativeRes = await nativePostJson(url, body, headers);
+      final nativeRes = await nativePostJson(
+        url,
+        body,
+        headers,
+        timeout: const Duration(seconds: 3),
+      );
       if (nativeRes != null) return nativeRes;
     }
     final resp = await _dio.post<Map<String, dynamic>>(
       url,
       data: body,
-      options: Options(headers: headers, receiveTimeout: const Duration(seconds: 6)),
+      options: Options(
+        headers: headers,
+        sendTimeout: const Duration(seconds: 3),
+        receiveTimeout: const Duration(seconds: 3),
+      ),
     );
     return resp.data;
   }
@@ -392,6 +497,21 @@ class InnerTubeMusicSource implements MusicSource {
       }
 
       if (resolved != null && resolved.url.isNotEmpty) {
+        final probe = await _probeResolvedStream(resolved);
+        if (!isStreamProbeValid(
+          probe: probe,
+          expectedDurationMs: track.durationMs,
+          isHls: resolved.isHls,
+        )) {
+          final reason =
+              'probe_rejected(status=${probe?.statusCode ?? 0}, bytes=${probe?.totalBytes ?? -1})';
+          failures.add('${route.name}: $reason');
+          debugPrint('InnerTube route ${route.name} rejected for $videoId: $reason');
+          if (_preferredStreamRoute == route) {
+            _preferredStreamRoute = null;
+          }
+          continue;
+        }
         _preferredStreamRoute = route;
         return ResolvedStream(
           url: resolved.url,
@@ -437,7 +557,11 @@ class InnerTubeMusicSource implements MusicSource {
       List<String> setCookies = const [];
 
       if (_useNativeHttp) {
-        final nativeResp = await nativeGetText(embedUrl, headers);
+        final nativeResp = await nativeGetText(
+          embedUrl,
+          headers,
+          timeout: const Duration(seconds: 3),
+        );
         if (nativeResp != null && nativeResp.body.isNotEmpty) {
           body = nativeResp.body;
           setCookies = nativeResp.setCookies;
@@ -449,7 +573,8 @@ class InnerTubeMusicSource implements MusicSource {
           embedUrl,
           options: Options(
             responseType: ResponseType.plain,
-            receiveTimeout: const Duration(seconds: 6),
+            sendTimeout: const Duration(seconds: 3),
+            receiveTimeout: const Duration(seconds: 3),
             headers: headers,
           ),
         );
@@ -538,7 +663,11 @@ class InnerTubeMusicSource implements MusicSource {
     try {
       String? body;
       if (_useNativeHttp) {
-        final nativeResp = await nativeGetText(masterUrl, headers);
+        final nativeResp = await nativeGetText(
+          masterUrl,
+          headers,
+          timeout: const Duration(seconds: 3),
+        );
         if (nativeResp != null && nativeResp.body.isNotEmpty) {
           body = nativeResp.body;
         }
@@ -548,7 +677,8 @@ class InnerTubeMusicSource implements MusicSource {
           masterUrl,
           options: Options(
             responseType: ResponseType.plain,
-            receiveTimeout: const Duration(seconds: 6),
+            sendTimeout: const Duration(seconds: 3),
+            receiveTimeout: const Duration(seconds: 3),
             headers: headers,
           ),
         );
@@ -713,6 +843,13 @@ class InnerTubeMusicSource implements MusicSource {
   }
 
   Future<ResolvedStream?> _resolveViaTvEmbedded(String videoId, StreamingQuality quality) async {
+    const tvHeaders = {
+      'Content-Type': 'application/json',
+      'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'Origin': 'https://www.youtube.com',
+      'Referer': 'https://www.youtube.com/',
+    };
     final data = await _postPlayerJson(
       'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
       {
@@ -729,21 +866,39 @@ class InnerTubeMusicSource implements MusicSource {
         },
         'videoId': videoId,
       },
-      const {'Content-Type': 'application/json'},
+      tvHeaders,
     );
     final formats = data?['streamingData']?['adaptiveFormats'];
-    if (formats is List) return pickBestAudioFormat(formats, quality);
+    if (formats is List) {
+      final resolved = pickBestAudioFormat(formats, quality);
+      if (resolved != null) {
+        return ResolvedStream(
+          url: resolved.url,
+          codec: resolved.codec,
+          bitrateKbps: resolved.bitrateKbps,
+          sampleRate: resolved.sampleRate,
+          mimeType: resolved.mimeType,
+          isHls: resolved.isHls,
+          headers: const {
+            'User-Agent':
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            'Origin': 'https://www.youtube.com',
+            'Referer': 'https://www.youtube.com/',
+          },
+        );
+      }
+    }
     return null;
   }
 
   Future<ResolvedStream?> _resolveViaPiped(String videoId, StreamingQuality quality) async {
-    for (final base in _orderedPipedInstances().take(3)) {
+    for (final base in _orderedPipedInstances().take(2)) {
       try {
         final resp = await _dio.get<Map<String, dynamic>>(
           '$base/streams/$videoId',
           options: Options(
-            sendTimeout: const Duration(seconds: 4),
-            receiveTimeout: const Duration(seconds: 4),
+            sendTimeout: const Duration(milliseconds: 2500),
+            receiveTimeout: const Duration(milliseconds: 2500),
           ),
         );
         final streams = resp.data?['audioStreams'];
@@ -762,13 +917,13 @@ class InnerTubeMusicSource implements MusicSource {
   }
 
   Future<ResolvedStream?> _resolveViaInvidious(String videoId, StreamingQuality quality) async {
-    for (final base in _orderedInvidiousInstances().take(3)) {
+    for (final base in _orderedInvidiousInstances().take(2)) {
       try {
         final resp = await _dio.get<Map<String, dynamic>>(
           '$base/api/v1/videos/$videoId',
           options: Options(
-            sendTimeout: const Duration(seconds: 4),
-            receiveTimeout: const Duration(seconds: 4),
+            sendTimeout: const Duration(milliseconds: 2500),
+            receiveTimeout: const Duration(milliseconds: 2500),
           ),
         );
         final formats = resp.data?['adaptiveFormats'];

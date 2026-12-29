@@ -5,11 +5,18 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:path/path.dart' as p;
+import 'package:sona/core/database/app_database.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
 import 'package:sona/features/desktop/desktop_shell.dart';
 import 'package:sona/features/mobile/mobile_shell.dart';
+
+bool isBenchmarkArgs(List<String> args) =>
+    args.contains('--seed-benchmark') || args.contains('--bench-suite');
+
+String benchmarkDatabasePath({Directory? tempDir}) =>
+    p.join((tempDir ?? Directory.systemTemp).path, 'sona_bench.sqlite');
 
 Future<void> main(List<String> args) async {
   final startStopwatch = Stopwatch()..start();
@@ -27,7 +34,13 @@ Future<void> main(List<String> args) async {
     debugPrint('MediaKit init warning: $e');
   }
 
-  final services = await SonaServices.bootstrap();
+  final isBench = isBenchmarkArgs(args);
+  final services = await SonaServices.bootstrap(
+    overrideDb: isBench
+        ? await SonaDatabase.openPersistent(customPath: benchmarkDatabasePath())
+        : null,
+    isBenchmark: isBench,
+  );
 
   // Optional benchmark hook: `sona --seed-benchmark` seeds 500+ tracks and logs timings
   if (args.contains('--seed-benchmark')) {

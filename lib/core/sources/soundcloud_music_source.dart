@@ -13,8 +13,8 @@ class SoundCloudMusicSource implements MusicSource {
   SoundCloudMusicSource({Dio? dio})
       : _dio = dio ??
             Dio(BaseOptions(
-              connectTimeout: const Duration(seconds: 7),
-              receiveTimeout: const Duration(seconds: 10),
+              connectTimeout: const Duration(seconds: 3),
+              receiveTimeout: const Duration(seconds: 4),
               headers: const {
                 'User-Agent':
                     'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',

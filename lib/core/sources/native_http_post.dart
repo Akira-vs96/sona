@@ -18,6 +18,42 @@ class NativeHttpResponse {
   final int statusCode;
 }
 
+/// Result returned by [nativeProbeStream] for fast pre-open stream validation.
+class StreamProbeResult {
+  const StreamProbeResult({
+    required this.statusCode,
+    this.contentLength,
+    this.totalBytes,
+    this.contentType = '',
+    this.bodyPreview = '',
+  });
+
+  final int statusCode;
+  final int? contentLength;
+  final int? totalBytes;
+  final String contentType;
+  final String bodyPreview;
+}
+
+/// Parses the total resource byte size from HTTP `Content-Range` (206) or
+/// `Content-Length` (200) headers.
+int? parseTotalBytesFromHeaders({
+  required int statusCode,
+  String? contentRange,
+  String? contentLength,
+}) {
+  if (contentRange != null && contentRange.isNotEmpty) {
+    final slashMatch = RegExp(r'/(\d+)\s*$').firstMatch(contentRange.trim());
+    if (slashMatch != null) {
+      return int.tryParse(slashMatch.group(1)!);
+    }
+  }
+  if (statusCode == 200 && contentLength != null && contentLength.isNotEmpty) {
+    return int.tryParse(contentLength.trim());
+  }
+  return null;
+}
+
 /// Sends an HTTP POST JSON request using the OS native TLS stack
 /// (`curl`/`curl.exe` on Desktop, `HttpURLConnection` on Android, `URLSession` on iOS).
 ///
@@ -26,19 +62,24 @@ class NativeHttpResponse {
 Future<Map<String, dynamic>?> nativePostJson(
   String url,
   Map<String, dynamic> body,
-  Map<String, String> headers,
-) async {
+  Map<String, String> headers, {
+  Duration timeout = const Duration(seconds: 3),
+}) async {
   try {
     final jsonPayload = jsonEncode(body);
     String? rawResponse;
 
     if (Platform.isLinux || Platform.isWindows || Platform.isMacOS) {
       final exe = Platform.isWindows ? 'curl.exe' : 'curl';
+      final maxSec = timeout.inMilliseconds / 1000.0;
+      final connectSec = maxSec < 2.0 ? maxSec : 2.0;
       final args = <String>[
         '--silent',
         '--show-error',
+        '--connect-timeout',
+        connectSec.toStringAsFixed(1),
         '--max-time',
-        '8',
+        maxSec.toStringAsFixed(1),
         '-X',
         'POST',
         for (final entry in headers.entries) ...['-H', '${entry.key}: ${entry.value}'],
@@ -62,6 +103,7 @@ Future<Map<String, dynamic>?> nativePostJson(
         'url': url,
         'body': jsonPayload,
         'headers': headers,
+        'timeoutMs': timeout.inMilliseconds,
       });
     }
 
@@ -77,19 +119,24 @@ Future<Map<String, dynamic>?> nativePostJson(
 /// response body, status code, and any `Set-Cookie` headers.
 Future<NativeHttpResponse?> nativeGetText(
   String url,
-  Map<String, String> headers,
-) async {
+  Map<String, String> headers, {
+  Duration timeout = const Duration(seconds: 3),
+}) async {
   try {
     if (Platform.isLinux || Platform.isWindows || Platform.isMacOS) {
       final exe = Platform.isWindows ? 'curl.exe' : 'curl';
+      final maxSec = timeout.inMilliseconds / 1000.0;
+      final connectSec = maxSec < 2.0 ? maxSec : 2.0;
       final args = <String>[
         '--silent',
         '--show-error',
         '--location',
         '--compressed',
         '--include',
+        '--connect-timeout',
+        connectSec.toStringAsFixed(1),
         '--max-time',
-        '8',
+        maxSec.toStringAsFixed(1),
         for (final entry in headers.entries) ...['-H', '${entry.key}: ${entry.value}'],
         url,
       ];
@@ -102,6 +149,7 @@ Future<NativeHttpResponse?> nativeGetText(
       final res = await _nativeHttpChannel.invokeMethod<Map<dynamic, dynamic>>('getText', {
         'url': url,
         'headers': headers,
+        'timeoutMs': timeout.inMilliseconds,
       });
       if (res == null) return null;
       final body = res['body']?.toString() ?? '';
@@ -116,6 +164,120 @@ Future<NativeHttpResponse?> nativeGetText(
   } catch (_) {
     return null;
   }
+}
+
+/// Probes a resolved audio stream URL before handing it to `libmpv` so 403/dead/
+/// truncated URLs are rejected in <= 2 seconds instead of stalling playback.
+Future<StreamProbeResult?> nativeProbeStream(
+  String url,
+  Map<String, String> headers, {
+  bool isHls = false,
+  Duration timeout = const Duration(seconds: 2),
+}) async {
+  try {
+    if (Platform.isLinux || Platform.isWindows || Platform.isMacOS) {
+      if (isHls) {
+        final resp = await nativeGetText(url, headers, timeout: timeout);
+        if (resp == null) return null;
+        return StreamProbeResult(
+          statusCode: resp.statusCode,
+          bodyPreview: resp.body.length > 65536 ? resp.body.substring(0, 65536) : resp.body,
+        );
+      }
+      final exe = Platform.isWindows ? 'curl.exe' : 'curl';
+      final maxSec = timeout.inMilliseconds / 1000.0;
+      final args = <String>[
+        '--silent',
+        '--show-error',
+        '--location',
+        '--connect-timeout',
+        maxSec.toStringAsFixed(1),
+        '--max-time',
+        maxSec.toStringAsFixed(1),
+        '-r',
+        '0-1',
+        '-D',
+        '-',
+        '-o',
+        Platform.isWindows ? 'NUL' : '/dev/null',
+        for (final entry in headers.entries) ...['-H', '${entry.key}: ${entry.value}'],
+        url,
+      ];
+      final result = await Process.run(exe, args, stdoutEncoding: utf8, stderrEncoding: utf8);
+      if (result.exitCode != 0) return null;
+      final raw = result.stdout is String ? result.stdout as String : '';
+      if (raw.isEmpty) return null;
+      return _parseCurlProbeHeaders(raw);
+    } else if (Platform.isAndroid || Platform.isIOS) {
+      final res = await _nativeHttpChannel.invokeMethod<Map<dynamic, dynamic>>('probeStream', {
+        'url': url,
+        'headers': headers,
+        'isHls': isHls,
+        'timeoutMs': timeout.inMilliseconds,
+      });
+      if (res == null) return null;
+      final statusCode = (res['statusCode'] as num?)?.toInt() ?? 0;
+      final contentRange = res['contentRange']?.toString();
+      final contentLengthStr = res['contentLength']?.toString();
+      final contentLength = contentLengthStr != null ? int.tryParse(contentLengthStr) : null;
+      final totalBytes = parseTotalBytesFromHeaders(
+        statusCode: statusCode,
+        contentRange: contentRange,
+        contentLength: contentLengthStr,
+      );
+      return StreamProbeResult(
+        statusCode: statusCode,
+        contentLength: contentLength,
+        totalBytes: totalBytes,
+        contentType: res['contentType']?.toString() ?? '',
+        bodyPreview: res['bodyPreview']?.toString() ?? '',
+      );
+    }
+    return null;
+  } catch (_) {
+    return null;
+  }
+}
+
+StreamProbeResult _parseCurlProbeHeaders(String raw) {
+  final blocks = raw.split(RegExp(r'\r?\n\r?\n')).where((b) => b.trim().startsWith('HTTP/')).toList();
+  final lastBlock = blocks.isNotEmpty ? blocks.last : raw;
+  var statusCode = 0;
+  String? contentRange;
+  String? contentLength;
+  var contentType = '';
+
+  final lines = lastBlock.split(RegExp(r'\r?\n'));
+  if (lines.isNotEmpty) {
+    final statusMatch = RegExp(r'^HTTP/\S+\s+(\d{3})').firstMatch(lines.first.trim());
+    if (statusMatch != null) {
+      statusCode = int.tryParse(statusMatch.group(1)!) ?? 0;
+    }
+    for (final line in lines.skip(1)) {
+      final colonIdx = line.indexOf(':');
+      if (colonIdx <= 0) continue;
+      final name = line.substring(0, colonIdx).trim().toLowerCase();
+      final value = line.substring(colonIdx + 1).trim();
+      if (name == 'content-range') {
+        contentRange = value;
+      } else if (name == 'content-length') {
+        contentLength = value;
+      } else if (name == 'content-type') {
+        contentType = value;
+      }
+    }
+  }
+
+  return StreamProbeResult(
+    statusCode: statusCode,
+    contentLength: contentLength != null ? int.tryParse(contentLength) : null,
+    totalBytes: parseTotalBytesFromHeaders(
+      statusCode: statusCode,
+      contentRange: contentRange,
+      contentLength: contentLength,
+    ),
+    contentType: contentType,
+  );
 }
 
 NativeHttpResponse _parseCurlIncludedResponse(String raw) {

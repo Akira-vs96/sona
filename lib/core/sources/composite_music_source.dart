@@ -148,11 +148,14 @@ class CompositeMusicSource implements MusicSource {
 
     if (!excludeRoutes.contains('soundcloud_fallback')) {
       try {
-        final scResults = await soundCloud.search(fallbackQuery, limit: 3);
-        for (final candidate in scResults.tracks) {
+        final scResults = await soundCloud.search(fallbackQuery, limit: 6);
+        final matches = rankFallbackCandidates(track, scResults.tracks);
+        for (final candidate in matches.take(2)) {
           final stream = await soundCloud.resolveStream(candidate, quality);
           if (stream != null && stream.url.isNotEmpty) {
-            debugPrint('CompositeMusicSource: SoundCloud fallback matched "$fallbackQuery"');
+            debugPrint(
+              'CompositeMusicSource: SoundCloud fallback matched "${candidate.artist} - ${candidate.title}"',
+            );
             return ResolvedStream(
               url: stream.url,
               codec: stream.codec,
@@ -172,11 +175,14 @@ class CompositeMusicSource implements MusicSource {
 
     if (audius != null && !excludeRoutes.contains('audius_fallback')) {
       try {
-        final auResults = await audius!.search(fallbackQuery, limit: 3);
-        for (final candidate in auResults.tracks) {
+        final auResults = await audius!.search(fallbackQuery, limit: 6);
+        final matches = rankFallbackCandidates(track, auResults.tracks);
+        for (final candidate in matches.take(2)) {
           final stream = await audius!.resolveStream(candidate, quality);
           if (stream != null && stream.url.isNotEmpty) {
-            debugPrint('CompositeMusicSource: Audius fallback matched "$fallbackQuery"');
+            debugPrint(
+              'CompositeMusicSource: Audius fallback matched "${candidate.artist} - ${candidate.title}"',
+            );
             return ResolvedStream(
               url: stream.url,
               codec: stream.codec,
@@ -203,6 +209,68 @@ class CompositeMusicSource implements MusicSource {
     }
     return innerTube.getAlbumTracks(albumId);
   }
+}
+
+/// Filters and ranks cross-source fallback candidates (SoundCloud/Audius) by
+/// normalized `artist + title` token overlap and duration similarity (±15s).
+/// Rejects 30-second previews when targeting full-length tracks.
+@visibleForTesting
+List<SonaTrack> rankFallbackCandidates(SonaTrack target, List<SonaTrack> candidates) {
+  final targetTitle = normalizeTrackText(target.title);
+  final targetArtist = normalizeTrackText(target.artist);
+  final targetTitleTokens = targetTitle.split(' ').where((w) => w.length > 1).toSet();
+  final targetAllTokens = '$targetArtist $targetTitle'
+      .split(' ')
+      .where((w) => w.length > 1)
+      .toSet();
+  if (targetAllTokens.isEmpty) return const [];
+
+  final scored = <(int, SonaTrack)>[];
+  for (final cand in candidates) {
+    if (target.durationMs > 0 && cand.durationMs > 0) {
+      if (target.durationMs > 45000 && cand.durationMs <= 35000) continue;
+      if ((cand.durationMs - target.durationMs).abs() > 15000) continue;
+    }
+
+    final candTitle = normalizeTrackText(cand.title);
+    final candArtist = normalizeTrackText(cand.artist);
+    final candAllTokens = '$candArtist $candTitle'
+        .split(' ')
+        .where((w) => w.length > 1)
+        .toSet();
+    final candTitleTokens = candTitle.split(' ').where((w) => w.length > 1).toSet();
+
+    final titleOverlap = targetTitleTokens.intersection(candAllTokens).length;
+    final allOverlap = targetAllTokens.intersection(candAllTokens).length;
+    final ratio = allOverlap / targetAllTokens.length;
+    if (titleOverlap == 0 && ratio < 0.4) continue;
+
+    var score = allOverlap * 20;
+    if (targetTitle.isNotEmpty && candTitle == targetTitle) score += 60;
+    if (targetTitleTokens.isNotEmpty &&
+        targetTitleTokens.intersection(candTitleTokens).length == targetTitleTokens.length) {
+      score += 40;
+    }
+    if (targetArtist.isNotEmpty &&
+        (candArtist.contains(targetArtist) || targetArtist.contains(candArtist))) {
+      score += 30;
+    }
+    if (target.durationMs > 0 && cand.durationMs > 0) {
+      final diffSec = (cand.durationMs - target.durationMs).abs() ~/ 1000;
+      score += (15 - diffSec).clamp(0, 15);
+    }
+    scored.add((score, cand));
+  }
+
+  scored.sort((a, b) => b.$1.compareTo(a.$1));
+  return scored.map((e) => e.$2).toList(growable: false);
+}
+
+/// Returns the single best cross-source fallback match or `null`.
+@visibleForTesting
+SonaTrack? selectBestFallbackCandidate(SonaTrack target, List<SonaTrack> candidates) {
+  final ranked = rankFallbackCandidates(target, candidates);
+  return ranked.isEmpty ? null : ranked.first;
 }
 
 /// Normalizes track titles/artists for deduplication and fuzzy matching.

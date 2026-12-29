@@ -67,7 +67,50 @@ class SonaAudioEngine {
   String? _currentStreamRouteName;
   final Set<String> _failedStreamRoutes = {};
   bool _isRetryingStream = false;
-  static const int _maxFallbackRetries = 4;
+  static const int _maxFallbackRetries = 9;
+  static const String kGenericPlaybackErrorMessage =
+      'Не удалось загрузить этот трек. Попробуйте позже или выберите другую версию';
+
+  /// Converts internal/raw playback error strings into a clean user-facing
+  /// message without leaking URLs, HTTP codes, or internal markers.
+  @visibleForTesting
+  static String sanitizePlaybackError(String rawMsg) {
+    final lower = rawMsg.toLowerCase();
+    if (lower.contains('локальный трек с другого устройства') ||
+        lower.contains('аудиодвижок недоступен')) {
+      return rawMsg;
+    }
+    return kGenericPlaybackErrorMessage;
+  }
+
+  /// Splits `User-Agent` and `Referer` out into explicit libmpv properties so
+  /// they match the InnerTube request without duplicate/conflicting headers.
+  Future<Map<String, String>> _applyStreamHeaders(
+    NativePlayer? platform,
+    Map<String, String> headers,
+  ) async {
+    String? userAgent;
+    String? referer;
+    final remaining = <String, String>{};
+    for (final entry in headers.entries) {
+      final lowerKey = entry.key.toLowerCase();
+      if (lowerKey == 'user-agent') {
+        userAgent = entry.value;
+      } else if (lowerKey == 'referer' || lowerKey == 'referrer') {
+        referer = entry.value;
+      } else {
+        remaining[entry.key] = entry.value;
+      }
+    }
+    if (platform != null) {
+      await platform.setProperty(
+        'user-agent',
+        (userAgent != null && userAgent.isNotEmpty) ? userAgent : 'Sona/0.6',
+      );
+      await platform.setProperty('referrer', referer ?? '');
+    }
+    return remaining;
+  }
   List<SonaTrack> _originalQueue = const [];
   final List<VoidCallback> _metadataListeners = [];
 
@@ -432,9 +475,18 @@ class SonaAudioEngine {
         unawaited(platform.setProperty('gapless-audio', 'yes'));
         unawaited(platform.setProperty('replaygain', 'track'));
         unawaited(platform.setProperty('audio-display', 'no'));
+        unawaited(platform.setProperty('network-timeout', '8'));
+        unawaited(platform.setProperty('hls-bitrate', 'max'));
+        if (Platform.isAndroid) {
+          unawaited(platform.setProperty('tls-verify', 'no'));
+        }
         unawaited(platform.setProperty(
           'demuxer-lavf-o',
-          'http_persistent=0,reconnect=1,reconnect_streamed=1,reconnect_delay_max=5',
+          'http_persistent=0,reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=3',
+        ));
+        unawaited(platform.setProperty(
+          'stream-lavf-o',
+          'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=3',
         ));
       }
 
@@ -540,9 +592,15 @@ class SonaAudioEngine {
       _mpvIpc = backend;
       await backend.setProperty('replaygain', replayGainEnabled.value ? 'track' : 'no');
       await backend.setProperty('gapless-audio', gaplessEnabled.value ? 'yes' : 'no');
+      await backend.setProperty('network-timeout', '8');
+      await backend.setProperty('hls-bitrate', 'max');
       await backend.setProperty(
         'demuxer-lavf-o',
-        'http_persistent=0,reconnect=1,reconnect_streamed=1,reconnect_delay_max=5',
+        'http_persistent=0,reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=3',
+      );
+      await backend.setProperty(
+        'stream-lavf-o',
+        'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=3',
       );
       _applyAudioFilters();
       debugPrint('SonaAudioEngine using mpv IPC fallback');
@@ -683,6 +741,7 @@ class SonaAudioEngine {
         _failedStreamRoutes.length < _maxFallbackRetries &&
         !_isRetryingStream) {
       _isRetryingStream = true;
+      isBuffering.value = true;
       final failedRoute = _currentStreamRouteName;
       if (failedRoute != null && failedRoute.isNotEmpty) {
         _failedStreamRoutes.add(failedRoute);
@@ -715,12 +774,18 @@ class SonaAudioEngine {
           final player = _player;
           final mpvIpc = _mpvIpc;
           if (player != null) {
-            await player.open(Media(resolved.url, httpHeaders: resolved.headers), play: true);
+            final platform = player.platform;
+            final extraHeaders = await _applyStreamHeaders(
+              platform is NativePlayer ? platform : null,
+              resolved.headers,
+            );
+            await player.open(Media(resolved.url, httpHeaders: extraHeaders), play: true);
             if (_lastKnownPosition > Duration.zero) {
               await player.seek(_lastKnownPosition);
             }
             _hasOpenedCurrentInPlayer = true;
             isPlaying.value = true;
+            isBuffering.value = false;
             seekRevision.value++;
             _syncProgressTimer();
             _notifyMetadataChanged();
@@ -732,6 +797,7 @@ class SonaAudioEngine {
             }
             _hasOpenedCurrentInPlayer = true;
             isPlaying.value = true;
+            isBuffering.value = false;
             seekRevision.value++;
             _syncProgressTimer();
             _notifyMetadataChanged();
@@ -739,6 +805,7 @@ class SonaAudioEngine {
           } else if (!_enableNativePlayer) {
             _hasOpenedCurrentInPlayer = true;
             isPlaying.value = true;
+            isBuffering.value = false;
             seekRevision.value++;
             _syncProgressTimer();
             _notifyMetadataChanged();
@@ -749,13 +816,18 @@ class SonaAudioEngine {
         debugPrint('Stream fallback retry failed: $e');
       } finally {
         _isRetryingStream = false;
+        if (reqSeq == _playRequestSeq && !isPlaying.value) {
+          isBuffering.value = false;
+        }
       }
     }
 
     isPlaying.value = false;
+    isBuffering.value = false;
     _hasOpenedCurrentInPlayer = false;
     _syncProgressTimer();
-    onPlaybackError?.call('Ошибка воспроизведения: $rawMsg');
+    debugPrint('SonaAudioEngine terminal playback failure: $rawMsg');
+    onPlaybackError?.call(sanitizePlaybackError(rawMsg));
     _notifyMetadataChanged();
   }
 
@@ -878,8 +950,9 @@ class SonaAudioEngine {
 
     if (targetUri == null || targetUri.isEmpty) {
       isPlaying.value = false;
+      isBuffering.value = false;
       debugPrint('SonaAudioEngine: all stream sources failed for "${track.title}" (${track.id})');
-      onPlaybackError?.call('Не удалось загрузить аудиопоток: все источники недоступны');
+      onPlaybackError?.call(kGenericPlaybackErrorMessage);
       _notifyMetadataChanged();
       return;
     }
@@ -893,11 +966,16 @@ class SonaAudioEngine {
     final mpvIpc = _mpvIpc;
     if (player != null) {
       try {
+        final platform = player.platform;
+        final extraHeaders = await _applyStreamHeaders(
+          platform is NativePlayer ? platform : null,
+          streamHeaders,
+        );
         if (crossfadeSeconds.value > 0.2 && isPlaying.value) {
-          final completed = await _crossfadeOpen(player, targetUri, reqSeq, headers: streamHeaders);
+          final completed = await _crossfadeOpen(player, targetUri, reqSeq, headers: extraHeaders);
           if (!completed || reqSeq != _playRequestSeq) return;
         } else {
-          await player.open(Media(targetUri, httpHeaders: streamHeaders), play: true);
+          await player.open(Media(targetUri, httpHeaders: extraHeaders), play: true);
         }
         if (reqSeq != _playRequestSeq) return;
         if (initialPosition > Duration.zero) {

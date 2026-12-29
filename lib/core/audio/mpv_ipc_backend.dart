@@ -202,12 +202,26 @@ class MpvIpcBackend {
     Map<String, String> headers = const {},
     bool play = true,
   }) async {
-    if (headers.isNotEmpty) {
-      final headerList = headers.entries.map((e) => '${e.key}: ${e.value}').toList(growable: false);
-      _sendCommand(['set_property', 'http-header-fields', headerList]);
-    } else {
-      _sendCommand(['set_property', 'http-header-fields', const <String>[]]);
+    String? userAgent;
+    String? referer;
+    final remaining = <String>[];
+    for (final entry in headers.entries) {
+      final lowerKey = entry.key.toLowerCase();
+      if (lowerKey == 'user-agent') {
+        userAgent = entry.value;
+      } else if (lowerKey == 'referer' || lowerKey == 'referrer') {
+        referer = entry.value;
+      } else {
+        remaining.add('${entry.key}: ${entry.value}');
+      }
     }
+    _sendCommand([
+      'set_property',
+      'user-agent',
+      (userAgent != null && userAgent.isNotEmpty) ? userAgent : 'Sona/0.6',
+    ]);
+    _sendCommand(['set_property', 'referrer', referer ?? '']);
+    _sendCommand(['set_property', 'http-header-fields', remaining]);
     _sendCommand(['set_property', 'pause', !play]);
     _paused = !play;
     _sendCommand(['loadfile', uri, 'replace']);
