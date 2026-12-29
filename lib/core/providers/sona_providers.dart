@@ -28,6 +28,7 @@ import 'package:sona/core/sources/lrclib_lyrics_service.dart';
 import 'package:sona/core/sources/music_source.dart';
 import 'package:sona/core/sources/soundcloud_music_source.dart';
 import 'package:sona/core/sync/cloud_music_service.dart';
+import 'package:sona/core/update/app_updater.dart';
 import 'package:sona/core/sync/sync_service.dart';
 import 'package:sona/core/theme/window_theme_bridge.dart';
 import 'package:sona/core/utils/ru_plurals.dart';
@@ -94,6 +95,10 @@ class SonaAppState {
     this.isLoadingLyrics = false,
     this.statusMessage,
     this.toast,
+    this.availableUpdate,
+    this.isCheckingUpdate = false,
+    this.updateError,
+    this.updateBannerDismissed = false,
   });
 
   final bool isInitialized;
@@ -133,6 +138,10 @@ class SonaAppState {
   final bool isLoadingLyrics;
   final String? statusMessage;
   final SonaToast? toast;
+  final AppUpdateInfo? availableUpdate;
+  final bool isCheckingUpdate;
+  final String? updateError;
+  final bool updateBannerDismissed;
 
   ThemeMode get flutterThemeMode => switch (themeMode) {
         SonaThemeMode.dark => ThemeMode.dark,
@@ -204,6 +213,12 @@ class SonaAppState {
     String? statusMessage,
     SonaToast? toast,
     bool clearToast = false,
+    AppUpdateInfo? availableUpdate,
+    bool clearAvailableUpdate = false,
+    bool? isCheckingUpdate,
+    String? updateError,
+    bool clearUpdateError = false,
+    bool? updateBannerDismissed,
   }) {
     return SonaAppState(
       isInitialized: isInitialized ?? this.isInitialized,
@@ -246,6 +261,10 @@ class SonaAppState {
       isLoadingLyrics: isLoadingLyrics ?? this.isLoadingLyrics,
       statusMessage: statusMessage ?? this.statusMessage,
       toast: clearToast ? null : (toast ?? this.toast),
+      availableUpdate: clearAvailableUpdate ? null : (availableUpdate ?? this.availableUpdate),
+      isCheckingUpdate: isCheckingUpdate ?? this.isCheckingUpdate,
+      updateError: clearUpdateError ? null : (updateError ?? this.updateError),
+      updateBannerDismissed: updateBannerDismissed ?? this.updateBannerDismissed,
     );
   }
 }
@@ -261,10 +280,12 @@ class SonaServices {
     required this.downloads,
     required this.sync,
     required this.cloud,
+    AppUpdater? updater,
+    this.enableBackgroundChecks = true,
     this.tray,
     this.mpris,
     this.smtc,
-  });
+  }) : updater = updater ?? AppUpdater();
 
   final SonaDatabase db;
   final MusicSource musicSource;
@@ -275,6 +296,8 @@ class SonaServices {
   final DownloadManager downloads;
   final SyncService sync;
   final CloudMusicService cloud;
+  final AppUpdater updater;
+  final bool enableBackgroundChecks;
   final DesktopTrayService? tray;
   final LinuxMprisService? mpris;
   final WindowsSmtcService? smtc;
@@ -342,6 +365,7 @@ class SonaServices {
       downloads: downloads,
       sync: sync,
       cloud: cloud,
+      enableBackgroundChecks: enableNativePlayer,
       tray: tray,
       mpris: mpris,
       smtc: smtc,
@@ -660,6 +684,50 @@ class SonaController extends StateNotifier<SonaAppState> {
       unawaited(syncNow(silent: true));
       unawaited(refreshCloudQuota());
     }
+    if (!offlineMode && services.enableBackgroundChecks) {
+      Future<void>.delayed(const Duration(seconds: 2), () {
+        if (!state.offlineMode) {
+          unawaited(checkForUpdates(manual: false));
+        }
+      });
+    }
+  }
+
+  Future<void> checkForUpdates({bool manual = false}) async {
+    if (state.isCheckingUpdate) return;
+    state = state.copyWith(isCheckingUpdate: true, clearUpdateError: true);
+    final res = await services.updater.checkForUpdate();
+    if (res.errorMessage != null) {
+      state = state.copyWith(isCheckingUpdate: false, updateError: res.errorMessage);
+      if (manual) {
+        showToast(res.errorMessage!, isError: true);
+      }
+      return;
+    }
+    if (res.hasUpdate && res.info != null) {
+      state = state.copyWith(
+        isCheckingUpdate: false,
+        availableUpdate: res.info,
+        updateBannerDismissed: false,
+        clearUpdateError: true,
+      );
+      if (manual) {
+        showToast('Доступно обновление Sona ${res.info!.tagName}', isSuccess: true);
+      }
+    } else {
+      state = state.copyWith(
+        isCheckingUpdate: false,
+        clearAvailableUpdate: true,
+        clearUpdateError: true,
+      );
+      if (manual) {
+        showToast('Установлена актуальная версия Sona v$kSonaAppVersion', isSuccess: true);
+      }
+    }
+  }
+
+  void dismissUpdateBanner() {
+    state = state.copyWith(updateBannerDismissed: true);
   }
 
   Future<void> refreshLibrary() async {

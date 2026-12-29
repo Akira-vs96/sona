@@ -2,16 +2,20 @@ package dev.sona.sona
 
 import android.Manifest
 import android.content.ContentUris
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.provider.Settings
 import android.util.Size
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import com.ryanheise.audioservice.AudioServiceActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -202,6 +206,76 @@ class MainActivity : AudioServiceActivity() {
                             } catch (e: Exception) {
                                 mainHandler.post { result.error("MEDIA_STORE_ERROR", e.message, null) }
                             }
+                        }
+                    }
+
+                    else -> result.notImplemented()
+                }
+            }
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dev.sona.player/updater")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "getPrimaryAbi" -> {
+                        result.success(Build.SUPPORTED_ABIS.firstOrNull() ?: "")
+                    }
+
+                    "openUrl" -> {
+                        val url = call.argument<String>("url") ?: ""
+                        if (url.isBlank()) {
+                            result.success(false)
+                            return@setMethodCallHandler
+                        }
+                        try {
+                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            startActivity(intent)
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.error("OPEN_URL_FAILED", e.message, null)
+                        }
+                    }
+
+                    "installApk" -> {
+                        val filePath = call.argument<String>("filePath") ?: ""
+                        val apkFile = File(filePath)
+                        if (!apkFile.exists() || apkFile.length() == 0L) {
+                            result.error("APK_MISSING", "Файл APK не найден или пуст", null)
+                            return@setMethodCallHandler
+                        }
+                        if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
+                            try {
+                                val settingsIntent = Intent(
+                                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                    Uri.parse("package:$packageName"),
+                                ).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                startActivity(settingsIntent)
+                            } catch (_: Exception) {
+                            }
+                            result.error(
+                                "INSTALL_PERMISSION_REQUIRED",
+                                "Разрешите установку из неизвестных источников для Sona и нажмите «Установить» снова.",
+                                null,
+                            )
+                            return@setMethodCallHandler
+                        }
+                        try {
+                            val uri = FileProvider.getUriForFile(
+                                this,
+                                "$packageName.fileprovider",
+                                apkFile,
+                            )
+                            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(uri, "application/vnd.android.package-archive")
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            startActivity(installIntent)
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.error("INSTALL_FAILED", e.message ?: "Ошибка запуска установщика APK", null)
                         }
                     }
 

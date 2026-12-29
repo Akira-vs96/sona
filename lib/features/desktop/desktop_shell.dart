@@ -23,6 +23,7 @@ import 'package:sona/shared/widgets/sona_artwork.dart';
 import 'package:sona/shared/widgets/sona_logo.dart';
 import 'package:sona/shared/widgets/sona_toast.dart';
 import 'package:sona/shared/widgets/studio_badges.dart';
+import 'package:sona/shared/widgets/update_banner.dart';
 
 class DesktopShell extends ConsumerStatefulWidget {
   const DesktopShell({super.key});
@@ -521,6 +522,7 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
                                       ],
                                     ),
                                   ),
+                                  const UpdateBanner(margin: EdgeInsets.fromLTRB(20, 12, 20, 0)),
                                   Expanded(child: body),
                                 ],
                               ),

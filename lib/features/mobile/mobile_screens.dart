@@ -8,12 +8,14 @@ import 'package:sona/core/platform/android_media_store.dart';
 import 'package:sona/core/platform/android_permissions.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
+import 'package:sona/core/update/app_updater.dart';
 import 'package:sona/core/utils/ru_plurals.dart';
 import 'package:sona/shared/widgets/eq_panel.dart';
 import 'package:sona/shared/widgets/playlist_import_dialog.dart';
 import 'package:sona/shared/widgets/sona_artwork.dart';
 import 'package:sona/shared/widgets/studio_badges.dart';
 import 'package:sona/shared/widgets/track_context_menu.dart';
+import 'package:sona/shared/widgets/update_banner.dart';
 
 class MobileHomeScreen extends ConsumerWidget {
   const MobileHomeScreen({super.key});
@@ -59,6 +61,7 @@ class MobileHomeScreen extends ConsumerWidget {
           ],
         ),
         const SizedBox(height: 18),
+        const UpdateBanner(margin: EdgeInsets.only(bottom: 12)),
         if (remoteOffer != null) ...[
           StudioCard(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
@@ -1693,6 +1696,62 @@ class _MobileSettingsScreenState extends ConsumerState<MobileSettingsScreen> {
                         ),
                       ),
                     ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        StudioCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.system_update_outlined, size: 18, color: p.accent),
+                  const SizedBox(width: 8),
+                  const Text('Обновления', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+                  const Spacer(),
+                  Text('v$kSonaAppVersion', style: TextStyle(fontSize: 12, color: p.textSecondary)),
+                ],
+              ),
+              if (state.updateError != null) ...[
+                const SizedBox(height: 8),
+                Text(state.updateError!, style: TextStyle(fontSize: 12, color: p.danger)),
+              ],
+              if (state.availableUpdate != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  'Доступна Sona ${state.availableUpdate!.tagName}',
+                  style: TextStyle(fontSize: 12, color: p.statusGreen, fontWeight: FontWeight.w500),
+                ),
+              ],
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  FilledButton.icon(
+                    style: FilledButton.styleFrom(backgroundColor: p.accent),
+                    onPressed: state.isCheckingUpdate
+                        ? null
+                        : () => controller.checkForUpdates(manual: true),
+                    icon: const Icon(Icons.refresh, size: 16),
+                    label: Text(state.isCheckingUpdate ? 'Проверка…' : 'Проверить обновления'),
+                  ),
+                  if (state.availableUpdate != null)
+                    OutlinedButton.icon(
+                      onPressed: () => showUpdateDialog(context, ref, state.availableUpdate!),
+                      icon: const Icon(Icons.download_outlined, size: 16),
+                      label: Text('Обновить ${state.availableUpdate!.tagName}'),
+                    ),
+                  OutlinedButton.icon(
+                    onPressed: () => ref.read(sonaServicesProvider).updater.openUrlInBrowser(
+                          state.availableUpdate?.releaseUrl ?? kSonaLatestReleaseUrl,
+                        ),
+                    icon: const Icon(Icons.open_in_new, size: 16),
+                    label: const Text('В браузере'),
+                  ),
                 ],
               ),
             ],
