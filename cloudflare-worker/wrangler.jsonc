@@ -14,5 +14,11 @@
       "database_name": "sona-sync-db",
       "database_id": "8c6afd88-fbb6-4df6-8c1d-d1138e61a707"
     }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "MUSIC_BUCKET",
+      "bucket_name": "sona-music-blobs"
+    }
   ]
 }

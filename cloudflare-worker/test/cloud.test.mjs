@@ -1,0 +1,499 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import worker from "../src/index.js";
+
+const SECRET = "test-secret-key-for-sona-v05";
+const QUOTA_LIMIT = 9663676416; // 9.0 GiB
+const MAX_FILE = 104857600; // 100 MiB
+
+function sha256Hex(buf) {
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+function encodeMeta(obj) {
+  return Buffer.from(JSON.stringify(obj), "utf8").toString("base64");
+}
+
+function createMockEnv() {
+  const users = new Map();
+  const devices = new Map();
+  const cloudTracks = new Map(); // key: `${userId}::${trackId}`
+  const r2 = new Map(); // key: r2Key -> { bytes: Uint8Array, httpMetadata, customMetadata, httpEtag }
+  let putCalls = 0;
+  let deleteCalls = 0;
+
+  const db = {
+    async batch(stmts) {
+      const results = [];
+      for (const s of stmts) results.push(await s.run());
+      return results;
+    },
+    prepare(sql) {
+      const norm = sql.replace(/\s+/g, " ").trim();
+      const mk = (args = []) => ({
+        bind(...nextArgs) {
+          return mk(nextArgs);
+        },
+        async first() {
+          if (norm.startsWith("SELECT user_id FROM devices WHERE id = ?")) {
+            const d = devices.get(args[0]);
+            return d ? { user_id: d.user_id } : null;
+          }
+          if (norm.startsWith("SELECT last_seen_at FROM devices WHERE id = ? AND user_id = ?")) {
+            const d = devices.get(args[0]);
+            return d && d.user_id === args[1] ? { last_seen_at: d.last_seen_at } : null;
+          }
+          if (norm.startsWith("SELECT id, email, display_name, password_hash, created_at FROM users WHERE email = ?")) {
+            for (const u of users.values()) {
+              if (u.email === args[0]) return u;
+            }
+            return null;
+          }
+          if (norm.startsWith("SELECT email FROM users WHERE id = ?")) {
+            const u = users.get(args[0]);
+            return u ? { email: u.email } : null;
+          }
+          if (norm.startsWith("SELECT COALESCE(SUM(file_size_bytes), 0) AS used_bytes FROM (SELECT DISTINCT r2_key, file_size_bytes FROM cloud_tracks WHERE user_id = ? AND deleted_at IS NULL)")) {
+            const seen = new Map();
+            for (const row of cloudTracks.values()) {
+              if (row.user_id === args[0] && row.deleted_at === null) seen.set(row.r2_key, row.file_size_bytes);
+            }
+            let sum = 0;
+            for (const v of seen.values()) sum += v;
+            return { used_bytes: sum };
+          }
+          if (norm.startsWith("SELECT COALESCE(SUM(file_size_bytes), 0) AS used_bytes FROM (SELECT DISTINCT r2_key, file_size_bytes FROM cloud_tracks WHERE deleted_at IS NULL)")) {
+            const seen = new Map();
+            for (const row of cloudTracks.values()) {
+              if (row.deleted_at === null) seen.set(row.r2_key, row.file_size_bytes);
+            }
+            let sum = 0;
+            for (const v of seen.values()) sum += v;
+            return { used_bytes: sum };
+          }
+          if (norm.startsWith("SELECT COUNT(*) AS cnt FROM cloud_tracks WHERE user_id = ? AND deleted_at IS NULL")) {
+            let cnt = 0;
+            for (const row of cloudTracks.values()) {
+              if (row.user_id === args[0] && row.deleted_at === null) cnt++;
+            }
+            return { cnt };
+          }
+          if (norm.startsWith("SELECT COUNT(*) AS cnt FROM cloud_tracks WHERE r2_key = ? AND deleted_at IS NULL")) {
+            let cnt = 0;
+            for (const row of cloudTracks.values()) {
+              if (row.r2_key === args[0] && row.deleted_at === null) cnt++;
+            }
+            return { cnt };
+          }
+          if (norm.startsWith("SELECT COUNT(*) AS cnt FROM cloud_tracks WHERE artwork_r2_key = ? AND deleted_at IS NULL")) {
+            let cnt = 0;
+            for (const row of cloudTracks.values()) {
+              if (row.artwork_r2_key === args[0] && row.deleted_at === null) cnt++;
+            }
+            return { cnt };
+          }
+          if (norm.startsWith("SELECT r2_key, artwork_r2_key FROM cloud_tracks WHERE user_id = ? AND track_id = ? AND deleted_at IS NULL")) {
+            const row = cloudTracks.get(`${args[0]}::${args[1]}`);
+            return row && row.deleted_at === null ? { r2_key: row.r2_key, artwork_r2_key: row.artwork_r2_key } : null;
+          }
+          if (norm.startsWith("SELECT r2_key, artwork_r2_key FROM cloud_tracks WHERE user_id = ? AND track_id = ?")) {
+            const row = cloudTracks.get(`${args[0]}::${args[1]}`);
+            return row ? { r2_key: row.r2_key, artwork_r2_key: row.artwork_r2_key } : null;
+          }
+          if (norm.startsWith("SELECT r2_key, file_size_bytes, mime_type, artwork_r2_key FROM cloud_tracks WHERE user_id = ? AND sha256 = ? AND deleted_at IS NULL LIMIT 1")) {
+            for (const row of cloudTracks.values()) {
+              if (row.user_id === args[0] && row.sha256 === args[1] && row.deleted_at === null) {
+                return {
+                  r2_key: row.r2_key,
+                  file_size_bytes: row.file_size_bytes,
+                  mime_type: row.mime_type,
+                  artwork_r2_key: row.artwork_r2_key,
+                };
+              }
+            }
+            return null;
+          }
+          if (norm.startsWith("SELECT sha256 FROM cloud_tracks WHERE user_id = ? AND track_id = ? AND deleted_at IS NULL")) {
+            const row = cloudTracks.get(`${args[0]}::${args[1]}`);
+            return row && row.deleted_at === null ? { sha256: row.sha256 } : null;
+          }
+          if (norm.startsWith("SELECT r2_key, file_size_bytes, mime_type FROM cloud_tracks WHERE user_id = ? AND track_id = ? AND deleted_at IS NULL")) {
+            const row = cloudTracks.get(`${args[0]}::${args[1]}`);
+            return row && row.deleted_at === null
+              ? { r2_key: row.r2_key, file_size_bytes: row.file_size_bytes, mime_type: row.mime_type }
+              : null;
+          }
+          if (norm.startsWith("SELECT artwork_r2_key FROM cloud_tracks WHERE user_id = ? AND track_id = ? AND deleted_at IS NULL")) {
+            const row = cloudTracks.get(`${args[0]}::${args[1]}`);
+            return row && row.deleted_at === null ? { artwork_r2_key: row.artwork_r2_key } : null;
+          }
+          return null;
+        },
+        async all() {
+          if (norm.startsWith("SELECT id, platform, device_name, last_seen_at FROM devices WHERE user_id = ?")) {
+            const list = [...devices.values()].filter((d) => d.user_id === args[0]);
+            return { results: list };
+          }
+          if (norm.includes("FROM cloud_tracks WHERE user_id = ? AND updated_at > ?")) {
+            const list = [...cloudTracks.values()].filter((r) => r.user_id === args[0] && r.updated_at > args[1]);
+            return { results: list };
+          }
+          return { results: [] };
+        },
+        async run() {
+          if (norm.startsWith("INSERT INTO users")) {
+            users.set(args[0], {
+              id: args[0],
+              email: args[1],
+              display_name: args[2],
+              password_hash: args[3],
+              created_at: args[4],
+            });
+            return { success: true };
+          }
+          if (norm.startsWith("INSERT INTO devices")) {
+            devices.set(args[0], {
+              id: args[0],
+              user_id: args[1],
+              platform: args[2],
+              device_name: args[3],
+              last_seen_at: args[4],
+            });
+            return { success: true };
+          }
+          if (norm.startsWith("DELETE FROM devices WHERE id = ? AND user_id = ?")) {
+            const d = devices.get(args[0]);
+            if (d && d.user_id === args[1]) devices.delete(args[0]);
+            return { success: true };
+          }
+          if (norm.startsWith("INSERT INTO cloud_tracks")) {
+            const key = `${args[0]}::${args[1]}`;
+            const prev = cloudTracks.get(key);
+            cloudTracks.set(key, {
+              user_id: args[0],
+              track_id: args[1],
+              sha256: args[2],
+              r2_key: args[3],
+              artwork_r2_key: args[4] ?? prev?.artwork_r2_key ?? null,
+              file_size_bytes: args[5],
+              mime_type: args[6],
+              title: args[7],
+              artist: args[8],
+              album: args[9],
+              duration_ms: args[10],
+              format: args[11],
+              sample_rate: args[12],
+              bit_depth: args[13],
+              bitrate_kbps: args[14],
+              updated_at: args[15],
+              deleted_at: null,
+            });
+            return { success: true };
+          }
+          if (norm.startsWith("UPDATE cloud_tracks SET artwork_r2_key = ?, updated_at = ? WHERE user_id = ? AND track_id = ?")) {
+            const row = cloudTracks.get(`${args[2]}::${args[3]}`);
+            if (row) {
+              row.artwork_r2_key = args[0];
+              row.updated_at = args[1];
+            }
+            return { success: true };
+          }
+          if (norm.startsWith("UPDATE cloud_tracks SET deleted_at = ?, updated_at = ? WHERE user_id = ? AND track_id = ?")) {
+            const row = cloudTracks.get(`${args[2]}::${args[3]}`);
+            if (row) {
+              row.deleted_at = args[0];
+              row.updated_at = args[1];
+            }
+            return { success: true };
+          }
+          return { success: true };
+        },
+      });
+      return mk();
+    },
+  };
+
+  const MUSIC_BUCKET = {
+    async put(key, body, opts = {}) {
+      putCalls++;
+      const buf = body instanceof Uint8Array
+        ? body
+        : new Uint8Array(await new Response(body).arrayBuffer());
+      const actualSha = sha256Hex(buf);
+      if (opts.sha256 && opts.sha256.toLowerCase() !== actualSha) {
+        throw new Error("checksum mismatch");
+      }
+      r2.set(key, {
+        bytes: buf,
+        size: buf.byteLength,
+        httpMetadata: opts.httpMetadata || {},
+        customMetadata: opts.customMetadata || {},
+        httpEtag: `"${actualSha.slice(0, 16)}"`,
+      });
+      return { key, size: buf.byteLength, httpEtag: `"${actualSha.slice(0, 16)}"` };
+    },
+    async head(key) {
+      const obj = r2.get(key);
+      if (!obj) return null;
+      return { size: obj.size, httpMetadata: obj.httpMetadata, httpEtag: obj.httpEtag };
+    },
+    async get(key, opts = {}) {
+      const obj = r2.get(key);
+      if (!obj) return null;
+      let slice = obj.bytes;
+      if (opts.range) {
+        const start = opts.range.offset || 0;
+        const end = opts.range.length != null ? start + opts.range.length : obj.bytes.byteLength;
+        slice = obj.bytes.subarray(start, end);
+      }
+      return {
+        body: new Uint8Array(slice),
+        size: obj.size,
+        httpMetadata: obj.httpMetadata,
+        httpEtag: obj.httpEtag,
+      };
+    },
+    async delete(key) {
+      deleteCalls++;
+      r2.delete(key);
+    },
+  };
+
+  return {
+    env: { DB: db, MUSIC_BUCKET, JWT_SECRET: SECRET },
+    cloudTracks,
+    r2,
+    stats: () => ({ putCalls, deleteCalls, r2Count: r2.size }),
+  };
+}
+
+async function req(env, method, path, { token, headers = {}, body } = {}) {
+  const h = new Headers(headers);
+  if (token) h.set("Authorization", `Bearer ${token}`);
+  const init = { method, headers: h };
+  if (body !== undefined) init.body = body;
+  return worker.fetch(new Request(`https://sona.test${path}`, init), env);
+}
+
+test("GET /health reports 0.5.0 without touching DB or R2", async () => {
+  const resp = await worker.fetch(new Request("https://sona.test/health"), {});
+  assert.equal(resp.status, 200);
+  const data = await resp.json();
+  assert.equal(data.version, "0.5.0");
+  assert.equal(data.status, "ok");
+});
+
+test("full R2 upload, SHA-256 dedup, Range 206/416, HEAD, artwork, delta sync & ref-counted delete", async () => {
+  const mock = createMockEnv();
+
+  // Register user on device A
+  const regRes = await req(mock.env, "POST", "/api/v1/auth/register", {
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      email: "a@sona.dev",
+      password: "password123",
+      platform: "Linux",
+      device_id: "dev-a",
+    }),
+  });
+  assert.equal(regRes.status, 201);
+  const { token, user } = await regRes.json();
+
+  // Prepare 4096-byte deterministic audio buffer
+  const audioBuf = new Uint8Array(4096);
+  for (let i = 0; i < audioBuf.length; i++) audioBuf[i] = i % 251;
+  const hash = sha256Hex(audioBuf);
+
+  // Upload track 1
+  const up1 = await req(mock.env, "PUT", "/api/v1/cloud/tracks/local_1", {
+    token,
+    headers: {
+      "Content-Type": "audio/flac",
+      "Content-Length": String(audioBuf.length),
+      "X-Sona-Sha256": hash,
+      "X-Sona-Meta": encodeMeta({
+        title: "Studio One",
+        artist: "Akira",
+        album: "Master",
+        duration_ms: 215000,
+        format: "FLAC",
+        sample_rate: 48000,
+        bit_depth: 24,
+      }),
+    },
+    body: audioBuf,
+  });
+  assert.equal(up1.status, 200);
+  const up1Json = await up1.json();
+  assert.equal(up1Json.deduplicated, false);
+  assert.equal(up1Json.quota.used_bytes, 4096);
+  assert.equal(up1Json.quota.limit_bytes, QUOTA_LIMIT);
+  assert.equal(up1Json.quota.track_count, 1);
+  assert.equal(mock.stats().putCalls, 1);
+
+  // Upload same content as track 2 -> deduplicated! Zero extra R2 puts, same used_bytes
+  const up2 = await req(mock.env, "PUT", "/api/v1/cloud/tracks/local_2", {
+    token,
+    headers: {
+      "Content-Type": "audio/flac",
+      "Content-Length": String(audioBuf.length),
+      "X-Sona-Sha256": hash,
+      "X-Sona-Meta": encodeMeta({ title: "Studio One Copy", artist: "Akira", format: "FLAC" }),
+    },
+    body: audioBuf,
+  });
+  assert.equal(up2.status, 200);
+  const up2Json = await up2.json();
+  assert.equal(up2Json.deduplicated, true);
+  assert.equal(up2Json.r2_key, up1Json.r2_key);
+  assert.equal(up2Json.quota.used_bytes, 4096);
+  assert.equal(up2Json.quota.track_count, 2);
+  assert.equal(mock.stats().putCalls, 1);
+
+  // Upload artwork for track 1
+  const artBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+  const artPut = await req(mock.env, "PUT", "/api/v1/cloud/artwork/local_1", {
+    token,
+    headers: { "Content-Type": "image/jpeg", "Content-Length": String(artBytes.length) },
+    body: artBytes,
+  });
+  assert.equal(artPut.status, 200);
+
+  const artGet = await req(mock.env, "GET", "/api/v1/cloud/artwork/local_1", { token });
+  assert.equal(artGet.status, 200);
+  assert.deepEqual(new Uint8Array(await artGet.arrayBuffer()), artBytes);
+
+  // HEAD stream
+  const headRes = await req(mock.env, "HEAD", "/api/v1/cloud/tracks/local_1/stream", { token });
+  assert.equal(headRes.status, 200);
+  assert.equal(headRes.headers.get("accept-ranges"), "bytes");
+  assert.equal(headRes.headers.get("content-length"), "4096");
+
+  // Range 206 partial (bytes=100-199)
+  const r206 = await req(mock.env, "GET", "/api/v1/cloud/tracks/local_1/stream", {
+    token,
+    headers: { Range: "bytes=100-199" },
+  });
+  assert.equal(r206.status, 206);
+  assert.equal(r206.headers.get("content-range"), "bytes 100-199/4096");
+  assert.equal(r206.headers.get("content-length"), "100");
+  assert.deepEqual(new Uint8Array(await r206.arrayBuffer()), audioBuf.subarray(100, 200));
+
+  // Range suffix (bytes=-16)
+  const rSuffix = await req(mock.env, "GET", "/api/v1/cloud/tracks/local_1/stream", {
+    token,
+    headers: { Range: "bytes=-16" },
+  });
+  assert.equal(rSuffix.status, 206);
+  assert.equal(rSuffix.headers.get("content-range"), "bytes 4080-4095/4096");
+  assert.deepEqual(new Uint8Array(await rSuffix.arrayBuffer()), audioBuf.subarray(4080, 4096));
+
+  // Range open-ended (bytes=4090-)
+  const rOpen = await req(mock.env, "GET", "/api/v1/cloud/tracks/local_1/stream", {
+    token,
+    headers: { Range: "bytes=4090-" },
+  });
+  assert.equal(rOpen.status, 206);
+  assert.equal(rOpen.headers.get("content-range"), "bytes 4090-4095/4096");
+  assert.equal((await rOpen.arrayBuffer()).byteLength, 6);
+
+  // Range unsatisfiable -> 416
+  const r416 = await req(mock.env, "GET", "/api/v1/cloud/tracks/local_1/stream", {
+    token,
+    headers: { Range: "bytes=5000-6000" },
+  });
+  assert.equal(r416.status, 416);
+  assert.equal(r416.headers.get("content-range"), "bytes */4096");
+
+  // Query token auth works for streaming
+  const qRes = await req(mock.env, "GET", `/api/v1/cloud/tracks/local_1/stream?t=${encodeURIComponent(token)}`);
+  assert.equal(qRes.status, 200);
+  assert.equal((await qRes.arrayBuffer()).byteLength, 4096);
+
+  // Delta sync includes cloud_tracks
+  const delta1 = await req(mock.env, "POST", "/api/v1/sync/delta", {
+    token,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ since: null, device_id: "dev-a" }),
+  });
+  assert.equal(delta1.status, 200);
+  const deltaJson = await delta1.json();
+  assert.equal(deltaJson.cloud_tracks.length, 2);
+
+  // Delete track 1 -> R2 object stays because track 2 still references it
+  const del1 = await req(mock.env, "DELETE", "/api/v1/cloud/tracks/local_1", { token });
+  assert.equal(del1.status, 200);
+  assert.equal(mock.stats().r2Count, 1); // artwork deleted, audio kept!
+
+  const stillThere = await req(mock.env, "GET", "/api/v1/cloud/tracks/local_2/stream", { token });
+  assert.equal(stillThere.status, 200);
+
+  // Delete track 2 -> last ref removed, R2 audio deleted, quota -> 0
+  const del2 = await req(mock.env, "DELETE", "/api/v1/cloud/tracks/local_2", { token });
+  assert.equal(del2.status, 200);
+  const del2Json = await del2.json();
+  assert.equal(del2Json.quota.used_bytes, 0);
+  assert.equal(del2Json.quota.track_count, 0);
+  assert.equal(mock.stats().r2Count, 0);
+
+  // Revoke device -> subsequent cloud request returns 401
+  const revokeRes = await req(mock.env, "DELETE", "/api/v1/devices/dev-a", { token });
+  assert.equal(revokeRes.status, 200);
+  const afterRevoke = await req(mock.env, "GET", "/api/v1/cloud/quota", { token });
+  assert.equal(afterRevoke.status, 401);
+  assert.ok(user.id);
+});
+
+test("enforces 100 MiB file limit (413) and 9.0 GiB quota limit (507)", async () => {
+  const mock = createMockEnv();
+  const regRes = await req(mock.env, "POST", "/api/v1/auth/register", {
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email: "q@sona.dev", password: "password123", device_id: "dev-q" }),
+  });
+  const { token, user } = await regRes.json();
+
+  // Over 100 MiB -> 413
+  const big = await req(mock.env, "PUT", "/api/v1/cloud/tracks/local_big", {
+    token,
+    headers: {
+      "Content-Type": "audio/flac",
+      "Content-Length": String(MAX_FILE + 1),
+      "X-Sona-Sha256": "a".repeat(64),
+    },
+    body: new Uint8Array([1, 2, 3]),
+  });
+  assert.equal(big.status, 413);
+
+  // Seed DB near 9.0 GiB quota (leaving only 10 bytes)
+  mock.cloudTracks.set(`${user.id}::existing`, {
+    user_id: user.id,
+    track_id: "existing",
+    sha256: "b".repeat(64),
+    r2_key: `users/${user.id}/audio/${"b".repeat(64)}.flac`,
+    artwork_r2_key: null,
+    file_size_bytes: QUOTA_LIMIT - 10,
+    mime_type: "audio/flac",
+    title: "Huge",
+    artist: "Artist",
+    album: "Album",
+    duration_ms: 1000,
+    format: "FLAC",
+    updated_at: new Date().toISOString(),
+    deleted_at: null,
+  });
+
+  const overflow = new Uint8Array(64);
+  const res507 = await req(mock.env, "PUT", "/api/v1/cloud/tracks/local_over", {
+    token,
+    headers: {
+      "Content-Type": "audio/flac",
+      "Content-Length": String(overflow.length),
+      "X-Sona-Sha256": sha256Hex(overflow),
+    },
+    body: overflow,
+  });
+  assert.equal(res507.status, 507);
+  const body507 = await res507.json();
+  assert.match(body507.error, /9\.0 ГБ/);
+});

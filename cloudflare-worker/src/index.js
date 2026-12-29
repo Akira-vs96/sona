@@ -5,9 +5,14 @@
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization",
+  "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Device-Id, X-Sona-Sha256, X-Sona-Meta, Range",
+  "Access-Control-Expose-Headers": "Content-Range, Accept-Ranges, Content-Length, ETag",
 };
+
+const CLOUD_QUOTA_LIMIT_BYTES = 9663676416; // 9.0 GiB (1 GiB safety buffer below R2 10 GB Free Tier)
+const CLOUD_MAX_FILE_BYTES = 104857600; // 100 MiB per track
+const CLOUD_MAX_ARTWORK_BYTES = 524288; // 512 KiB per artwork
 
 const AUTH_RATE_LIMIT_MAX = 20;
 const AUTH_RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
@@ -326,6 +331,506 @@ async function handleMe(request, env) {
   return jsonResponse({ user, devices });
 }
 
+async function requireActiveAuth(request, env, { allowQueryToken = false, trackId = null } = {}) {
+  const secret = requireJwtSecret(env);
+  const header = request.headers.get("authorization") || "";
+  let token = header.replace(/^Bearer\s+/i, "").trim();
+  if (!token && allowQueryToken) {
+    const url = new URL(request.url);
+    token = String(url.searchParams.get("t") || "").trim();
+  }
+  if (!token) {
+    return { error: errResponse("Unauthorized", 401) };
+  }
+  const claims = await verifyJwt(token, secret);
+  if (!claims?.sub) {
+    return { error: errResponse("Unauthorized", 401) };
+  }
+  if (claims.tid && trackId !== null && String(claims.tid) !== String(trackId)) {
+    return { error: errResponse("Forbidden", 403) };
+  }
+  const deviceId = claims.did || null;
+  if (deviceId) {
+    const active = await getActiveDevice(env.DB, claims.sub, deviceId);
+    if (!active) {
+      return { error: errResponse("Device revoked", 401) };
+    }
+  }
+  return { userId: claims.sub, deviceId, claims };
+}
+
+function decodeSonaMeta(raw) {
+  if (!raw || typeof raw !== "string") return {};
+  try {
+    const pad = "=".repeat((4 - (raw.length % 4)) % 4);
+    const b64 = (raw.trim() + pad).replace(/-/g, "+").replace(/_/g, "/");
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const parsed = JSON.parse(new TextDecoder().decode(bytes));
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function audioExtFromFormatOrMime(format, mimeType) {
+  const fmt = String(format || "").trim().toLowerCase();
+  const mime = String(mimeType || "").trim().toLowerCase();
+  if (fmt === "flac" || mime.includes("flac")) return "flac";
+  if (fmt === "mp3" || mime.includes("mpeg") || mime.includes("mp3")) return "mp3";
+  if (fmt === "opus" || mime.includes("opus")) return "opus";
+  if (fmt === "ogg" || mime.includes("ogg")) return "ogg";
+  if (fmt === "m4a" || fmt === "aac" || fmt === "alac" || mime.includes("mp4") || mime.includes("aac") || mime.includes("m4a")) return "m4a";
+  if (fmt === "wav" || mime.includes("wav")) return "wav";
+  return "bin";
+}
+
+function parseRangeHeader(rangeHeader, totalSize) {
+  if (!rangeHeader || totalSize <= 0) return null;
+  const m = String(rangeHeader).trim().match(/^bytes=(\d*)-(\d*)$/i);
+  if (!m) return null;
+  const startStr = m[1];
+  const endStr = m[2];
+  if (startStr === "" && endStr === "") return null;
+
+  let start;
+  let end;
+  if (startStr === "") {
+    // Suffix byte-range-spec: bytes=-N
+    const suffix = Number(endStr);
+    if (!Number.isFinite(suffix) || suffix <= 0) return null;
+    start = Math.max(0, totalSize - suffix);
+    end = totalSize - 1;
+  } else {
+    start = Number(startStr);
+    if (!Number.isFinite(start) || start < 0 || start >= totalSize) return null;
+    if (endStr === "") {
+      end = totalSize - 1;
+    } else {
+      end = Number(endStr);
+      if (!Number.isFinite(end) || end < start) return null;
+      end = Math.min(end, totalSize - 1);
+    }
+  }
+  return { start, end };
+}
+
+async function getCloudQuota(db, userId) {
+  const [userBytesRow, bucketBytesRow, countRow] = await Promise.all([
+    db
+      .prepare(
+        `SELECT COALESCE(SUM(file_size_bytes), 0) AS used_bytes
+         FROM (SELECT DISTINCT r2_key, file_size_bytes FROM cloud_tracks WHERE user_id = ? AND deleted_at IS NULL)`,
+      )
+      .bind(userId)
+      .first(),
+    db
+      .prepare(
+        `SELECT COALESCE(SUM(file_size_bytes), 0) AS used_bytes
+         FROM (SELECT DISTINCT r2_key, file_size_bytes FROM cloud_tracks WHERE deleted_at IS NULL)`,
+      )
+      .first(),
+    db
+      .prepare("SELECT COUNT(*) AS cnt FROM cloud_tracks WHERE user_id = ? AND deleted_at IS NULL")
+      .bind(userId)
+      .first(),
+  ]);
+  return {
+    used_bytes: Number(userBytesRow?.used_bytes || 0),
+    bucket_used_bytes: Number(bucketBytesRow?.used_bytes || 0),
+    limit_bytes: CLOUD_QUOTA_LIMIT_BYTES,
+    track_count: Number(countRow?.cnt || 0),
+  };
+}
+
+function publicQuota(q) {
+  return {
+    used_bytes: q.used_bytes,
+    limit_bytes: q.limit_bytes,
+    track_count: q.track_count,
+  };
+}
+
+async function handleCloudQuota(request, env) {
+  const auth = await requireActiveAuth(request, env);
+  if (auth.error) return auth.error;
+  const quota = await getCloudQuota(env.DB, auth.userId);
+  return jsonResponse(publicQuota(quota));
+}
+
+async function handleCloudUploadTrack(request, env, trackId) {
+  const auth = await requireActiveAuth(request, env);
+  if (auth.error) return auth.error;
+  if (!env.MUSIC_BUCKET) return errResponse("Cloud storage bucket is not configured", 500);
+
+  const cleanTrackId = String(trackId || "").trim();
+  if (!cleanTrackId) return errResponse("Missing trackId", 400);
+
+  const sha256 = String(request.headers.get("x-sona-sha256") || "").trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(sha256)) {
+    return errResponse("Invalid or missing X-Sona-Sha256 header (expected 64 hex chars)", 400);
+  }
+
+  const contentLengthRaw = request.headers.get("content-length");
+  const contentLength = contentLengthRaw !== null ? Number(contentLengthRaw) : NaN;
+  if (!Number.isFinite(contentLength) || contentLength <= 0) {
+    return errResponse("Valid Content-Length header is required", 411);
+  }
+  if (contentLength > CLOUD_MAX_FILE_BYTES) {
+    await request.body?.cancel?.().catch(() => {});
+    return errResponse("Файл превышает лимит 100 МБ", 413);
+  }
+
+  const meta = decodeSonaMeta(request.headers.get("x-sona-meta"));
+  const mimeType = String(request.headers.get("content-type") || meta.mime_type || "application/octet-stream")
+    .split(";")[0]
+    .trim() || "application/octet-stream";
+  const format = String(meta.format || "AUDIO").trim().toUpperCase().slice(0, 16) || "AUDIO";
+  const title = String(meta.title || "").trim();
+  const artist = String(meta.artist || "").trim();
+  const album = String(meta.album || "").trim();
+  const durationMs = Math.max(0, Math.round(Number(meta.duration_ms || 0) || 0));
+  const sampleRate = meta.sample_rate != null ? Math.round(Number(meta.sample_rate)) || null : null;
+  const bitDepth = meta.bit_depth != null ? Math.round(Number(meta.bit_depth)) || null : null;
+  const bitrateKbps = meta.bitrate_kbps != null ? Math.round(Number(meta.bitrate_kbps)) || null : null;
+
+  const existingForTrack = await env.DB
+    .prepare("SELECT r2_key, artwork_r2_key FROM cloud_tracks WHERE user_id = ? AND track_id = ?")
+    .bind(auth.userId, cleanTrackId)
+    .first();
+
+  const dup = await env.DB
+    .prepare(
+      "SELECT r2_key, file_size_bytes, mime_type, artwork_r2_key FROM cloud_tracks WHERE user_id = ? AND sha256 = ? AND deleted_at IS NULL LIMIT 1",
+    )
+    .bind(auth.userId, sha256)
+    .first();
+
+  let r2Key;
+  let storedSize;
+  let storedMime;
+  let artworkR2Key = existingForTrack?.artwork_r2_key || dup?.artwork_r2_key || null;
+  let deduplicated = false;
+
+  if (dup) {
+    deduplicated = true;
+    r2Key = dup.r2_key;
+    storedSize = Number(dup.file_size_bytes || contentLength);
+    storedMime = dup.mime_type || mimeType;
+    await request.body?.cancel?.().catch(() => {});
+  } else {
+    const quota = await getCloudQuota(env.DB, auth.userId);
+    if (
+      quota.used_bytes + contentLength > CLOUD_QUOTA_LIMIT_BYTES ||
+      quota.bucket_used_bytes + contentLength > CLOUD_QUOTA_LIMIT_BYTES
+    ) {
+      await request.body?.cancel?.().catch(() => {});
+      return errResponse(
+        "Превышен лимит облачного хранилища (9.0 ГБ). Удалите ненужные треки из облака.",
+        507,
+      );
+    }
+
+    const ext = audioExtFromFormatOrMime(format, mimeType);
+    r2Key = `users/${auth.userId}/audio/${sha256}.${ext}`;
+    storedMime = mimeType;
+
+    let putObj;
+    try {
+      putObj = await env.MUSIC_BUCKET.put(r2Key, request.body, {
+        httpMetadata: { contentType: storedMime },
+        sha256,
+        customMetadata: { userId: auth.userId, trackId: cleanTrackId },
+      });
+    } catch (e) {
+      const msg = String(e || "");
+      if (msg.toLowerCase().includes("checksum") || msg.toLowerCase().includes("sha")) {
+        return errResponse("SHA-256 checksum mismatch", 400);
+      }
+      throw e;
+    }
+
+    storedSize = Number(putObj?.size ?? contentLength);
+    if (storedSize > CLOUD_MAX_FILE_BYTES) {
+      await env.MUSIC_BUCKET.delete(r2Key).catch(() => {});
+      return errResponse("Файл превышает лимит 100 МБ", 413);
+    }
+  }
+
+  const now = new Date().toISOString();
+  await env.DB.prepare(
+    `INSERT INTO cloud_tracks (
+       user_id, track_id, sha256, r2_key, artwork_r2_key, file_size_bytes, mime_type,
+       title, artist, album, duration_ms, format, sample_rate, bit_depth, bitrate_kbps,
+       updated_at, deleted_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+     ON CONFLICT(user_id, track_id) DO UPDATE SET
+       sha256 = excluded.sha256,
+       r2_key = excluded.r2_key,
+       artwork_r2_key = COALESCE(excluded.artwork_r2_key, cloud_tracks.artwork_r2_key),
+       file_size_bytes = excluded.file_size_bytes,
+       mime_type = excluded.mime_type,
+       title = excluded.title,
+       artist = excluded.artist,
+       album = excluded.album,
+       duration_ms = excluded.duration_ms,
+       format = excluded.format,
+       sample_rate = excluded.sample_rate,
+       bit_depth = excluded.bit_depth,
+       bitrate_kbps = excluded.bitrate_kbps,
+       updated_at = excluded.updated_at,
+       deleted_at = NULL`,
+  )
+    .bind(
+      auth.userId,
+      cleanTrackId,
+      sha256,
+      r2Key,
+      artworkR2Key,
+      storedSize,
+      storedMime,
+      title,
+      artist,
+      album,
+      durationMs,
+      format,
+      sampleRate,
+      bitDepth,
+      bitrateKbps,
+      now,
+    )
+    .run();
+
+  if (existingForTrack?.r2_key && existingForTrack.r2_key !== r2Key) {
+    const refRow = await env.DB
+      .prepare("SELECT COUNT(*) AS cnt FROM cloud_tracks WHERE r2_key = ? AND deleted_at IS NULL")
+      .bind(existingForTrack.r2_key)
+      .first();
+    if (Number(refRow?.cnt || 0) === 0) {
+      await env.MUSIC_BUCKET.delete(existingForTrack.r2_key).catch(() => {});
+    }
+  }
+
+  const updatedQuota = await getCloudQuota(env.DB, auth.userId);
+  return jsonResponse({
+    track_id: cleanTrackId,
+    sha256,
+    r2_key: r2Key,
+    file_size_bytes: storedSize,
+    deduplicated,
+    updated_at: now,
+    quota: publicQuota(updatedQuota),
+  });
+}
+
+async function handleCloudUploadArtwork(request, env, trackId) {
+  const auth = await requireActiveAuth(request, env);
+  if (auth.error) return auth.error;
+  if (!env.MUSIC_BUCKET) return errResponse("Cloud storage bucket is not configured", 500);
+
+  const cleanTrackId = String(trackId || "").trim();
+  const row = await env.DB
+    .prepare("SELECT sha256 FROM cloud_tracks WHERE user_id = ? AND track_id = ? AND deleted_at IS NULL")
+    .bind(auth.userId, cleanTrackId)
+    .first();
+  if (!row) return errResponse("Cloud track not found", 404);
+
+  const contentLength = Number(request.headers.get("content-length"));
+  if (!Number.isFinite(contentLength) || contentLength <= 0) {
+    return errResponse("Valid Content-Length header is required", 411);
+  }
+  if (contentLength > CLOUD_MAX_ARTWORK_BYTES) {
+    await request.body?.cancel?.().catch(() => {});
+    return errResponse("Обложка превышает лимит 512 КБ", 413);
+  }
+
+  const quota = await getCloudQuota(env.DB, auth.userId);
+  if (quota.bucket_used_bytes + contentLength > CLOUD_QUOTA_LIMIT_BYTES) {
+    await request.body?.cancel?.().catch(() => {});
+    return errResponse(
+      "Превышен лимит облачного хранилища (9.0 ГБ). Удалите ненужные треки из облака.",
+      507,
+    );
+  }
+
+  const artKey = `users/${auth.userId}/art/${row.sha256}.jpg`;
+  const contentType = String(request.headers.get("content-type") || "image/jpeg").split(";")[0].trim() || "image/jpeg";
+  await env.MUSIC_BUCKET.put(artKey, request.body, {
+    httpMetadata: { contentType },
+    customMetadata: { userId: auth.userId, trackId: cleanTrackId },
+  });
+
+  const now = new Date().toISOString();
+  await env.DB
+    .prepare("UPDATE cloud_tracks SET artwork_r2_key = ?, updated_at = ? WHERE user_id = ? AND track_id = ?")
+    .bind(artKey, now, auth.userId, cleanTrackId)
+    .run();
+
+  return jsonResponse({ track_id: cleanTrackId, artwork_r2_key: artKey, updated_at: now });
+}
+
+async function handleCloudStreamTrack(request, env, trackId) {
+  const cleanTrackId = String(trackId || "").trim();
+  const auth = await requireActiveAuth(request, env, { allowQueryToken: true, trackId: cleanTrackId });
+  if (auth.error) return auth.error;
+  if (!env.MUSIC_BUCKET) return errResponse("Cloud storage bucket is not configured", 500);
+
+  const row = await env.DB
+    .prepare("SELECT r2_key, file_size_bytes, mime_type FROM cloud_tracks WHERE user_id = ? AND track_id = ? AND deleted_at IS NULL")
+    .bind(auth.userId, cleanTrackId)
+    .first();
+  if (!row) return errResponse("Cloud track not found", 404);
+
+  const mimeType = row.mime_type || "application/octet-stream";
+
+  if (request.method === "HEAD") {
+    const head = await env.MUSIC_BUCKET.head(row.r2_key);
+    if (!head) return errResponse("Audio object not found", 404);
+    const totalSize = Number(head.size ?? row.file_size_bytes ?? 0);
+    const headers = {
+      ...CORS_HEADERS,
+      "Accept-Ranges": "bytes",
+      "Content-Length": String(totalSize),
+      "Content-Type": head.httpMetadata?.contentType || mimeType,
+      "Cache-Control": "private, max-age=3600",
+    };
+    if (head.httpEtag) headers["ETag"] = head.httpEtag;
+    return new Response(null, { status: 200, headers });
+  }
+
+  const rangeHeader = request.headers.get("range");
+  if (rangeHeader) {
+    let totalSize = Number(row.file_size_bytes || 0);
+    if (totalSize <= 0) {
+      const head = await env.MUSIC_BUCKET.head(row.r2_key);
+      if (!head) return errResponse("Audio object not found", 404);
+      totalSize = Number(head.size || 0);
+    }
+    const parsed = parseRangeHeader(rangeHeader, totalSize);
+    if (!parsed) {
+      return new Response(null, {
+        status: 416,
+        headers: {
+          ...CORS_HEADERS,
+          "Content-Range": `bytes */${totalSize}`,
+          "Accept-Ranges": "bytes",
+        },
+      });
+    }
+    const length = parsed.end - parsed.start + 1;
+    const obj = await env.MUSIC_BUCKET.get(row.r2_key, {
+      range: { offset: parsed.start, length },
+    });
+    if (!obj) return errResponse("Audio object not found", 404);
+    const headers = {
+      ...CORS_HEADERS,
+      "Accept-Ranges": "bytes",
+      "Content-Range": `bytes ${parsed.start}-${parsed.end}/${totalSize}`,
+      "Content-Length": String(length),
+      "Content-Type": obj.httpMetadata?.contentType || mimeType,
+      "Cache-Control": "private, max-age=3600",
+    };
+    if (obj.httpEtag) headers["ETag"] = obj.httpEtag;
+    return new Response(obj.body, { status: 206, headers });
+  }
+
+  const obj = await env.MUSIC_BUCKET.get(row.r2_key);
+  if (!obj) return errResponse("Audio object not found", 404);
+
+  const ifNoneMatch = request.headers.get("if-none-match");
+  if (ifNoneMatch && obj.httpEtag && ifNoneMatch === obj.httpEtag) {
+    await obj.body?.cancel?.().catch(() => {});
+    return new Response(null, {
+      status: 304,
+      headers: {
+        ...CORS_HEADERS,
+        ETag: obj.httpEtag,
+        "Cache-Control": "private, max-age=3600",
+      },
+    });
+  }
+
+  const totalSize = Number(obj.size ?? row.file_size_bytes ?? 0);
+  const headers = {
+    ...CORS_HEADERS,
+    "Accept-Ranges": "bytes",
+    "Content-Length": String(totalSize),
+    "Content-Type": obj.httpMetadata?.contentType || mimeType,
+    "Cache-Control": "private, max-age=3600",
+  };
+  if (obj.httpEtag) headers["ETag"] = obj.httpEtag;
+  return new Response(obj.body, { status: 200, headers });
+}
+
+async function handleCloudGetArtwork(request, env, trackId) {
+  const cleanTrackId = String(trackId || "").trim();
+  const auth = await requireActiveAuth(request, env, { allowQueryToken: true, trackId: cleanTrackId });
+  if (auth.error) return auth.error;
+  if (!env.MUSIC_BUCKET) return errResponse("Cloud storage bucket is not configured", 500);
+
+  const row = await env.DB
+    .prepare("SELECT artwork_r2_key FROM cloud_tracks WHERE user_id = ? AND track_id = ? AND deleted_at IS NULL")
+    .bind(auth.userId, cleanTrackId)
+    .first();
+  if (!row?.artwork_r2_key) return errResponse("Artwork not found", 404);
+
+  const obj = await env.MUSIC_BUCKET.get(row.artwork_r2_key);
+  if (!obj) return errResponse("Artwork not found", 404);
+
+  const headers = {
+    ...CORS_HEADERS,
+    "Content-Type": obj.httpMetadata?.contentType || "image/jpeg",
+    "Cache-Control": "private, max-age=86400",
+  };
+  if (obj.httpEtag) headers["ETag"] = obj.httpEtag;
+  return new Response(obj.body, { status: 200, headers });
+}
+
+async function handleCloudDeleteTrack(request, env, trackId) {
+  const auth = await requireActiveAuth(request, env);
+  if (auth.error) return auth.error;
+  if (!env.MUSIC_BUCKET) return errResponse("Cloud storage bucket is not configured", 500);
+
+  const cleanTrackId = String(trackId || "").trim();
+  const row = await env.DB
+    .prepare("SELECT r2_key, artwork_r2_key FROM cloud_tracks WHERE user_id = ? AND track_id = ? AND deleted_at IS NULL")
+    .bind(auth.userId, cleanTrackId)
+    .first();
+
+  if (!row) {
+    const quota = await getCloudQuota(env.DB, auth.userId);
+    return jsonResponse({ deleted: false, track_id: cleanTrackId, quota: publicQuota(quota) });
+  }
+
+  const now = new Date().toISOString();
+  await env.DB
+    .prepare("UPDATE cloud_tracks SET deleted_at = ?, updated_at = ? WHERE user_id = ? AND track_id = ?")
+    .bind(now, now, auth.userId, cleanTrackId)
+    .run();
+
+  const refAudio = await env.DB
+    .prepare("SELECT COUNT(*) AS cnt FROM cloud_tracks WHERE r2_key = ? AND deleted_at IS NULL")
+    .bind(row.r2_key)
+    .first();
+  if (Number(refAudio?.cnt || 0) === 0) {
+    await env.MUSIC_BUCKET.delete(row.r2_key).catch(() => {});
+  }
+
+  if (row.artwork_r2_key) {
+    const refArt = await env.DB
+      .prepare("SELECT COUNT(*) AS cnt FROM cloud_tracks WHERE artwork_r2_key = ? AND deleted_at IS NULL")
+      .bind(row.artwork_r2_key)
+      .first();
+    if (Number(refArt?.cnt || 0) === 0) {
+      await env.MUSIC_BUCKET.delete(row.artwork_r2_key).catch(() => {});
+    }
+  }
+
+  const quota = await getCloudQuota(env.DB, auth.userId);
+  return jsonResponse({ deleted: true, track_id: cleanTrackId, quota: publicQuota(quota) });
+}
+
 async function handleDeltaSync(request, env) {
   const auth = await getAuthClaims(request, env);
   if (!auth) return errResponse("Unauthorized", 401);
@@ -503,7 +1008,7 @@ async function handleDeltaSync(request, env) {
     await env.DB.batch(stmts);
   }
 
-  const [favorites, playlists, playlistTracks, playHistory, playbackState, settings, devices] = await Promise.all([
+  const [favorites, playlists, playlistTracks, playHistory, playbackState, settings, cloudTracks, devices] = await Promise.all([
     env.DB.prepare("SELECT track_id, title, artist, album, duration_ms, format, artwork_url, updated_at, deleted_at FROM favorites WHERE user_id = ? AND updated_at > ?")
       .bind(userId, since)
       .all(),
@@ -522,6 +1027,10 @@ async function handleDeltaSync(request, env) {
     env.DB.prepare("SELECT key, value, updated_at FROM user_settings WHERE user_id = ? AND updated_at > ?")
       .bind(userId, since)
       .all(),
+    env.DB.prepare("SELECT track_id, sha256, r2_key, artwork_r2_key, file_size_bytes, mime_type, title, artist, album, duration_ms, format, sample_rate, bit_depth, bitrate_kbps, updated_at, deleted_at FROM cloud_tracks WHERE user_id = ? AND updated_at > ?")
+      .bind(userId, since)
+      .all()
+      .catch(() => ({ results: [] })),
     fetchDevices(env.DB, userId),
   ]);
 
@@ -533,6 +1042,7 @@ async function handleDeltaSync(request, env) {
     play_history: playHistory.results || [],
     playback_state: playbackState || null,
     settings: settings.results || [],
+    cloud_tracks: cloudTracks.results || [],
     devices,
   });
 }
@@ -549,8 +1059,8 @@ export default {
       return jsonResponse({
         status: "ok",
         service: "sona-sync",
-        runtime: "cloudflare-workers-d1",
-        version: "0.4.0",
+        runtime: "cloudflare-workers-d1-r2",
+        version: "0.5.0",
       });
     }
 
@@ -570,6 +1080,25 @@ export default {
       if (request.method === "POST" && path === "/api/v1/auth/refresh") return await handleRefresh(request, env);
       if (request.method === "GET" && path === "/api/v1/auth/me") return await handleMe(request, env);
       if (request.method === "POST" && path === "/api/v1/sync/delta") return await handleDeltaSync(request, env);
+      if (request.method === "GET" && path === "/api/v1/cloud/quota") return await handleCloudQuota(request, env);
+      const streamMatch = path.match(/^\/api\/v1\/cloud\/tracks\/([^/]+)\/stream$/);
+      if ((request.method === "GET" || request.method === "HEAD") && streamMatch) {
+        return await handleCloudStreamTrack(request, env, decodeURIComponent(streamMatch[1]));
+      }
+      const cloudTrackMatch = path.match(/^\/api\/v1\/cloud\/tracks\/([^/]+)$/);
+      if (request.method === "PUT" && cloudTrackMatch) {
+        return await handleCloudUploadTrack(request, env, decodeURIComponent(cloudTrackMatch[1]));
+      }
+      if (request.method === "DELETE" && cloudTrackMatch) {
+        return await handleCloudDeleteTrack(request, env, decodeURIComponent(cloudTrackMatch[1]));
+      }
+      const artMatch = path.match(/^\/api\/v1\/cloud\/artwork\/([^/]+)$/);
+      if (request.method === "PUT" && artMatch) {
+        return await handleCloudUploadArtwork(request, env, decodeURIComponent(artMatch[1]));
+      }
+      if (request.method === "GET" && artMatch) {
+        return await handleCloudGetArtwork(request, env, decodeURIComponent(artMatch[1]));
+      }
       const delMatch = path.match(/^\/api\/v1\/devices\/([^/]+)$/);
       if (request.method === "DELETE" && delMatch) return await handleDeleteDevice(request, env, decodeURIComponent(delMatch[1]));
       return errResponse("Not found", 404);
