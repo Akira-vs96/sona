@@ -448,14 +448,14 @@ class CloudQuotaInfo {
     this.trackCount = 0,
   });
 
-  static const int defaultLimitBytes = 9663676416; // 9.0 GiB
+  static const int defaultLimitBytes = 5500000000; // 5.5 GB decimal (Free Tier account share)
 
   final int usedBytes;
   final int limitBytes;
   final int trackCount;
 
-  double get usedGb => usedBytes / (1024 * 1024 * 1024);
-  double get limitGb => limitBytes / (1024 * 1024 * 1024);
+  double get usedGb => usedBytes / 1000000000;
+  double get limitGb => limitBytes / 1000000000;
   double get ratio => limitBytes <= 0 ? 0.0 : (usedBytes / limitBytes).clamp(0.0, 1.0);
 
   factory CloudQuotaInfo.fromJson(Map<String, dynamic> json) {
