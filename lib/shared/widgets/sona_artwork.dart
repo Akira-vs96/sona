@@ -53,7 +53,11 @@ class SonaArtwork extends StatelessWidget {
       if (cached != null) {
         provider = ResizeImage(FileImage(cached), width: decodePx, height: decodePx);
       } else {
-        provider = ResizeImage(NetworkImage(u), width: decodePx, height: decodePx);
+        provider = ResizeImage(
+          NetworkImage(u, headers: ArtworkCache.headersForUrl(u)),
+          width: decodePx,
+          height: decodePx,
+        );
       }
     }
 

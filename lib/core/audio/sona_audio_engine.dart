@@ -100,6 +100,7 @@ class SonaAudioEngine {
   VoidCallback? onMetadataChanged;
   void Function(String message)? onPlaybackError;
   void Function(SonaTrack track)? onTrackMetadataResolved;
+  Future<ResolvedStream?> Function(SonaTrack track)? onResolveCloudStream;
   Future<void> Function(Map<String, String> batch)? onPersistSettings;
   void Function(Map<String, String> persisted)? onSettingsPersisted;
   DateTime? lastPlaybackInteractionAt;
@@ -615,13 +616,18 @@ class SonaAudioEngine {
       final failedRoute = _currentStreamRouteName;
       final reqSeq = _playRequestSeq;
       try {
-        musicSource.invalidateStreamCache(track, failedRoute: failedRoute);
-        final exclude = <String>{if (failedRoute != null && failedRoute.isNotEmpty) failedRoute};
-        final resolved = await musicSource.resolveStream(
-          track,
-          streamingQuality.value,
-          excludeRoutes: exclude,
-        );
+        final ResolvedStream? resolved;
+        if (track.cloudSynced && onResolveCloudStream != null) {
+          resolved = await onResolveCloudStream!(track);
+        } else {
+          musicSource.invalidateStreamCache(track, failedRoute: failedRoute);
+          final exclude = <String>{if (failedRoute != null && failedRoute.isNotEmpty) failedRoute};
+          resolved = await musicSource.resolveStream(
+            track,
+            streamingQuality.value,
+            excludeRoutes: exclude,
+          );
+        }
         if (reqSeq != _playRequestSeq) return;
         if (resolved != null && resolved.url.isNotEmpty) {
           _currentStreamRouteName = resolved.routeName;
@@ -729,6 +735,24 @@ class SonaAudioEngine {
     SonaTrack effectiveTrack = track;
     if (localUri != null && localUri.isNotEmpty && File(localUri).existsSync()) {
       targetUri = localUri;
+    } else if (track.cloudSynced && onResolveCloudStream != null) {
+      isBuffering.value = true;
+      try {
+        final resolved = await onResolveCloudStream!(track);
+        if (reqSeq != _playRequestSeq) return;
+        targetUri = resolved?.url;
+        if (resolved != null) {
+          streamHeaders = resolved.headers;
+          _currentStreamRouteName = resolved.routeName;
+        }
+      } catch (e) {
+        targetUri = null;
+        debugPrint('Cloud stream resolution error: $e');
+      } finally {
+        if (reqSeq == _playRequestSeq) {
+          isBuffering.value = false;
+        }
+      }
     } else {
       isBuffering.value = true;
       try {

@@ -203,10 +203,10 @@ class MpvIpcBackend {
     bool play = true,
   }) async {
     if (headers.isNotEmpty) {
-      final headerList = headers.entries.map((e) => '${e.key}: ${e.value}').join(',');
+      final headerList = headers.entries.map((e) => '${e.key}: ${e.value}').toList(growable: false);
       _sendCommand(['set_property', 'http-header-fields', headerList]);
     } else {
-      _sendCommand(['set_property', 'http-header-fields', '']);
+      _sendCommand(['set_property', 'http-header-fields', const <String>[]]);
     }
     _sendCommand(['set_property', 'pause', !play]);
     _paused = !play;

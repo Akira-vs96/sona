@@ -185,6 +185,24 @@ class SyncService {
     return null;
   }
 
+  Future<String?> getAuthToken({String? serverUrl}) async {
+    final token = await _readSecret(_kTokenKey);
+    if (token == null || token.isEmpty) return null;
+    if (serverUrl != null && serverUrl.isNotEmpty && _isJwtNearExpiry(token)) {
+      try {
+        final refreshed = await refreshToken(serverUrl);
+        if (refreshed != null && refreshed.isNotEmpty) return refreshed;
+      } catch (_) {}
+    }
+    return token;
+  }
+
+  Future<T> runAuthenticated<T>(
+    String serverUrl,
+    Future<T> Function(String token) action,
+  ) =>
+      _withAuthRefresh(serverUrl, action);
+
   Future<T> _withAuthRefresh<T>(
     String serverUrl,
     Future<T> Function(String token) action,
@@ -455,6 +473,36 @@ class SyncService {
       final value = (s['value'] ?? '').toString();
       final updatedAtMs = _parseIsoMs(s['updated_at']) ?? DateTime.now().millisecondsSinceEpoch;
       await db.applyRemoteSetting(key, value, updatedAtMs);
+    }
+
+    // 7. Apply cloud-synced local audio tracks (R2)
+    final cleanBase = current.serverUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    for (final ct in (data['cloud_tracks'] as List? ?? const []).whereType<Map<String, dynamic>>()) {
+      final trackId = ct['track_id'] as String?;
+      final sha256 = ct['sha256'] as String?;
+      if (trackId == null || trackId.isEmpty) continue;
+      final updatedAtMs = _parseIsoMs(ct['updated_at']) ?? DateTime.now().millisecondsSinceEpoch;
+      final deletedAtMs = _parseIsoMs(ct['deleted_at']);
+      final artKey = ct['artwork_r2_key'] as String?;
+      final cloudArtUrl = (artKey != null && artKey.isNotEmpty)
+          ? '$cleanBase/api/v1/cloud/artwork/${Uri.encodeComponent(trackId)}'
+          : null;
+      await db.applyRemoteCloudTrack(
+        trackId: trackId,
+        sha256: sha256 ?? '',
+        sizeBytes: (ct['file_size_bytes'] as num?)?.toInt() ?? 0,
+        title: (ct['title'] as String?) ?? '',
+        artist: (ct['artist'] as String?) ?? '',
+        album: (ct['album'] as String?) ?? '',
+        durationMs: (ct['duration_ms'] as num?)?.toInt() ?? 0,
+        format: (ct['format'] as String?) ?? 'AUDIO',
+        sampleRate: (ct['sample_rate'] as num?)?.toInt(),
+        bitDepth: (ct['bit_depth'] as num?)?.toInt(),
+        bitrateKbps: (ct['bitrate_kbps'] as num?)?.toInt(),
+        cloudArtworkUrl: cloudArtUrl,
+        updatedAtMs: updatedAtMs,
+        deletedAtMs: deletedAtMs,
+      );
     }
 
     final serverTime = DateTime.tryParse(data['server_time'] as String? ?? '') ?? DateTime.now();
