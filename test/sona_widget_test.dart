@@ -39,7 +39,10 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.text('Sona'), findsOneWidget);
+    expect(find.text('Sona'), findsAtLeastNWidgets(1));
+    expect(find.byTooltip('Свернуть'), findsOneWidget);
+    expect(find.byTooltip('Развернуть'), findsOneWidget);
+    expect(find.byTooltip('Закрыть в трей'), findsOneWidget);
     expect(find.text('Продолжить прослушивание'), findsOneWidget);
     expect(find.text('Недавно добавленные'), findsOneWidget);
     expect(find.text('Оффлайн-режим'), findsOneWidget);
@@ -229,6 +232,37 @@ void main() {
 
     tester.view.physicalSize = const Size(360, 640);
     await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+
+    await services.dispose();
+  });
+
+  testWidgets('custom desktop title bar stays visible on DesktopNowPlayingScreen', (tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final db = await SonaDatabase.openInMemory();
+    final services = await SonaServices.bootstrap(
+      overrideDb: db,
+      enableNativePlayer: false,
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [sonaServicesProvider.overrideWithValue(services)],
+        child: const SonaApp(),
+      ),
+    );
+    final container = ProviderScope.containerOf(tester.element(find.byType(SonaApp)));
+    container.read(sonaControllerProvider.notifier).openNowPlaying();
+    await tester.pumpAndSettle();
+
+    expect(find.text('Sona'), findsOneWidget);
+    expect(find.byTooltip('Свернуть'), findsOneWidget);
+    expect(find.byTooltip('Развернуть'), findsOneWidget);
+    expect(find.byTooltip('Закрыть в трей'), findsOneWidget);
+    expect(find.text('Сейчас играет'), findsOneWidget);
     expect(tester.takeException(), isNull);
 
     await services.dispose();

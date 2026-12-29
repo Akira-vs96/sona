@@ -53,6 +53,20 @@ static void my_application_activate(GApplication* application) {
     g_object_set(gtk_settings, "gtk-application-prefer-dark-theme", TRUE, nullptr);
   }
 
+  GtkCssProvider* css_provider = gtk_css_provider_new();
+  const gchar* dark_css =
+      "window, headerbar, .titlebar {"
+      "  background-color: #141418;"
+      "  background-image: none;"
+      "  color: #F4F4F6;"
+      "  border-color: #25252B;"
+      "}";
+  gtk_css_provider_load_from_data(css_provider, dark_css, -1, nullptr);
+  gtk_style_context_add_provider_for_screen(
+      gdk_screen_get_default(), GTK_STYLE_PROVIDER(css_provider),
+      GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+  g_object_unref(css_provider);
+
   GtkWindow* window =
       GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
   gtk_window_set_default_size(window, 1280, 800);

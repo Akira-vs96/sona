@@ -28,6 +28,18 @@ class DesktopTrayService with WindowListener, TrayListener {
 
     try {
       await windowManager.ensureInitialized();
+      const windowOptions = WindowOptions(
+        titleBarStyle: TitleBarStyle.hidden,
+        windowButtonVisibility: false,
+      );
+      await windowManager.waitUntilReadyToShow(windowOptions, () async {
+        await windowManager.setTitleBarStyle(
+          TitleBarStyle.hidden,
+          windowButtonVisibility: false,
+        );
+        await windowManager.show();
+        await windowManager.focus();
+      });
       await windowManager.setPreventClose(true);
       windowManager.addListener(this);
 

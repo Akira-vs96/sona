@@ -1,3 +1,6 @@
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -12,6 +15,7 @@ import 'package:sona/features/desktop/desktop_now_playing_screen.dart';
 import 'package:sona/features/desktop/desktop_playlist_screen.dart';
 import 'package:sona/features/desktop/desktop_search_screen.dart';
 import 'package:sona/features/desktop/desktop_settings_screen.dart';
+import 'package:sona/shared/widgets/desktop_title_bar.dart';
 import 'package:sona/shared/widgets/eq_panel.dart';
 import 'package:sona/shared/widgets/lifecycle_ticker_gate.dart';
 import 'package:sona/shared/widgets/playlist_import_dialog.dart';
@@ -182,11 +186,16 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
         onKeyEvent: _handleKeyEvent,
         child: Scaffold(
             backgroundColor: p.bg,
-            body: Stack(
+            body: Column(
               children: [
-                state.desktopRoute == DesktopRoute.nowPlaying
-                    ? body
-                    : Column(
+                if (!kIsWeb && (Platform.isLinux || Platform.isWindows))
+                  const DesktopTitleBar(),
+                Expanded(
+                  child: Stack(
+                    children: [
+                      state.desktopRoute == DesktopRoute.nowPlaying
+                          ? body
+                          : Column(
                     children: [
                       Expanded(
                         child: Row(
@@ -530,6 +539,9 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
                     ],
                   ),
                 const SonaToastOverlay(),
+                    ],
+                  ),
+                ),
               ],
             ),
           ),
