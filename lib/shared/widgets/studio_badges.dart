@@ -136,7 +136,7 @@ class CloudQuotaBar extends StatelessWidget {
     final p = context.palette;
     final q = quota;
     final usedGb = (q?.usedGb ?? 0.0).toStringAsFixed(2);
-    final limitGb = (q?.limitGb ?? 9.0).toStringAsFixed(1);
+    final limitGb = (q?.limitGb ?? 5.5).toStringAsFixed(1);
     final countLabel = q != null ? ' • ${formatTrackCountRu(q.trackCount)}' : '';
     final label = q != null
         ? 'Облако (R2): $usedGb / $limitGb ГБ$countLabel'

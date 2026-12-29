@@ -258,7 +258,7 @@ class CloudMusicService {
       if (status == 507) {
         final msg = serverErr.isNotEmpty
             ? serverErr
-            : 'Превышен лимит облачного хранилища (9.0 ГБ). Удалите ненужные треки из облака.';
+            : 'Превышен лимит облачного хранилища (5.5 ГБ). Удалите ненужные треки из облака.';
         _updateUpload(CloudUploadTaskState(
           trackId: track.id,
           title: track.title,

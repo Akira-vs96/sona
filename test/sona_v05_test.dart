@@ -93,7 +93,7 @@ void main() {
         final dio = Dio();
         dio.httpClientAdapter = _MockAdapter((opts, _) async {
           return _json(
-            {'error': 'Превышен лимит облачного хранилища (9.0 ГБ). Удалите ненужные треки из облака.'},
+            {'error': 'Превышен лимит облачного хранилища (5.5 ГБ). Удалите ненужные треки из облака.'},
             status: 507,
           );
         });

@@ -10,13 +10,57 @@ const CORS_HEADERS = {
   "Access-Control-Expose-Headers": "Content-Range, Accept-Ranges, Content-Length, ETag",
 };
 
-const CLOUD_QUOTA_LIMIT_BYTES = 9663676416; // 9.0 GiB (1 GiB safety buffer below R2 10 GB Free Tier)
+const CLOUD_QUOTA_LIMIT_BYTES = 5_500_000_000; // 5.5 GB decimal (shared account ceiling: 5.5 + 2.5 + 0.5 = 8.5 GB < 10 GB R2 Free Tier)
 const CLOUD_MAX_FILE_BYTES = 104857600; // 100 MiB per track
 const CLOUD_MAX_ARTWORK_BYTES = 524288; // 512 KiB per artwork
 
 const AUTH_RATE_LIMIT_MAX = 20;
 const AUTH_RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
+const CLOUD_UPLOAD_RATE_LIMIT_MAX = 30;
+const CLOUD_DELETE_RATE_LIMIT_MAX = 60;
+const CLOUD_STREAM_RATE_LIMIT_MAX = 200;
+const SYNC_RATE_LIMIT_MAX = 60;
+const MAX_DELTA_FAVORITES = 500;
+const MAX_DELTA_PLAYLISTS = 200;
+const MAX_DELTA_PLAYLIST_TRACKS = 500;
+const MAX_DELTA_HISTORY = 500;
+const MAX_DELTA_SETTINGS = 200;
+const MAX_DELTA_TOTAL_STMTS = 1000;
+const MAX_RATE_KEYS = 5_000;
 const memRateLimits = new Map();
+let lastAuthRlPruneMs = 0;
+
+function getClientIp(request) {
+  return (
+    request.headers.get("cf-connecting-ip") ||
+    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+    "unknown"
+  );
+}
+
+function checkMemRateLimit(key, max, windowMs = AUTH_RATE_LIMIT_WINDOW_MS) {
+  const now = Date.now();
+  if (memRateLimits.size >= MAX_RATE_KEYS && !memRateLimits.has(key)) {
+    for (const [k, entry] of memRateLimits) {
+      if (now - entry.windowStart >= windowMs) memRateLimits.delete(k);
+    }
+    if (memRateLimits.size >= MAX_RATE_KEYS) {
+      const oldest = memRateLimits.keys().next().value;
+      if (oldest !== undefined) memRateLimits.delete(oldest);
+    }
+  }
+  const local = memRateLimits.get(key);
+  if (local && now - local.windowStart < windowMs) {
+    if (local.count >= max) {
+      const retrySec = Math.max(1, Math.ceil((windowMs - (now - local.windowStart)) / 1000));
+      return { allowed: false, retryAfter: retrySec };
+    }
+    local.count += 1;
+  } else {
+    memRateLimits.set(key, { count: 1, windowStart: now });
+  }
+  return { allowed: true, retryAfter: 0 };
+}
 
 class ConfigError extends Error {
   constructor(message) {
@@ -33,29 +77,33 @@ function requireJwtSecret(env) {
   return secret;
 }
 
-async function checkAuthRateLimit(request, env) {
-  const ip =
-    request.headers.get("cf-connecting-ip") ||
-    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
-    "unknown";
+async function checkAuthRateLimit(request, env, { persistToD1 = true } = {}) {
+  const ip = getClientIp(request);
   const key = `auth:${ip}`;
   const now = Date.now();
 
   // Fast in-isolate window check
-  const local = memRateLimits.get(key);
-  if (local && now - local.windowStart < AUTH_RATE_LIMIT_WINDOW_MS) {
-    if (local.count >= AUTH_RATE_LIMIT_MAX) {
-      const retrySec = Math.ceil((AUTH_RATE_LIMIT_WINDOW_MS - (now - local.windowStart)) / 1000);
-      return { allowed: false, retryAfter: retrySec };
-    }
-    local.count += 1;
-  } else {
-    memRateLimits.set(key, { count: 1, windowStart: now });
+  const localRes = checkMemRateLimit(key, AUTH_RATE_LIMIT_MAX, AUTH_RATE_LIMIT_WINDOW_MS);
+  if (!localRes.allowed) {
+    return localRes;
+  }
+
+  // Skip D1 writes on read-only endpoints (e.g. GET /api/v1/auth/me)
+  if (!persistToD1) {
+    return { allowed: true, retryAfter: 0 };
   }
 
   // Persistent D1 counter (best-effort if table exists)
   if (env?.DB) {
     try {
+      if (now - lastAuthRlPruneMs >= AUTH_RATE_LIMIT_WINDOW_MS) {
+        lastAuthRlPruneMs = now;
+        const staleBefore = now - AUTH_RATE_LIMIT_WINDOW_MS * 2;
+        await env.DB.prepare("DELETE FROM auth_rate_limits WHERE window_start < ?")
+          .bind(staleBefore)
+          .run()
+          .catch(() => {});
+      }
       const row = await env.DB.prepare("SELECT count, window_start FROM auth_rate_limits WHERE key = ?")
         .bind(key)
         .first();
@@ -417,7 +465,7 @@ function parseRangeHeader(rangeHeader, totalSize) {
 }
 
 async function getCloudQuota(db, userId) {
-  const [userBytesRow, bucketBytesRow, countRow] = await Promise.all([
+  const [userBytesRow, bucketBytesRow, userArtRow, bucketArtRow, countRow] = await Promise.all([
     db
       .prepare(
         `SELECT COALESCE(SUM(file_size_bytes), 0) AS used_bytes
@@ -432,13 +480,28 @@ async function getCloudQuota(db, userId) {
       )
       .first(),
     db
+      .prepare(
+        `SELECT COALESCE(SUM(artwork_size_bytes), 0) AS used_bytes
+         FROM (SELECT DISTINCT artwork_r2_key, artwork_size_bytes FROM cloud_tracks WHERE user_id = ? AND deleted_at IS NULL AND artwork_r2_key IS NOT NULL)`,
+      )
+      .bind(userId)
+      .first()
+      .catch(() => ({ used_bytes: 0 })),
+    db
+      .prepare(
+        `SELECT COALESCE(SUM(artwork_size_bytes), 0) AS used_bytes
+         FROM (SELECT DISTINCT artwork_r2_key, artwork_size_bytes FROM cloud_tracks WHERE deleted_at IS NULL AND artwork_r2_key IS NOT NULL)`,
+      )
+      .first()
+      .catch(() => ({ used_bytes: 0 })),
+    db
       .prepare("SELECT COUNT(*) AS cnt FROM cloud_tracks WHERE user_id = ? AND deleted_at IS NULL")
       .bind(userId)
       .first(),
   ]);
   return {
-    used_bytes: Number(userBytesRow?.used_bytes || 0),
-    bucket_used_bytes: Number(bucketBytesRow?.used_bytes || 0),
+    used_bytes: Number(userBytesRow?.used_bytes || 0) + Number(userArtRow?.used_bytes || 0),
+    bucket_used_bytes: Number(bucketBytesRow?.used_bytes || 0) + Number(bucketArtRow?.used_bytes || 0),
     limit_bytes: CLOUD_QUOTA_LIMIT_BYTES,
     track_count: Number(countRow?.cnt || 0),
   };
@@ -527,7 +590,7 @@ async function handleCloudUploadTrack(request, env, trackId) {
     ) {
       await request.body?.cancel?.().catch(() => {});
       return errResponse(
-        "Превышен лимит облачного хранилища (9.0 ГБ). Удалите ненужные треки из облака.",
+        "Превышен лимит облачного хранилища (5.5 ГБ). Удалите ненужные треки из облака.",
         507,
       );
     }
@@ -646,28 +709,36 @@ async function handleCloudUploadArtwork(request, env, trackId) {
   }
 
   const quota = await getCloudQuota(env.DB, auth.userId);
-  if (quota.bucket_used_bytes + contentLength > CLOUD_QUOTA_LIMIT_BYTES) {
+  if (
+    quota.used_bytes + contentLength > CLOUD_QUOTA_LIMIT_BYTES ||
+    quota.bucket_used_bytes + contentLength > CLOUD_QUOTA_LIMIT_BYTES
+  ) {
     await request.body?.cancel?.().catch(() => {});
     return errResponse(
-      "Превышен лимит облачного хранилища (9.0 ГБ). Удалите ненужные треки из облака.",
+      "Превышен лимит облачного хранилища (5.5 ГБ). Удалите ненужные треки из облака.",
       507,
     );
   }
 
   const artKey = `users/${auth.userId}/art/${row.sha256}.jpg`;
   const contentType = String(request.headers.get("content-type") || "image/jpeg").split(";")[0].trim() || "image/jpeg";
-  await env.MUSIC_BUCKET.put(artKey, request.body, {
+  const putObj = await env.MUSIC_BUCKET.put(artKey, request.body, {
     httpMetadata: { contentType },
     customMetadata: { userId: auth.userId, trackId: cleanTrackId },
   });
+  const storedArtSize = Number(putObj?.size ?? contentLength);
+  if (storedArtSize > CLOUD_MAX_ARTWORK_BYTES) {
+    await env.MUSIC_BUCKET.delete(artKey).catch(() => {});
+    return errResponse("Обложка превышает лимит 512 КБ", 413);
+  }
 
   const now = new Date().toISOString();
   await env.DB
-    .prepare("UPDATE cloud_tracks SET artwork_r2_key = ?, updated_at = ? WHERE user_id = ? AND track_id = ?")
-    .bind(artKey, now, auth.userId, cleanTrackId)
+    .prepare("UPDATE cloud_tracks SET artwork_r2_key = ?, artwork_size_bytes = ?, updated_at = ? WHERE user_id = ? AND track_id = ?")
+    .bind(artKey, storedArtSize, now, auth.userId, cleanTrackId)
     .run();
 
-  return jsonResponse({ track_id: cleanTrackId, artwork_r2_key: artKey, updated_at: now });
+  return jsonResponse({ track_id: cleanTrackId, artwork_r2_key: artKey, artwork_size_bytes: storedArtSize, updated_at: now });
 }
 
 async function handleCloudStreamTrack(request, env, trackId) {
@@ -845,6 +916,23 @@ async function handleDeltaSync(request, env) {
       return errResponse("Device revoked", 401);
     }
   }
+  const favoritesIn = Array.isArray(body.favorites) ? body.favorites : [];
+  const playlistsIn = Array.isArray(body.playlists) ? body.playlists : [];
+  const playlistTracksIn = Array.isArray(body.playlist_tracks) ? body.playlist_tracks : [];
+  const playHistoryIn = Array.isArray(body.play_history) ? body.play_history : [];
+  const settingsIn = Array.isArray(body.settings) ? body.settings : [];
+
+  if (
+    favoritesIn.length > MAX_DELTA_FAVORITES ||
+    playlistsIn.length > MAX_DELTA_PLAYLISTS ||
+    playlistTracksIn.length > MAX_DELTA_PLAYLIST_TRACKS ||
+    playHistoryIn.length > MAX_DELTA_HISTORY ||
+    settingsIn.length > MAX_DELTA_SETTINGS ||
+    favoritesIn.length + playlistsIn.length + playlistTracksIn.length + playHistoryIn.length + settingsIn.length > MAX_DELTA_TOTAL_STMTS
+  ) {
+    return errResponse("Sync payload exceeds batch size limit", 413);
+  }
+
   const since = body.since || "1970-01-01T00:00:00.000Z";
   const now = new Date().toISOString();
   const stmts = [];
@@ -1066,13 +1154,39 @@ export default {
 
     try {
       if (path.startsWith("/api/v1/auth/")) {
-        const rl = await checkAuthRateLimit(request, env);
+        const persistToD1 = request.method !== "GET";
+        const rl = await checkAuthRateLimit(request, env, { persistToD1 });
         if (!rl.allowed) {
           return jsonResponse(
             { error: "Too many authentication requests. Please retry later." },
             429,
             { "Retry-After": String(rl.retryAfter) },
           );
+        }
+      }
+      const clientIp = getClientIp(request);
+      if (request.method === "PUT" && (path.startsWith("/api/v1/cloud/tracks/") || path.startsWith("/api/v1/cloud/artwork/"))) {
+        const rl = checkMemRateLimit(`cloud_put:${clientIp}`, CLOUD_UPLOAD_RATE_LIMIT_MAX);
+        if (!rl.allowed) {
+          return jsonResponse({ error: "Too many cloud uploads. Please retry later." }, 429, { "Retry-After": String(rl.retryAfter) });
+        }
+      }
+      if (request.method === "DELETE" && path.startsWith("/api/v1/cloud/tracks/")) {
+        const rl = checkMemRateLimit(`cloud_del:${clientIp}`, CLOUD_DELETE_RATE_LIMIT_MAX);
+        if (!rl.allowed) {
+          return jsonResponse({ error: "Too many cloud deletions. Please retry later." }, 429, { "Retry-After": String(rl.retryAfter) });
+        }
+      }
+      if ((request.method === "GET" || request.method === "HEAD") && (path.startsWith("/api/v1/cloud/tracks/") || path.startsWith("/api/v1/cloud/artwork/"))) {
+        const rl = checkMemRateLimit(`cloud_get:${clientIp}`, CLOUD_STREAM_RATE_LIMIT_MAX);
+        if (!rl.allowed) {
+          return jsonResponse({ error: "Too many streaming requests. Please retry later." }, 429, { "Retry-After": String(rl.retryAfter) });
+        }
+      }
+      if (request.method === "POST" && path === "/api/v1/sync/delta") {
+        const rl = checkMemRateLimit(`sync:${clientIp}`, SYNC_RATE_LIMIT_MAX);
+        if (!rl.allowed) {
+          return jsonResponse({ error: "Too many sync requests. Please retry later." }, 429, { "Retry-After": String(rl.retryAfter) });
         }
       }
       if (request.method === "POST" && path === "/api/v1/auth/register") return await handleRegister(request, env);

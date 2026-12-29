@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import worker from "../src/index.js";
 
 const SECRET = "test-secret-key-for-sona-v05";
-const QUOTA_LIMIT = 9663676416; // 9.0 GiB
+const QUOTA_LIMIT = 5_500_000_000; // 5.5 GB decimal
 const MAX_FILE = 104857600; // 100 MiB
 
 function sha256Hex(buf) {
@@ -22,6 +22,7 @@ function createMockEnv() {
   const r2 = new Map(); // key: r2Key -> { bytes: Uint8Array, httpMetadata, customMetadata, httpEtag }
   let putCalls = 0;
   let deleteCalls = 0;
+  let authRateLimitWrites = 0;
 
   const db = {
     async batch(stmts) {
@@ -54,6 +55,10 @@ function createMockEnv() {
             const u = users.get(args[0]);
             return u ? { email: u.email } : null;
           }
+          if (norm.startsWith("SELECT id, email, display_name, created_at FROM users WHERE id = ?")) {
+            const u = users.get(args[0]);
+            return u ? { id: u.id, email: u.email, display_name: u.display_name, created_at: u.created_at } : null;
+          }
           if (norm.startsWith("SELECT COALESCE(SUM(file_size_bytes), 0) AS used_bytes FROM (SELECT DISTINCT r2_key, file_size_bytes FROM cloud_tracks WHERE user_id = ? AND deleted_at IS NULL)")) {
             const seen = new Map();
             for (const row of cloudTracks.values()) {
@@ -67,6 +72,24 @@ function createMockEnv() {
             const seen = new Map();
             for (const row of cloudTracks.values()) {
               if (row.deleted_at === null) seen.set(row.r2_key, row.file_size_bytes);
+            }
+            let sum = 0;
+            for (const v of seen.values()) sum += v;
+            return { used_bytes: sum };
+          }
+          if (norm.startsWith("SELECT COALESCE(SUM(artwork_size_bytes), 0) AS used_bytes FROM (SELECT DISTINCT artwork_r2_key, artwork_size_bytes FROM cloud_tracks WHERE user_id = ? AND deleted_at IS NULL AND artwork_r2_key IS NOT NULL)")) {
+            const seen = new Map();
+            for (const row of cloudTracks.values()) {
+              if (row.user_id === args[0] && row.deleted_at === null && row.artwork_r2_key) seen.set(row.artwork_r2_key, row.artwork_size_bytes || 0);
+            }
+            let sum = 0;
+            for (const v of seen.values()) sum += v;
+            return { used_bytes: sum };
+          }
+          if (norm.startsWith("SELECT COALESCE(SUM(artwork_size_bytes), 0) AS used_bytes FROM (SELECT DISTINCT artwork_r2_key, artwork_size_bytes FROM cloud_tracks WHERE deleted_at IS NULL AND artwork_r2_key IS NOT NULL)")) {
+            const seen = new Map();
+            for (const row of cloudTracks.values()) {
+              if (row.deleted_at === null && row.artwork_r2_key) seen.set(row.artwork_r2_key, row.artwork_size_bytes || 0);
             }
             let sum = 0;
             for (const v of seen.values()) sum += v;
@@ -191,12 +214,17 @@ function createMockEnv() {
             });
             return { success: true };
           }
-          if (norm.startsWith("UPDATE cloud_tracks SET artwork_r2_key = ?, updated_at = ? WHERE user_id = ? AND track_id = ?")) {
-            const row = cloudTracks.get(`${args[2]}::${args[3]}`);
+          if (norm.startsWith("UPDATE cloud_tracks SET artwork_r2_key = ?, artwork_size_bytes = ?, updated_at = ? WHERE user_id = ? AND track_id = ?")) {
+            const row = cloudTracks.get(`${args[3]}::${args[4]}`);
             if (row) {
               row.artwork_r2_key = args[0];
-              row.updated_at = args[1];
+              row.artwork_size_bytes = args[1];
+              row.updated_at = args[2];
             }
+            return { success: true };
+          }
+          if (norm.includes("auth_rate_limits") && (norm.startsWith("INSERT") || norm.startsWith("UPDATE") || norm.startsWith("DELETE"))) {
+            authRateLimitWrites++;
             return { success: true };
           }
           if (norm.startsWith("UPDATE cloud_tracks SET deleted_at = ?, updated_at = ? WHERE user_id = ? AND track_id = ?")) {
@@ -264,7 +292,7 @@ function createMockEnv() {
     env: { DB: db, MUSIC_BUCKET, JWT_SECRET: SECRET },
     cloudTracks,
     r2,
-    stats: () => ({ putCalls, deleteCalls, r2Count: r2.size }),
+    stats: () => ({ putCalls, deleteCalls, r2Count: r2.size, authRateLimitWrites }),
   };
 }
 
@@ -445,13 +473,22 @@ test("full R2 upload, SHA-256 dedup, Range 206/416, HEAD, artwork, delta sync & 
   assert.ok(user.id);
 });
 
-test("enforces 100 MiB file limit (413) and 9.0 GiB quota limit (507)", async () => {
+test("enforces 100 MiB file limit (413), 5.5 GB quota including artwork (507), read-only auth/me, and sync batch cap (413)", async () => {
   const mock = createMockEnv();
   const regRes = await req(mock.env, "POST", "/api/v1/auth/register", {
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "CF-Connecting-IP": "10.9.9.1" },
     body: JSON.stringify({ email: "q@sona.dev", password: "password123", device_id: "dev-q" }),
   });
   const { token, user } = await regRes.json();
+
+  // GET /api/v1/auth/me must NOT write to auth_rate_limits in D1
+  const rlWritesBefore = mock.stats().authRateLimitWrites;
+  const meRes = await req(mock.env, "GET", "/api/v1/auth/me", {
+    token,
+    headers: { "CF-Connecting-IP": "10.9.9.1" },
+  });
+  assert.equal(meRes.status, 200);
+  assert.equal(mock.stats().authRateLimitWrites, rlWritesBefore);
 
   // Over 100 MiB -> 413
   const big = await req(mock.env, "PUT", "/api/v1/cloud/tracks/local_big", {
@@ -460,19 +497,31 @@ test("enforces 100 MiB file limit (413) and 9.0 GiB quota limit (507)", async ()
       "Content-Type": "audio/flac",
       "Content-Length": String(MAX_FILE + 1),
       "X-Sona-Sha256": "a".repeat(64),
+      "CF-Connecting-IP": "10.9.9.2",
     },
     body: new Uint8Array([1, 2, 3]),
   });
   assert.equal(big.status, 413);
 
-  // Seed DB near 9.0 GiB quota (leaving only 10 bytes)
+  // Oversized delta sync batch -> 413
+  const hugeBatch = await req(mock.env, "POST", "/api/v1/sync/delta", {
+    token,
+    headers: { "Content-Type": "application/json", "CF-Connecting-IP": "10.9.9.2" },
+    body: JSON.stringify({
+      favorites: Array.from({ length: 501 }, (_, i) => ({ track_id: `t_${i}` })),
+    }),
+  });
+  assert.equal(hugeBatch.status, 413);
+
+  // Seed DB near 5.5 GB quota (leaving only 10 bytes)
   mock.cloudTracks.set(`${user.id}::existing`, {
     user_id: user.id,
     track_id: "existing",
     sha256: "b".repeat(64),
     r2_key: `users/${user.id}/audio/${"b".repeat(64)}.flac`,
-    artwork_r2_key: null,
-    file_size_bytes: QUOTA_LIMIT - 10,
+    artwork_r2_key: `users/${user.id}/art/${"b".repeat(64)}.jpg`,
+    artwork_size_bytes: 100_000,
+    file_size_bytes: QUOTA_LIMIT - 100_010,
     mime_type: "audio/flac",
     title: "Huge",
     artist: "Artist",
@@ -490,10 +539,24 @@ test("enforces 100 MiB file limit (413) and 9.0 GiB quota limit (507)", async ()
       "Content-Type": "audio/flac",
       "Content-Length": String(overflow.length),
       "X-Sona-Sha256": sha256Hex(overflow),
+      "CF-Connecting-IP": "10.9.9.3",
     },
     body: overflow,
   });
   assert.equal(res507.status, 507);
   const body507 = await res507.json();
-  assert.match(body507.error, /9\.0 ГБ/);
+  assert.match(body507.error, /5\.5 ГБ/);
+
+  // Artwork upload exceeding remaining 10 bytes -> 507
+  const artOverflow = new Uint8Array(64);
+  const art507 = await req(mock.env, "PUT", "/api/v1/cloud/artwork/existing", {
+    token,
+    headers: {
+      "Content-Type": "image/jpeg",
+      "Content-Length": String(artOverflow.length),
+      "CF-Connecting-IP": "10.9.9.4",
+    },
+    body: artOverflow,
+  });
+  assert.equal(art507.status, 507);
 });
