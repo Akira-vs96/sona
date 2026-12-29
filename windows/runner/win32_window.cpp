@@ -263,6 +263,13 @@ void Win32Window::SetQuitOnClose(bool quit_on_close) {
   quit_on_close_ = quit_on_close;
 }
 
+void Win32Window::SetThemeMode(const std::string& mode) {
+  theme_mode_ = mode;
+  if (window_handle_) {
+    UpdateTheme(window_handle_);
+  }
+}
+
 bool Win32Window::OnCreate() {
   // No-op; provided for subclasses.
   return true;
@@ -273,16 +280,22 @@ void Win32Window::OnDestroy() {
 }
 
 void Win32Window::UpdateTheme(HWND const window) {
-  DWORD light_mode;
-  DWORD light_mode_size = sizeof(light_mode);
-  LSTATUS result = RegGetValue(HKEY_CURRENT_USER, kGetPreferredBrightnessRegKey,
-                               kGetPreferredBrightnessRegValue,
-                               RRF_RT_REG_DWORD, nullptr, &light_mode,
-                               &light_mode_size);
+  BOOL enable_dark_mode = TRUE;
+  if (theme_mode_ == "light") {
+    enable_dark_mode = FALSE;
+  } else if (theme_mode_ == "system") {
+    DWORD light_mode = 0;
+    DWORD light_mode_size = sizeof(light_mode);
+    LSTATUS result = RegGetValue(HKEY_CURRENT_USER, kGetPreferredBrightnessRegKey,
+                                 kGetPreferredBrightnessRegValue,
+                                 RRF_RT_REG_DWORD, nullptr, &light_mode,
+                                 &light_mode_size);
+    enable_dark_mode = (result == ERROR_SUCCESS) ? (light_mode == 0) : TRUE;
+  }
 
-  if (result == ERROR_SUCCESS) {
-    BOOL enable_dark_mode = light_mode == 0;
-    DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE,
-                          &enable_dark_mode, sizeof(enable_dark_mode));
+  HRESULT hr = DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE,
+                                     &enable_dark_mode, sizeof(enable_dark_mode));
+  if (FAILED(hr)) {
+    DwmSetWindowAttribute(window, 19, &enable_dark_mode, sizeof(enable_dark_mode));
   }
 }

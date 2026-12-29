@@ -62,6 +62,7 @@ class SonaAudioEngine {
   bool _isRestoring = false;
   bool _hasOpenedCurrentInPlayer = false;
   String? _desiredDevice;
+  double _volumeBeforeMute = 0.85;
   List<SonaTrack> _originalQueue = const [];
   final List<VoidCallback> _metadataListeners = [];
 
@@ -841,13 +842,27 @@ class SonaAudioEngine {
     await playTrack(list[prevIdx], queueIndex: prevIdx);
   }
 
-  Future<void> setVolume(double value) async {
+  Future<void> setVolume(double value, {bool persist = true}) async {
     final clamped = value.clamp(0.0, 1.0);
+    if (clamped > 0.01) {
+      _volumeBeforeMute = clamped;
+    }
     volume.value = clamped;
     await _player?.setVolume(clamped * 100.0);
     await _mpvIpc?.setVolume(clamped * 100.0);
-    _schedulePersist({'audio_volume': clamped.toStringAsFixed(3)});
+    if (persist) {
+      _schedulePersist({'audio_volume': clamped.toStringAsFixed(3)});
+    }
     _notifyMetadataChanged();
+  }
+
+  Future<void> toggleMute() async {
+    if (volume.value > 0.01) {
+      _volumeBeforeMute = volume.value;
+      await setVolume(0.0, persist: false);
+    } else {
+      await setVolume(_volumeBeforeMute > 0.01 ? _volumeBeforeMute : 0.85, persist: false);
+    }
   }
 
   void toggleShuffle() {

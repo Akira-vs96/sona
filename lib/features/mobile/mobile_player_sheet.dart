@@ -276,22 +276,77 @@ class _MobileLyricsQueueScreenState extends ConsumerState<MobileLyricsQueueScree
                     progressListenable: audio.progress,
                     onSeek: audio.seek,
                   )
-                : ValueListenableBuilder<List<SonaTrack>>(
-                    valueListenable: audio.queue,
-                    builder: (_, q, _) => ReorderableListView.builder(
-                      itemCount: q.length,
-                      onReorder: audio.reorderQueue,
-                      itemBuilder: (ctx, i) {
-                        final t = q[i];
-                        return ListTile(
-                          key: ValueKey('mq_${t.id}_$i'),
-                          onTap: () => audio.playTrack(t, queueIndex: i),
-                          leading: SonaArtwork(url: t.artworkUrl, size: 36, borderRadius: 4),
-                          title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-                          subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
-                        );
-                      },
-                    ),
+                : Column(
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                        child: Row(
+                          children: [
+                            TextButton.icon(
+                              onPressed: audio.clearQueue,
+                              icon: const Icon(Icons.clear_all, size: 16),
+                              label: const Text('Очистить', style: TextStyle(fontSize: 12)),
+                            ),
+                            const Spacer(),
+                            TextButton.icon(
+                              onPressed: () {
+                                final now = DateTime.now();
+                                final hh = now.hour.toString().padLeft(2, '0');
+                                final mm = now.minute.toString().padLeft(2, '0');
+                                ref
+                                    .read(sonaControllerProvider.notifier)
+                                    .saveQueueAsPlaylist('Очередь $hh:$mm');
+                              },
+                              icon: const Icon(Icons.playlist_add_check, size: 16),
+                              label: const Text('Сохранить', style: TextStyle(fontSize: 12)),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Divider(color: p.border, height: 1),
+                      Expanded(
+                        child: ValueListenableBuilder<SonaTrack?>(
+                          valueListenable: audio.currentTrack,
+                          builder: (_, curTrack, _) => ValueListenableBuilder<List<SonaTrack>>(
+                            valueListenable: audio.queue,
+                            builder: (_, q, _) {
+                              if (q.isEmpty) {
+                                return Center(
+                                  child: Text('Очередь пуста',
+                                      style: TextStyle(fontSize: 12, color: p.textSecondary)),
+                                );
+                              }
+                              return ReorderableListView.builder(
+                                itemCount: q.length,
+                                onReorder: audio.reorderQueue,
+                                itemBuilder: (ctx, i) {
+                                  final t = q[i];
+                                  final isCur = curTrack?.id == t.id;
+                                  return ListTile(
+                                    key: ValueKey('mq_${t.id}_$i'),
+                                    onTap: () => audio.playTrack(t, queueIndex: i),
+                                    leading: SonaArtwork(url: t.artworkUrl, size: 36, borderRadius: 4),
+                                    title: Text(
+                                      t.title,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontWeight: isCur ? FontWeight.w600 : FontWeight.w400,
+                                        color: isCur ? p.accent : p.textPrimary,
+                                      ),
+                                    ),
+                                    subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
+                                    trailing: isCur
+                                        ? Icon(Icons.equalizer, size: 16, color: p.accent)
+                                        : null,
+                                  );
+                                },
+                              );
+                            },
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
           ),
           Container(

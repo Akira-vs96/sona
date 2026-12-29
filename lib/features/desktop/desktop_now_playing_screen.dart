@@ -16,14 +16,13 @@ class DesktopNowPlayingScreen extends ConsumerStatefulWidget {
 }
 
 class _DesktopNowPlayingScreenState extends ConsumerState<DesktopNowPlayingScreen> {
-  bool _queueExpanded = true;
-
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(sonaControllerProvider);
     final controller = ref.read(sonaControllerProvider.notifier);
     final audio = ref.read(sonaServicesProvider).audio;
     final p = context.palette;
+    final queueExpanded = state.nowPlayingQueueExpanded;
 
     return Column(
       children: [
@@ -73,9 +72,41 @@ class _DesktopNowPlayingScreenState extends ConsumerState<DesktopNowPlayingScree
                 ),
               ),
               const SizedBox(width: 8),
+              ValueListenableBuilder(
+                valueListenable: audio.sleepTimer,
+                builder: (_, timer, _) => PopupMenuButton<String>(
+                  tooltip: timer.isActive ? 'Таймер сна: ${timer.label}' : 'Таймер сна',
+                  icon: Icon(
+                    Icons.bedtime_outlined,
+                    size: 18,
+                    color: timer.isActive ? p.accent : p.textSecondary,
+                  ),
+                  onSelected: (v) {
+                    switch (v) {
+                      case 'off':
+                        audio.setSleepTimer(null);
+                      case '15':
+                        audio.setSleepTimer(const Duration(minutes: 15));
+                      case '30':
+                        audio.setSleepTimer(const Duration(minutes: 30));
+                      case '60':
+                        audio.setSleepTimer(const Duration(minutes: 60));
+                      case 'eot':
+                        audio.setSleepTimer(null, endOfTrack: true);
+                    }
+                  },
+                  itemBuilder: (_) => const [
+                    PopupMenuItem(value: 'off', child: Text('Выключить')),
+                    PopupMenuItem(value: '15', child: Text('15 минут')),
+                    PopupMenuItem(value: '30', child: Text('30 минут')),
+                    PopupMenuItem(value: '60', child: Text('60 минут')),
+                    PopupMenuItem(value: 'eot', child: Text('В конце трека')),
+                  ],
+                ),
+              ),
               IconButton(
-                onPressed: () => setState(() => _queueExpanded = !_queueExpanded),
-                icon: Icon(Icons.queue_music, size: 18, color: _queueExpanded ? p.accent : p.textSecondary),
+                onPressed: () => controller.setNowPlayingQueueExpanded(!queueExpanded),
+                icon: Icon(Icons.queue_music, size: 18, color: queueExpanded ? p.accent : p.textSecondary),
                 tooltip: 'Показать / скрыть очередь',
               ),
             ],
@@ -258,7 +289,7 @@ class _DesktopNowPlayingScreenState extends ConsumerState<DesktopNowPlayingScree
                 ),
               ),
               // Right column: Collapsible drag-and-drop queue
-              if (_queueExpanded) ...[
+              if (queueExpanded) ...[
                 VerticalDivider(color: p.border, width: 1),
                 SizedBox(
                   width: 300,

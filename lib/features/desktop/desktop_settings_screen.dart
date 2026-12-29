@@ -342,6 +342,13 @@ class _DesktopSettingsScreenState extends ConsumerState<DesktopSettingsScreen> {
                         children: [
                           Text('Хранилище и интерфейс', style: Theme.of(context).textTheme.titleMedium),
                           const SizedBox(height: 10),
+                          SwitchListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            title: const Text('Автокэш прослушанных', style: TextStyle(fontSize: 13)),
+                            value: state.autoCachePlayed,
+                            onChanged: controller.setAutoCache,
+                          ),
                           Text('Путь к кэшу: ${state.cachePath.isEmpty ? 'Локальная директория' : state.cachePath}',
                               style: TextStyle(fontSize: 11, color: p.textSecondary)),
                           const SizedBox(height: 10),

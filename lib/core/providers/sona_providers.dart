@@ -26,9 +26,10 @@ import 'package:sona/core/sources/lrclib_lyrics_service.dart';
 import 'package:sona/core/sources/music_source.dart';
 import 'package:sona/core/sources/soundcloud_music_source.dart';
 import 'package:sona/core/sync/sync_service.dart';
+import 'package:sona/core/theme/window_theme_bridge.dart';
 import 'package:uuid/uuid.dart';
 
-enum DesktopRoute { home, search, library, offline, folders, settings, nowPlaying, playlist, album }
+enum DesktopRoute { home, search, library, favorites, settings, nowPlaying, playlist, album }
 
 enum MobileTab { home, search, library, settings }
 
@@ -73,6 +74,8 @@ class SonaAppState {
     this.desktopRoute = DesktopRoute.home,
     this.navHistory = const [DesktopRoute.home],
     this.navIndex = 0,
+    this.nowPlayingQueueExpanded = true,
+    this.nowPlayingLyricsFocusSeq = 0,
     this.mobileTab = MobileTab.home,
     this.sync = const SyncState(),
     this.remotePlaybackOffer,
@@ -107,6 +110,8 @@ class SonaAppState {
   final DesktopRoute desktopRoute;
   final List<DesktopRoute> navHistory;
   final int navIndex;
+  final bool nowPlayingQueueExpanded;
+  final int nowPlayingLyricsFocusSeq;
   final MobileTab mobileTab;
   final SyncState sync;
   final RemotePlaybackOffer? remotePlaybackOffer;
@@ -123,6 +128,9 @@ class SonaAppState {
 
   List<SonaTrack> get downloadedTracks =>
       tracks.where((t) => t.isOfflineAvailable).toList(growable: false);
+
+  List<SonaTrack> get favoriteTracks =>
+      tracks.where((t) => t.isFavorite).toList(growable: false);
 
   SonaPlaylist? get selectedPlaylist {
     final id = selectedPlaylistId;
@@ -165,6 +173,8 @@ class SonaAppState {
     DesktopRoute? desktopRoute,
     List<DesktopRoute>? navHistory,
     int? navIndex,
+    bool? nowPlayingQueueExpanded,
+    int? nowPlayingLyricsFocusSeq,
     MobileTab? mobileTab,
     SyncState? sync,
     RemotePlaybackOffer? remotePlaybackOffer,
@@ -201,6 +211,8 @@ class SonaAppState {
       desktopRoute: desktopRoute ?? this.desktopRoute,
       navHistory: navHistory ?? this.navHistory,
       navIndex: navIndex ?? this.navIndex,
+      nowPlayingQueueExpanded: nowPlayingQueueExpanded ?? this.nowPlayingQueueExpanded,
+      nowPlayingLyricsFocusSeq: nowPlayingLyricsFocusSeq ?? this.nowPlayingLyricsFocusSeq,
       mobileTab: mobileTab ?? this.mobileTab,
       sync: sync ?? this.sync,
       remotePlaybackOffer: clearRemotePlaybackOffer
@@ -513,6 +525,7 @@ class SonaController extends StateNotifier<SonaAppState> {
     final limitGb = double.tryParse(settings['cache_limit_gb'] ?? '4.0') ?? 4.0;
     services.tray?.minimizeToTrayOnClose = minToTray;
     services.audio.restoreFromSettings(settings, tracks);
+    unawaited(WindowThemeBridge.applyThemeMode(themeMode));
 
     String cachePath = '';
     try {
@@ -866,8 +879,45 @@ class SonaController extends StateNotifier<SonaAppState> {
 
   Future<void> setThemeMode(SonaThemeMode mode) async {
     await services.db.setSetting('theme_mode', mode.name);
+    unawaited(WindowThemeBridge.applyThemeMode(mode));
     state = state.copyWith(themeMode: mode);
     _scheduleAutoSync();
+  }
+
+  void clearSearch() {
+    state = state.copyWith(
+      searchQuery: '',
+      isSearching: false,
+      searchResults: const SearchResults(),
+    );
+  }
+
+  Future<void> downloadTracks(List<SonaTrack> tracks) async {
+    final toDownload = tracks.where((t) => !t.isOfflineAvailable).toList();
+    if (toDownload.isEmpty) {
+      showToast('Все треки уже доступны оффлайн', isSuccess: true);
+      return;
+    }
+    showToast('Скачивание (${toDownload.length})...');
+    var done = 0;
+    for (final t in toDownload) {
+      await downloadTrack(t, showFeedback: false);
+      done++;
+    }
+    showToast('Скачано: $done', isSuccess: true);
+  }
+
+  void openNowPlaying({bool? expandQueue, bool focusLyrics = false}) {
+    final nextSeq = focusLyrics ? state.nowPlayingLyricsFocusSeq + 1 : state.nowPlayingLyricsFocusSeq;
+    state = state.copyWith(
+      nowPlayingQueueExpanded: expandQueue ?? state.nowPlayingQueueExpanded,
+      nowPlayingLyricsFocusSeq: nextSeq,
+    );
+    navigateDesktop(DesktopRoute.nowPlaying);
+  }
+
+  void setNowPlayingQueueExpanded(bool expanded) {
+    state = state.copyWith(nowPlayingQueueExpanded: expanded);
   }
 
   Future<String?> createPlaylist(String name, {List<SonaTrack> tracks = const []}) async {
@@ -1327,6 +1377,7 @@ class SonaController extends StateNotifier<SonaAppState> {
       final minToTray = (settings['minimize_to_tray'] ?? (state.minimizeToTray ? '1' : '0')) == '1';
       services.tray?.minimizeToTrayOnClose = minToTray;
       services.audio.applySyncedAudioPreferences(settings);
+      unawaited(WindowThemeBridge.applyThemeMode(themeMode));
 
       await refreshLibrary();
       state = state.copyWith(

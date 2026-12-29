@@ -5,6 +5,7 @@ import 'package:path/path.dart' as p;
 import 'package:sona/core/import/playlist_import_service.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
+import 'package:sona/features/mobile/mobile_screens.dart';
 import 'package:sona/shared/widgets/studio_badges.dart';
 
 /// Opens the playlist import modal as a studio Dialog on Desktop or full-screen route on Mobile.
@@ -637,12 +638,22 @@ class _PlaylistImportViewState extends ConsumerState<_PlaylistImportView>
               if (_savedPlaylistId != null)
                 FilledButton(
                   style: FilledButton.styleFrom(backgroundColor: p.accent),
-                  onPressed: () {
-                    controller.openPlaylist(
-                      _savedPlaylistId!,
+                  onPressed: () async {
+                    final targetId = _savedPlaylistId!;
+                    await controller.openPlaylist(
+                      targetId,
                       navigateDesktopRoute: !widget.isFullScreen,
                     );
-                    Navigator.of(context).pop();
+                    if (!context.mounted) return;
+                    if (widget.isFullScreen) {
+                      await Navigator.of(context).pushReplacement(
+                        MaterialPageRoute<void>(
+                          builder: (_) => MobilePlaylistDetailScreen(playlistId: targetId),
+                        ),
+                      );
+                    } else {
+                      Navigator.of(context).pop();
+                    }
                   },
                   child: const Text('Открыть плейлист'),
                 )
