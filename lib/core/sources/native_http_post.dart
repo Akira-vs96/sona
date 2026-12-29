@@ -5,6 +5,162 @@ import 'package:flutter/services.dart';
 
 const _nativeHttpChannel = MethodChannel('dev.sona.player/native_http');
 
+/// Raw binary Range-chunk response returned by [nativeFetchRange].
+class NativeRangeResponse {
+  const NativeRangeResponse({
+    required this.statusCode,
+    required this.bytes,
+    this.totalBytes,
+    this.contentType = '',
+    this.contentRange,
+  });
+
+  final int statusCode;
+  final Uint8List bytes;
+  final int? totalBytes;
+  final String contentType;
+  final String? contentRange;
+}
+
+/// Fetches a bounded byte range (`startByte..endByte` inclusive) using the OS
+/// native TLS stack (`HttpURLConnection` on Android, `URLSession` on iOS,
+/// `curl` on Desktop).
+Future<NativeRangeResponse?> nativeFetchRange(
+  String url,
+  Map<String, String> headers, {
+  required int startByte,
+  required int endByte,
+  Duration timeout = const Duration(seconds: 6),
+}) async {
+  try {
+    if (Platform.isLinux || Platform.isWindows || Platform.isMacOS) {
+      final exe = Platform.isWindows ? 'curl.exe' : 'curl';
+      final maxSec = timeout.inMilliseconds / 1000.0;
+      final connectSec = maxSec < 3.0 ? maxSec : 3.0;
+      final args = <String>[
+        '--silent',
+        '--show-error',
+        '--location',
+        '--connect-timeout',
+        connectSec.toStringAsFixed(1),
+        '--max-time',
+        maxSec.toStringAsFixed(1),
+        '-r',
+        '$startByte-$endByte',
+        '-i',
+        for (final entry in headers.entries) ...['-H', '${entry.key}: ${entry.value}'],
+        url,
+      ];
+      final result = await Process.run(exe, args, stdoutEncoding: null, stderrEncoding: utf8);
+      if (result.exitCode != 0) return null;
+      final raw = result.stdout;
+      if (raw is! List<int> || raw.isEmpty) return null;
+      return _parseCurlBinaryRangeResponse(Uint8List.fromList(raw));
+    } else if (Platform.isAndroid || Platform.isIOS) {
+      final res = await _nativeHttpChannel.invokeMethod<Map<dynamic, dynamic>>('fetchRange', {
+        'url': url,
+        'headers': headers,
+        'startByte': startByte,
+        'endByte': endByte,
+        'timeoutMs': timeout.inMilliseconds,
+      });
+      if (res == null) return null;
+      final statusCode = (res['statusCode'] as num?)?.toInt() ?? 0;
+      final rawBytes = res['bytes'];
+      final bytes = rawBytes is Uint8List
+          ? rawBytes
+          : (rawBytes is List ? Uint8List.fromList(rawBytes.cast<int>()) : Uint8List(0));
+      final contentRange = res['contentRange']?.toString();
+      final contentLengthStr = res['contentLength']?.toString();
+      final totalBytes = parseTotalBytesFromHeaders(
+        statusCode: statusCode,
+        contentRange: contentRange,
+        contentLength: contentLengthStr,
+      );
+      return NativeRangeResponse(
+        statusCode: statusCode,
+        bytes: bytes,
+        totalBytes: totalBytes,
+        contentType: res['contentType']?.toString() ?? '',
+        contentRange: (contentRange != null && contentRange.isNotEmpty) ? contentRange : null,
+      );
+    }
+    return null;
+  } catch (_) {
+    return null;
+  }
+}
+
+NativeRangeResponse? _parseCurlBinaryRangeResponse(Uint8List raw) {
+  var offset = 0;
+  var lastHeaderBlock = '';
+
+  while (offset + 5 < raw.length &&
+      raw[offset] == 0x48 && // H
+      raw[offset + 1] == 0x54 && // T
+      raw[offset + 2] == 0x54 && // T
+      raw[offset + 3] == 0x50 && // P
+      raw[offset + 4] == 0x2F) {
+    // /
+    var sepIdx = -1;
+    var sepLen = 0;
+    for (var i = offset; i + 3 < raw.length; i++) {
+      if (raw[i] == 0x0D && raw[i + 1] == 0x0A && raw[i + 2] == 0x0D && raw[i + 3] == 0x0A) {
+        sepIdx = i;
+        sepLen = 4;
+        break;
+      }
+      if (raw[i] == 0x0A && raw[i + 1] == 0x0A) {
+        sepIdx = i;
+        sepLen = 2;
+        break;
+      }
+    }
+    if (sepIdx < 0) break;
+    lastHeaderBlock = latin1.decode(raw.sublist(offset, sepIdx));
+    offset = sepIdx + sepLen;
+  }
+
+  var statusCode = 0;
+  String? contentRange;
+  String? contentLength;
+  var contentType = '';
+
+  final lines = lastHeaderBlock.split(RegExp(r'\r?\n'));
+  if (lines.isNotEmpty) {
+    final statusMatch = RegExp(r'^HTTP/\S+\s+(\d{3})').firstMatch(lines.first.trim());
+    if (statusMatch != null) {
+      statusCode = int.tryParse(statusMatch.group(1)!) ?? 0;
+    }
+    for (final line in lines.skip(1)) {
+      final colonIdx = line.indexOf(':');
+      if (colonIdx <= 0) continue;
+      final name = line.substring(0, colonIdx).trim().toLowerCase();
+      final value = line.substring(colonIdx + 1).trim();
+      if (name == 'content-range') {
+        contentRange = value;
+      } else if (name == 'content-length') {
+        contentLength = value;
+      } else if (name == 'content-type') {
+        contentType = value;
+      }
+    }
+  }
+
+  final bodyBytes = offset <= raw.length ? Uint8List.sublistView(raw, offset) : Uint8List(0);
+  return NativeRangeResponse(
+    statusCode: statusCode,
+    bytes: bodyBytes,
+    totalBytes: parseTotalBytesFromHeaders(
+      statusCode: statusCode,
+      contentRange: contentRange,
+      contentLength: contentLength,
+    ),
+    contentType: contentType,
+    contentRange: contentRange,
+  );
+}
+
 /// Response returned by [nativeGetText] using the OS native TLS stack.
 class NativeHttpResponse {
   const NativeHttpResponse({

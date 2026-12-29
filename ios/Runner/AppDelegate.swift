@@ -129,6 +129,44 @@ import UIKit
             ])
           }
         }.resume()
+      } else if call.method == "fetchRange" {
+        let startByte = (args["startByte"] as? NSNumber)?.int64Value ?? 0
+        let endByte = (args["endByte"] as? NSNumber)?.int64Value ?? (startByte + 524287)
+        let timeoutMs = args["timeoutMs"] as? Int ?? 6000
+        var request = URLRequest(url: url, timeoutInterval: TimeInterval(timeoutMs) / 1000.0)
+        request.httpMethod = "GET"
+        if let headers = args["headers"] as? [String: String] {
+          for (k, v) in headers {
+            request.setValue(v, forHTTPHeaderField: k)
+          }
+        }
+        request.setValue("bytes=\(startByte)-\(endByte)", forHTTPHeaderField: "Range")
+        URLSession.shared.dataTask(with: request) { data, response, error in
+          DispatchQueue.main.async {
+            if let error = error {
+              result(FlutterError(code: "HTTP_ERROR", message: error.localizedDescription, details: nil))
+              return
+            }
+            var statusCode = 0
+            var contentRange = ""
+            var contentLength = ""
+            var contentType = ""
+            if let httpResp = response as? HTTPURLResponse {
+              statusCode = httpResp.statusCode
+              contentRange = httpResp.value(forHTTPHeaderField: "Content-Range") ?? ""
+              contentLength = httpResp.value(forHTTPHeaderField: "Content-Length") ?? ""
+              contentType = httpResp.value(forHTTPHeaderField: "Content-Type") ?? ""
+            }
+            let payload = (200...299).contains(statusCode) ? (data ?? Data()) : Data()
+            result([
+              "statusCode": statusCode,
+              "bytes": FlutterStandardTypedData(bytes: payload),
+              "contentRange": contentRange,
+              "contentLength": contentLength,
+              "contentType": contentType,
+            ])
+          }
+        }.resume()
       } else {
         result(FlutterMethodNotImplemented)
       }

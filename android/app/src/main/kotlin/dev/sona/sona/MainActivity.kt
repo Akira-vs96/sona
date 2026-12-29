@@ -20,6 +20,7 @@ import com.ryanheise.audioservice.AudioServiceActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStreamReader
@@ -237,6 +238,63 @@ class MainActivity : AudioServiceActivity() {
                                             "contentLength" to contentLength,
                                             "contentType" to contentType,
                                             "bodyPreview" to bodyPreview,
+                                        )
+                                    )
+                                }
+                            } catch (e: Exception) {
+                                mainHandler.post { result.error("HTTP_ERROR", e.message, null) }
+                            } finally {
+                                conn?.disconnect()
+                            }
+                        }
+                    }
+
+                    "fetchRange" -> {
+                        val urlStr = call.argument<String>("url") ?: ""
+                        val startByte = call.argument<Number>("startByte")?.toLong() ?: 0L
+                        val endByte = call.argument<Number>("endByte")?.toLong() ?: (startByte + 524287L)
+                        val timeoutMs = call.argument<Int>("timeoutMs") ?: 6000
+                        @Suppress("UNCHECKED_CAST")
+                        val headers = call.argument<Map<String, String>>("headers") ?: emptyMap()
+
+                        executor.execute {
+                            var conn: HttpURLConnection? = null
+                            try {
+                                conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                                    requestMethod = "GET"
+                                    instanceFollowRedirects = true
+                                    connectTimeout = minOf(timeoutMs, 3000)
+                                    readTimeout = timeoutMs
+                                    headers.forEach { (k, v) -> setRequestProperty(k, v) }
+                                    setRequestProperty("Range", "bytes=$startByte-$endByte")
+                                }
+                                val statusCode = conn.responseCode
+                                val contentRange = conn.getHeaderField("Content-Range") ?: ""
+                                val contentLength = conn.getHeaderField("Content-Length") ?: ""
+                                val contentType = conn.getHeaderField("Content-Type") ?: ""
+                                val maxBytes = ((endByte - startByte) + 1L).coerceIn(1L, 4L * 1024L * 1024L) + 65536L
+                                val out = ByteArrayOutputStream()
+                                if (statusCode in 200..299) {
+                                    val buf = ByteArray(16384)
+                                    conn.inputStream?.use { input ->
+                                        var total = 0L
+                                        while (total < maxBytes) {
+                                            val n = input.read(buf, 0, minOf(buf.size.toLong(), maxBytes - total).toInt())
+                                            if (n <= 0) break
+                                            out.write(buf, 0, n)
+                                            total += n
+                                        }
+                                    }
+                                }
+                                val bytes = out.toByteArray()
+                                mainHandler.post {
+                                    result.success(
+                                        mapOf(
+                                            "statusCode" to statusCode,
+                                            "bytes" to bytes,
+                                            "contentRange" to contentRange,
+                                            "contentLength" to contentLength,
+                                            "contentType" to contentType,
                                         )
                                     )
                                 }

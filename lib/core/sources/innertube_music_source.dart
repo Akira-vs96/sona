@@ -3,6 +3,7 @@ import 'dart:isolate';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
+import 'package:sona/core/audio/stream_diagnostics_log.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/sources/music_source.dart';
 import 'package:sona/core/sources/native_http_post.dart';
@@ -497,12 +498,24 @@ class InnerTubeMusicSource implements MusicSource {
       }
 
       if (resolved != null && resolved.url.isNotEmpty) {
+        final probeSw = Stopwatch()..start();
         final probe = await _probeResolvedStream(resolved);
-        if (!isStreamProbeValid(
+        probeSw.stop();
+        final valid = isStreamProbeValid(
           probe: probe,
           expectedDurationMs: track.durationMs,
           isHls: resolved.isHls,
-        )) {
+        );
+        StreamDiagnosticsLog.instance.record(
+          event: valid ? 'probe_ok' : 'probe_reject',
+          track: track.title,
+          route: route.name,
+          statusCode: probe?.statusCode ?? 0,
+          contentLength: probe?.totalBytes ?? probe?.contentLength,
+          contentType: probe?.contentType,
+          elapsedMs: probeSw.elapsedMilliseconds,
+        );
+        if (!valid) {
           final reason =
               'probe_rejected(status=${probe?.statusCode ?? 0}, bytes=${probe?.totalBytes ?? -1})';
           failures.add('${route.name}: $reason');
