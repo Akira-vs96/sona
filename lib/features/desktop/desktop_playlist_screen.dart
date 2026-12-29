@@ -4,12 +4,26 @@ import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
 import 'package:sona/core/utils/ru_plurals.dart';
+import 'package:sona/shared/widgets/multi_select_bar.dart';
 import 'package:sona/shared/widgets/sona_artwork.dart';
 import 'package:sona/shared/widgets/studio_badges.dart';
 import 'package:sona/shared/widgets/track_context_menu.dart';
 
-class DesktopPlaylistScreen extends ConsumerWidget {
+class DesktopPlaylistScreen extends ConsumerStatefulWidget {
   const DesktopPlaylistScreen({super.key});
+
+  @override
+  ConsumerState<DesktopPlaylistScreen> createState() => _DesktopPlaylistScreenState();
+}
+
+class _DesktopPlaylistScreenState extends ConsumerState<DesktopPlaylistScreen> {
+  final TrackSelectionController _selection = TrackSelectionController();
+
+  @override
+  void dispose() {
+    _selection.dispose();
+    super.dispose();
+  }
 
   String _totalDuration(List<SonaTrack> tracks) {
     final totalMs = tracks.fold<int>(0, (acc, t) => acc + t.durationMs);
@@ -72,7 +86,7 @@ class DesktopPlaylistScreen extends ConsumerWidget {
   }
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
     final state = ref.watch(sonaControllerProvider);
     final controller = ref.read(sonaControllerProvider.notifier);
     final p = context.palette;
@@ -86,7 +100,9 @@ class DesktopPlaylistScreen extends ConsumerWidget {
 
     final tracks = state.selectedPlaylistTracks;
 
-    return Padding(
+    return EscapeClearSelection(
+      onClear: _selection.clear,
+      child: Padding(
       padding: const EdgeInsets.fromLTRB(24, 20, 24, 12),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -190,22 +206,42 @@ class DesktopPlaylistScreen extends ConsumerWidget {
               ],
             ),
           ),
-          const SizedBox(height: 14),
-          Container(
-            height: 32,
-            padding: const EdgeInsets.symmetric(horizontal: 10),
-            decoration: BoxDecoration(
-              border: Border(bottom: BorderSide(color: p.border, width: 1)),
+          const SizedBox(height: 12),
+          MultiSelectActionBar(
+            selection: _selection,
+            allTracks: tracks,
+            deleteLabel: 'Убрать из плейлиста',
+            onDelete: (selected) => controller.removeTracksFromPlaylist(
+              pl.id,
+              selected.map((t) => t.id).toList(),
             ),
-            child: Row(
-              children: [
-                SizedBox(width: 34, child: Text('#', style: _hdrStyle(p))),
-                Expanded(flex: 4, child: Text('НАЗВАНИЕ', style: _hdrStyle(p))),
-                Expanded(flex: 3, child: Text('АЛЬБОМ', style: _hdrStyle(p))),
-                SizedBox(width: 96, child: Text('ФОРМАТ', style: _hdrStyle(p))),
-                SizedBox(width: 56, child: Text('ВРЕМЯ', textAlign: TextAlign.right, style: _hdrStyle(p))),
-                const SizedBox(width: 92),
-              ],
+          ),
+          ListenableBuilder(
+            listenable: _selection,
+            builder: (context, _) => Container(
+              height: 32,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              decoration: BoxDecoration(
+                border: Border(bottom: BorderSide(color: p.border, width: 1)),
+              ),
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: 32,
+                    child: Checkbox(
+                      value: tracks.isNotEmpty && tracks.every((t) => _selection.contains(t.id)),
+                      onChanged: (_) => _selection.toggleSelectAll(tracks),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                  ),
+                  SizedBox(width: 28, child: Text('#', style: _hdrStyle(p))),
+                  Expanded(flex: 4, child: Text('НАЗВАНИЕ', style: _hdrStyle(p))),
+                  Expanded(flex: 3, child: Text('АЛЬБОМ', style: _hdrStyle(p))),
+                  SizedBox(width: 96, child: Text('ФОРМАТ', style: _hdrStyle(p))),
+                  SizedBox(width: 56, child: Text('ВРЕМЯ', textAlign: TextAlign.right, style: _hdrStyle(p))),
+                  const SizedBox(width: 92),
+                ],
+              ),
             ),
           ),
           Expanded(
@@ -216,25 +252,41 @@ class DesktopPlaylistScreen extends ConsumerWidget {
                       style: TextStyle(fontSize: 13, color: p.textSecondary),
                     ),
                   )
-                : ListView.builder(
+                : ListenableBuilder(
+                    listenable: _selection,
+                    builder: (context, _) => ListView.builder(
                     itemCount: tracks.length,
                     itemExtent: 48,
                     itemBuilder: (ctx, i) {
                       final t = tracks[i];
+                      final selected = _selection.contains(t.id);
                       return GestureDetector(
                         onSecondaryTapDown: (d) =>
                             showTrackContextMenu(ctx, ref, d.globalPosition, t, playlistId: pl.id),
                         child: InkWell(
-                          onTap: () => controller.playTrack(t, queue: tracks),
+                          onTap: () => _selection.handleDesktopTap(
+                            tracks,
+                            t,
+                            () => controller.playTrack(t, queue: tracks),
+                          ),
                           child: Container(
                             padding: const EdgeInsets.symmetric(horizontal: 10),
                             decoration: BoxDecoration(
+                              color: selected ? p.accent.withAlpha(22) : null,
                               border: Border(bottom: BorderSide(color: p.border.withAlpha(110), width: 1)),
                             ),
                             child: Row(
                               children: [
                                 SizedBox(
-                                  width: 34,
+                                  width: 32,
+                                  child: Checkbox(
+                                    value: selected,
+                                    onChanged: (_) => _selection.toggle(t.id),
+                                    visualDensity: VisualDensity.compact,
+                                  ),
+                                ),
+                                SizedBox(
+                                  width: 28,
                                   child: Text('${i + 1}', style: TextStyle(fontSize: 12, color: p.textSecondary)),
                                 ),
                                 SonaArtwork(url: t.effectiveArtworkUrl, size: 32, borderRadius: 4),
@@ -307,9 +359,11 @@ class DesktopPlaylistScreen extends ConsumerWidget {
                       );
                     },
                   ),
+                  ),
           ),
         ],
       ),
+    ),
     );
   }
 

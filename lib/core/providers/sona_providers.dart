@@ -1008,6 +1008,37 @@ class SonaController extends StateNotifier<SonaAppState> {
     showToast('История прослушивания очищена');
   }
 
+  Future<void> removeTracksFromHistory(List<String> trackIds) async {
+    if (trackIds.isEmpty) return;
+    for (final id in trackIds) {
+      await services.db.removeFromPlayHistory(id);
+    }
+    final recent = await services.db.getRecentlyPlayed(limit: 16);
+    state = state.copyWith(recentlyPlayed: recent);
+    _scheduleAutoSync();
+    showToast('Убрано из истории: ${trackIds.length}');
+  }
+
+  Future<void> removeTracksFromPlaylist(String playlistId, List<String> trackIds) async {
+    if (trackIds.isEmpty) return;
+    for (final id in trackIds) {
+      await services.db.removeTrackFromPlaylist(playlistId, id);
+    }
+    await refreshLibrary();
+    showToast('Убрано из плейлиста: ${trackIds.length}');
+    _scheduleAutoSync();
+  }
+
+  Future<void> removeTracksFromFavorites(List<String> trackIds) async {
+    if (trackIds.isEmpty) return;
+    for (final id in trackIds) {
+      await services.db.setFavorite(id, false);
+    }
+    await refreshLibrary();
+    _scheduleAutoSync();
+    showToast('Убрано из избранного: ${trackIds.length}');
+  }
+
   Future<void> deleteTracksFromLibrary(List<String> trackIds) async {
     if (trackIds.isEmpty) return;
     final idSet = trackIds.toSet();

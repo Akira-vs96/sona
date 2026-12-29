@@ -955,9 +955,6 @@ class SonaAudioEngine {
       isBuffering.value = true;
       SonaTrack? matchedTarget;
       if (track.matchedOnlineId != null && track.matchedOnlineId!.isNotEmpty) {
-        matchedTarget = track.copyWith(
-          id: track.matchedOnlineId!,
-        );
         matchedTarget = SonaTrack(
           id: track.matchedOnlineId!,
           sourceType: TrackSourceType.online,

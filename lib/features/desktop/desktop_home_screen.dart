@@ -3,15 +3,31 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
+import 'package:sona/shared/widgets/multi_select_bar.dart';
 import 'package:sona/shared/widgets/sona_artwork.dart';
 import 'package:sona/shared/widgets/studio_badges.dart';
 import 'package:sona/shared/widgets/track_context_menu.dart';
 
-class DesktopHomeScreen extends ConsumerWidget {
+class DesktopHomeScreen extends ConsumerStatefulWidget {
   const DesktopHomeScreen({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<DesktopHomeScreen> createState() => _DesktopHomeScreenState();
+}
+
+class _DesktopHomeScreenState extends ConsumerState<DesktopHomeScreen> {
+  final TrackSelectionController _historySel = TrackSelectionController();
+  final TrackSelectionController _recentSel = TrackSelectionController();
+
+  @override
+  void dispose() {
+    _historySel.dispose();
+    _recentSel.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final (tracks, recentlyPlayed, remoteOffer) = ref.watch(
       sonaControllerProvider.select((s) => (s.tracks, s.recentlyPlayed, s.remotePlaybackOffer)),
     );
@@ -22,7 +38,12 @@ class DesktopHomeScreen extends ConsumerWidget {
         ? recentlyPlayed.take(6).toList()
         : tracks.take(6).toList();
 
-    return CustomScrollView(
+    return EscapeClearSelection(
+      onClear: () {
+        _historySel.clear();
+        _recentSel.clear();
+      },
+      child: CustomScrollView(
       slivers: [
         SliverPadding(
           padding: const EdgeInsets.fromLTRB(24, 22, 24, 12),
@@ -94,7 +115,16 @@ class DesktopHomeScreen extends ConsumerWidget {
                     ),
                   ],
                 ),
-                const SizedBox(height: 14),
+                const SizedBox(height: 10),
+                if (continueTracks.isNotEmpty)
+                  MultiSelectActionBar(
+                    selection: _historySel,
+                    allTracks: continueTracks,
+                    deleteLabel: recentlyPlayed.isNotEmpty ? 'Убрать из истории' : 'Удалить из медиатеки',
+                    onDelete: (selected) => recentlyPlayed.isNotEmpty
+                        ? controller.removeTracksFromHistory(selected.map((t) => t.id).toList())
+                        : controller.deleteTracksFromLibrary(selected.map((t) => t.id).toList()),
+                  ),
                 if (continueTracks.isEmpty)
                   EmptyStateView(
                     icon: Icons.library_music_outlined,
@@ -106,32 +136,58 @@ class DesktopHomeScreen extends ConsumerWidget {
                 else
                   SizedBox(
                     height: 196,
-                    child: ListView.separated(
-                      scrollDirection: Axis.horizontal,
-                      itemCount: continueTracks.length,
-                      separatorBuilder: (_, _) => const SizedBox(width: 14),
-                      itemBuilder: (ctx, i) {
-                        final t = continueTracks[i];
-                        return _RecentTrackCard(
-                          track: t,
-                          isHistoryItem: recentlyPlayed.isNotEmpty,
-                          onPlay: () => controller.playTrack(t, queue: continueTracks),
-                          onRemoveHistory: () => controller.removeFromHistory(t.id),
-                          onContextMenu: (pos) => showTrackContextMenu(
-                            ctx,
-                            ref,
-                            pos,
-                            t,
+                    child: ListenableBuilder(
+                      listenable: _historySel,
+                      builder: (context, _) => ListView.separated(
+                        scrollDirection: Axis.horizontal,
+                        itemCount: continueTracks.length,
+                        separatorBuilder: (_, _) => const SizedBox(width: 14),
+                        itemBuilder: (ctx, i) {
+                          final t = continueTracks[i];
+                          final selected = _historySel.contains(t.id);
+                          return _RecentTrackCard(
+                            track: t,
                             isHistoryItem: recentlyPlayed.isNotEmpty,
-                          ),
-                        );
-                      },
+                            isSelected: selected,
+                            selectionActive: _historySel.isActive,
+                            onToggleSelect: () => _historySel.toggle(t.id),
+                            onPlay: () => _historySel.handleDesktopTap(
+                              continueTracks,
+                              t,
+                              () => controller.playTrack(t, queue: continueTracks),
+                            ),
+                            onRemoveHistory: () => controller.removeFromHistory(t.id),
+                            onContextMenu: (pos) => showTrackContextMenu(
+                              ctx,
+                              ref,
+                              pos,
+                              t,
+                              isHistoryItem: recentlyPlayed.isNotEmpty,
+                            ),
+                          );
+                        },
+                      ),
                     ),
                   ),
                 const SizedBox(height: 24),
                 Text('Недавно добавленные', style: Theme.of(context).textTheme.headlineSmall),
                 const SizedBox(height: 10),
-                _TrackTableHeader(),
+                MultiSelectActionBar(
+                  selection: _recentSel,
+                  allTracks: tracks,
+                  deleteLabel: 'Удалить из медиатеки',
+                  confirmDeleteTitle: 'Удалить треки?',
+                  confirmDeleteBody: 'Выбранные треки ({n} шт.) будут скрыты из медиатеки.',
+                  onDelete: (selected) =>
+                      controller.deleteTracksFromLibrary(selected.map((t) => t.id).toList()),
+                ),
+                ListenableBuilder(
+                  listenable: _recentSel,
+                  builder: (context, _) => _TrackTableHeader(
+                    allChecked: tracks.isNotEmpty && tracks.every((t) => _recentSel.contains(t.id)),
+                    onToggleAll: () => _recentSel.toggleSelectAll(tracks),
+                  ),
+                ),
               ],
             ),
           ),
@@ -144,12 +200,21 @@ class DesktopHomeScreen extends ConsumerWidget {
               final track = tracks[index];
               return Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 24),
-                child: _DenseTrackRow(
-                  index: index + 1,
-                  track: track,
-                  onTap: () => controller.playTrack(track, queue: tracks),
-                  onFavorite: () => controller.toggleFavorite(track),
-                  onDownload: () => controller.downloadTrack(track),
+                child: ListenableBuilder(
+                  listenable: _recentSel,
+                  builder: (context, _) => _DenseTrackRow(
+                    index: index + 1,
+                    track: track,
+                    isSelected: _recentSel.contains(track.id),
+                    onToggleSelect: () => _recentSel.toggle(track.id),
+                    onTap: () => _recentSel.handleDesktopTap(
+                      tracks,
+                      track,
+                      () => controller.playTrack(track, queue: tracks),
+                    ),
+                    onFavorite: () => controller.toggleFavorite(track),
+                    onDownload: () => controller.downloadTrack(track),
+                  ),
                 ),
               );
             },
@@ -158,11 +223,20 @@ class DesktopHomeScreen extends ConsumerWidget {
         ),
         const SliverToBoxAdapter(child: SizedBox(height: 24)),
       ],
+    ),
     );
   }
 }
 
 class _TrackTableHeader extends StatelessWidget {
+  const _TrackTableHeader({
+    required this.allChecked,
+    required this.onToggleAll,
+  });
+
+  final bool allChecked;
+  final VoidCallback onToggleAll;
+
   @override
   Widget build(BuildContext context) {
     final p = context.palette;
@@ -175,7 +249,15 @@ class _TrackTableHeader extends StatelessWidget {
       ),
       child: Row(
         children: [
-          SizedBox(width: 34, child: Text('#', style: style)),
+          SizedBox(
+            width: 32,
+            child: Checkbox(
+              value: allChecked,
+              onChanged: (_) => onToggleAll(),
+              visualDensity: VisualDensity.compact,
+            ),
+          ),
+          SizedBox(width: 28, child: Text('#', style: style)),
           Expanded(flex: 4, child: Text('НАЗВАНИЕ', style: style)),
           Expanded(flex: 3, child: Text('АЛЬБОМ', style: style)),
           SizedBox(width: 96, child: Text('ФОРМАТ', style: style)),
@@ -191,6 +273,8 @@ class _DenseTrackRow extends ConsumerWidget {
   const _DenseTrackRow({
     required this.index,
     required this.track,
+    required this.isSelected,
+    required this.onToggleSelect,
     required this.onTap,
     required this.onFavorite,
     required this.onDownload,
@@ -198,6 +282,8 @@ class _DenseTrackRow extends ConsumerWidget {
 
   final int index;
   final SonaTrack track;
+  final bool isSelected;
+  final VoidCallback onToggleSelect;
   final VoidCallback onTap;
   final VoidCallback onFavorite;
   final VoidCallback onDownload;
@@ -212,12 +298,21 @@ class _DenseTrackRow extends ConsumerWidget {
         child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 10),
         decoration: BoxDecoration(
+          color: isSelected ? p.accent.withAlpha(22) : null,
           border: Border(bottom: BorderSide(color: p.border.withAlpha(110), width: 1)),
         ),
         child: Row(
           children: [
             SizedBox(
-              width: 34,
+              width: 32,
+              child: Checkbox(
+                value: isSelected,
+                onChanged: (_) => onToggleSelect(),
+                visualDensity: VisualDensity.compact,
+              ),
+            ),
+            SizedBox(
+              width: 28,
               child: Text('$index', style: TextStyle(fontSize: 12, color: p.textSecondary)),
             ),
             Expanded(
@@ -330,6 +425,9 @@ class _RecentTrackCard extends StatefulWidget {
   const _RecentTrackCard({
     required this.track,
     required this.isHistoryItem,
+    required this.isSelected,
+    required this.selectionActive,
+    required this.onToggleSelect,
     required this.onPlay,
     required this.onRemoveHistory,
     required this.onContextMenu,
@@ -337,6 +435,9 @@ class _RecentTrackCard extends StatefulWidget {
 
   final SonaTrack track;
   final bool isHistoryItem;
+  final bool isSelected;
+  final bool selectionActive;
+  final VoidCallback onToggleSelect;
   final VoidCallback onPlay;
   final VoidCallback onRemoveHistory;
   final void Function(Offset globalPosition) onContextMenu;
@@ -368,7 +469,23 @@ class _RecentTrackCardState extends State<_RecentTrackCard> {
                 Stack(
                   children: [
                     SonaArtwork(url: t.effectiveArtworkUrl, size: 144, borderRadius: 12),
-                    if (_hovered && widget.isHistoryItem)
+                    if (_hovered || widget.isSelected || widget.selectionActive)
+                      Positioned(
+                        top: 4,
+                        left: 4,
+                        child: Container(
+                          decoration: BoxDecoration(
+                            color: Colors.black.withAlpha(165),
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: Checkbox(
+                            value: widget.isSelected,
+                            onChanged: (_) => widget.onToggleSelect(),
+                            visualDensity: VisualDensity.compact,
+                          ),
+                        ),
+                      ),
+                    if (_hovered && widget.isHistoryItem && !widget.selectionActive)
                       Positioned(
                         top: 6,
                         right: 6,
