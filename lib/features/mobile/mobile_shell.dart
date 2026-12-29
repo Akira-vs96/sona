@@ -17,10 +17,12 @@ class MobileShell extends ConsumerWidget {
       PageRouteBuilder<void>(
         pageBuilder: (_, _, _) => const MobilePlayerScreen(),
         transitionsBuilder: (_, anim, _, child) => SlideTransition(
-          position: Tween<Offset>(begin: const Offset(0, 1), end: Offset.zero).animate(anim),
+          position: Tween<Offset>(begin: const Offset(0, 1), end: Offset.zero).animate(
+            CurvedAnimation(parent: anim, curve: Curves.easeOutCubic),
+          ),
           child: child,
         ),
-        transitionDuration: const Duration(milliseconds: 220),
+        transitionDuration: const Duration(milliseconds: 200),
       ),
     );
   }
@@ -46,7 +48,15 @@ class MobileShell extends ConsumerWidget {
         body: SafeArea(
           child: Stack(
             children: [
-              body,
+              AnimatedSwitcher(
+                duration: const Duration(milliseconds: 160),
+                switchInCurve: Curves.easeOut,
+                switchOutCurve: Curves.easeIn,
+                child: KeyedSubtree(
+                  key: ValueKey(mobileTab),
+                  child: body,
+                ),
+              ),
               const SonaToastOverlay(isMobile: true),
             ],
           ),
@@ -72,11 +82,12 @@ class MobileShell extends ConsumerWidget {
                       services.audio.previous();
                     }
                   },
-                  child: Container(
-                    decoration: BoxDecoration(
-                      color: p.shell,
-                      border: Border(top: BorderSide(color: p.border, width: 1)),
-                    ),
+                  child: RepaintBoundary(
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: p.shell,
+                        border: Border(top: BorderSide(color: p.border, width: 1)),
+                      ),
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
@@ -108,7 +119,14 @@ class MobileShell extends ConsumerWidget {
                                 valueListenable: services.audio.isPlaying,
                                 builder: (_, playing, _) => IconButton(
                                   onPressed: services.audio.togglePlayPause,
-                                  icon: Icon(playing ? Icons.pause : Icons.play_arrow, color: p.textPrimary),
+                                  icon: AnimatedSwitcher(
+                                    duration: const Duration(milliseconds: 150),
+                                    child: Icon(
+                                      playing ? Icons.pause : Icons.play_arrow,
+                                      key: ValueKey(playing),
+                                      color: p.textPrimary,
+                                    ),
+                                  ),
                                 ),
                               ),
                               IconButton(
@@ -117,16 +135,21 @@ class MobileShell extends ConsumerWidget {
                               ),
                               IconButton(
                                 onPressed: () => controller.toggleFavorite(track),
-                                icon: Icon(
-                                  track.isFavorite ? Icons.favorite : Icons.favorite_border,
-                                  size: 19,
-                                  color: track.isFavorite ? p.accent : p.textSecondary,
+                                icon: AnimatedSwitcher(
+                                  duration: const Duration(milliseconds: 150),
+                                  child: Icon(
+                                    track.isFavorite ? Icons.favorite : Icons.favorite_border,
+                                    key: ValueKey(track.isFavorite),
+                                    size: 19,
+                                    color: track.isFavorite ? p.accent : p.textSecondary,
+                                  ),
                                 ),
                               ),
                             ],
                           ),
                         ),
                       ],
+                    ),
                     ),
                   ),
                 );

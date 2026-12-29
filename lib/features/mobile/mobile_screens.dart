@@ -8,12 +8,14 @@ import 'package:sona/core/platform/android_media_store.dart';
 import 'package:sona/core/platform/android_permissions.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
+import 'package:sona/core/update/app_updater.dart';
 import 'package:sona/core/utils/ru_plurals.dart';
 import 'package:sona/shared/widgets/eq_panel.dart';
 import 'package:sona/shared/widgets/playlist_import_dialog.dart';
 import 'package:sona/shared/widgets/sona_artwork.dart';
 import 'package:sona/shared/widgets/studio_badges.dart';
 import 'package:sona/shared/widgets/track_context_menu.dart';
+import 'package:sona/shared/widgets/update_banner.dart';
 
 class MobileHomeScreen extends ConsumerWidget {
   const MobileHomeScreen({super.key});
@@ -59,6 +61,7 @@ class MobileHomeScreen extends ConsumerWidget {
           ],
         ),
         const SizedBox(height: 18),
+        const UpdateBanner(margin: EdgeInsets.only(bottom: 12)),
         if (remoteOffer != null) ...[
           StudioCard(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
@@ -118,9 +121,10 @@ class MobileHomeScreen extends ConsumerWidget {
         ),
         const SizedBox(height: 10),
         if (gridTracks.isEmpty)
-          StudioCard(
-            child: Text('Добавьте треки в медиатеку или найдите их во вкладке «Поиск».',
-                style: TextStyle(fontSize: 12, color: p.textSecondary)),
+          const EmptyStateView(
+            icon: Icons.library_music_outlined,
+            title: 'История пуста',
+            subtitle: 'Добавьте треки в медиатеку или найдите их во вкладке «Поиск».',
           )
         else
           GridView.builder(
@@ -169,27 +173,38 @@ class MobileHomeScreen extends ConsumerWidget {
         const SizedBox(height: 20),
         Text('Недавно добавленные', style: Theme.of(context).textTheme.titleMedium),
         const SizedBox(height: 8),
-        ...tracks.take(20).map((t) => ListTile(
-              contentPadding: EdgeInsets.zero,
-              dense: true,
-              onTap: () => controller.playTrack(t, queue: tracks),
-              leading: SonaArtwork(url: t.effectiveArtworkUrl, size: 42, borderRadius: 6),
-              title: Row(
-                children: [
-                  Flexible(child: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis)),
-                  if (t.cloudSynced) ...[
-                    const SizedBox(width: 4),
-                    const CloudSyncBadge(size: 13),
-                  ],
-                ],
+        ...tracks.take(20).map((t) => Dismissible(
+              key: ValueKey('mobile_recent_${t.id}'),
+              direction: DismissDirection.endToStart,
+              background: Container(
+                alignment: Alignment.centerRight,
+                padding: const EdgeInsets.only(right: 16),
+                color: p.danger.withAlpha(32),
+                child: Icon(Icons.delete_outline, color: p.danger, size: 20),
               ),
-              subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
-              trailing: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  FormatBadge(label: t.format),
-                  TrackMoreButton(track: t),
-                ],
+              onDismissed: (_) => controller.removeFromHistory(t.id),
+              child: ListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                onTap: () => controller.playTrack(t, queue: tracks),
+                leading: SonaArtwork(url: t.effectiveArtworkUrl, size: 42, borderRadius: 8),
+                title: Row(
+                  children: [
+                    Flexible(child: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis)),
+                    if (t.cloudSynced) ...[
+                      const SizedBox(width: 4),
+                      const CloudSyncBadge(size: 13),
+                    ],
+                  ],
+                ),
+                subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    FormatBadge(label: t.format),
+                    TrackMoreButton(track: t, isHistoryItem: recentlyPlayed.isNotEmpty),
+                  ],
+                ),
               ),
             )),
       ],
@@ -1618,6 +1633,11 @@ class _MobileSettingsScreenState extends ConsumerState<MobileSettingsScreen> {
                     icon: Icon(Icons.history_toggle_off, size: 16, color: p.textSecondary),
                     label: const Text('Очистить историю прослушивания'),
                   ),
+                  OutlinedButton.icon(
+                    onPressed: controller.cleanBrokenEntries,
+                    icon: Icon(Icons.cleaning_services_outlined, size: 16, color: p.textSecondary),
+                    label: const Text('Очистить битые записи'),
+                  ),
                 ],
               ),
             ],
@@ -1693,6 +1713,62 @@ class _MobileSettingsScreenState extends ConsumerState<MobileSettingsScreen> {
                         ),
                       ),
                     ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        StudioCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.system_update_outlined, size: 18, color: p.accent),
+                  const SizedBox(width: 8),
+                  const Text('Обновления', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+                  const Spacer(),
+                  Text('v$kSonaAppVersion', style: TextStyle(fontSize: 12, color: p.textSecondary)),
+                ],
+              ),
+              if (state.updateError != null) ...[
+                const SizedBox(height: 8),
+                Text(state.updateError!, style: TextStyle(fontSize: 12, color: p.danger)),
+              ],
+              if (state.availableUpdate != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  'Доступна Sona ${state.availableUpdate!.tagName}',
+                  style: TextStyle(fontSize: 12, color: p.statusGreen, fontWeight: FontWeight.w500),
+                ),
+              ],
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  FilledButton.icon(
+                    style: FilledButton.styleFrom(backgroundColor: p.accent),
+                    onPressed: state.isCheckingUpdate
+                        ? null
+                        : () => controller.checkForUpdates(manual: true),
+                    icon: const Icon(Icons.refresh, size: 16),
+                    label: Text(state.isCheckingUpdate ? 'Проверка…' : 'Проверить обновления'),
+                  ),
+                  if (state.availableUpdate != null)
+                    OutlinedButton.icon(
+                      onPressed: () => showUpdateDialog(context, ref, state.availableUpdate!),
+                      icon: const Icon(Icons.download_outlined, size: 16),
+                      label: Text('Обновить ${state.availableUpdate!.tagName}'),
+                    ),
+                  OutlinedButton.icon(
+                    onPressed: () => ref.read(sonaServicesProvider).updater.openUrlInBrowser(
+                          state.availableUpdate?.releaseUrl ?? kSonaLatestReleaseUrl,
+                        ),
+                    icon: const Icon(Icons.open_in_new, size: 16),
+                    label: const Text('В браузере'),
+                  ),
                 ],
               ),
             ],

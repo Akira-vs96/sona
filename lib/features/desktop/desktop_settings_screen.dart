@@ -3,9 +3,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
+import 'package:sona/core/update/app_updater.dart';
 import 'package:sona/shared/widgets/eq_panel.dart';
 import 'package:sona/shared/widgets/studio_badges.dart';
 import 'package:sona/shared/widgets/track_context_menu.dart';
+import 'package:sona/shared/widgets/update_banner.dart';
 
 class DesktopSettingsScreen extends ConsumerStatefulWidget {
   const DesktopSettingsScreen({super.key});
@@ -420,6 +422,11 @@ class _DesktopSettingsScreenState extends ConsumerState<DesktopSettingsScreen> {
                                 icon: Icon(Icons.history_toggle_off, size: 16, color: p.textSecondary),
                                 label: const Text('Очистить историю прослушивания'),
                               ),
+                              OutlinedButton.icon(
+                                onPressed: controller.cleanBrokenEntries,
+                                icon: Icon(Icons.cleaning_services_outlined, size: 16, color: p.textSecondary),
+                                label: const Text('Очистить битые записи'),
+                              ),
                             ],
                           ),
                           const SizedBox(height: 14),
@@ -470,6 +477,62 @@ class _DesktopSettingsScreenState extends ConsumerState<DesktopSettingsScreen> {
                 ],
               );
             },
+          ),
+          const SizedBox(height: 16),
+          StudioCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(Icons.system_update_outlined, size: 18, color: p.accent),
+                    const SizedBox(width: 8),
+                    const Text('Обновления', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+                    const Spacer(),
+                    Text('v$kSonaAppVersion', style: TextStyle(fontSize: 12, color: p.textSecondary)),
+                  ],
+                ),
+                if (state.updateError != null) ...[
+                  const SizedBox(height: 8),
+                  Text(state.updateError!, style: TextStyle(fontSize: 12, color: p.danger)),
+                ],
+                if (state.availableUpdate != null) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    'Доступна новая версия: ${state.availableUpdate!.tagName}',
+                    style: TextStyle(fontSize: 12, color: p.statusGreen, fontWeight: FontWeight.w500),
+                  ),
+                ],
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    FilledButton.icon(
+                      style: FilledButton.styleFrom(backgroundColor: p.accent),
+                      onPressed: state.isCheckingUpdate
+                          ? null
+                          : () => controller.checkForUpdates(manual: true),
+                      icon: const Icon(Icons.refresh, size: 16),
+                      label: Text(state.isCheckingUpdate ? 'Проверка…' : 'Проверить обновления'),
+                    ),
+                    if (state.availableUpdate != null)
+                      OutlinedButton.icon(
+                        onPressed: () => showUpdateDialog(context, ref, state.availableUpdate!),
+                        icon: const Icon(Icons.download_outlined, size: 16),
+                        label: Text('Установить ${state.availableUpdate!.tagName}'),
+                      ),
+                    OutlinedButton.icon(
+                      onPressed: () => ref.read(sonaServicesProvider).updater.openUrlInBrowser(
+                            state.availableUpdate?.releaseUrl ?? kSonaLatestReleaseUrl,
+                          ),
+                      icon: const Icon(Icons.open_in_new, size: 16),
+                      label: const Text('Открыть в браузере'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
           ),
         ],
       ),

@@ -96,24 +96,12 @@ class DesktopHomeScreen extends ConsumerWidget {
                 ),
                 const SizedBox(height: 14),
                 if (continueTracks.isEmpty)
-                  StudioCard(
-                    child: Row(
-                      children: [
-                        Icon(Icons.library_music_outlined, size: 22, color: p.textSecondary),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Text(
-                            'Медиатека пуста. Добавьте локальную папку или найдите треки через поиск (Ctrl+K).',
-                            style: TextStyle(fontSize: 13, color: p.textSecondary),
-                          ),
-                        ),
-                        FilledButton(
-                          style: FilledButton.styleFrom(backgroundColor: p.accent),
-                          onPressed: () => controller.navigateDesktop(DesktopRoute.search),
-                          child: const Text('Поиск'),
-                        ),
-                      ],
-                    ),
+                  EmptyStateView(
+                    icon: Icons.library_music_outlined,
+                    title: 'Медиатека пуста',
+                    subtitle: 'Добавьте локальную папку или найдите треки через поиск (Ctrl+K).',
+                    actionLabel: 'Поиск',
+                    onAction: () => controller.navigateDesktop(DesktopRoute.search),
                   )
                 else
                   SizedBox(
@@ -124,58 +112,17 @@ class DesktopHomeScreen extends ConsumerWidget {
                       separatorBuilder: (_, _) => const SizedBox(width: 14),
                       itemBuilder: (ctx, i) {
                         final t = continueTracks[i];
-                        return GestureDetector(
-                          onSecondaryTapDown: (d) => showTrackContextMenu(
+                        return _RecentTrackCard(
+                          track: t,
+                          isHistoryItem: recentlyPlayed.isNotEmpty,
+                          onPlay: () => controller.playTrack(t, queue: continueTracks),
+                          onRemoveHistory: () => controller.removeFromHistory(t.id),
+                          onContextMenu: (pos) => showTrackContextMenu(
                             ctx,
                             ref,
-                            d.globalPosition,
+                            pos,
                             t,
                             isHistoryItem: recentlyPlayed.isNotEmpty,
-                          ),
-                          child: InkWell(
-                            onTap: () => controller.playTrack(t, queue: continueTracks),
-                            borderRadius: BorderRadius.circular(8),
-                            child: SizedBox(
-                              width: 144,
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  SonaArtwork(url: t.effectiveArtworkUrl, size: 144, borderRadius: 8),
-                                  const SizedBox(height: 8),
-                                  Row(
-                                    children: [
-                                      Expanded(
-                                        child: Column(
-                                          crossAxisAlignment: CrossAxisAlignment.start,
-                                          children: [
-                                            Text(
-                                              t.title,
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: TextStyle(
-                                                fontSize: 13,
-                                                fontWeight: FontWeight.w500,
-                                                color: p.textPrimary,
-                                              ),
-                                            ),
-                                            Text(
-                                              t.artist,
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: TextStyle(fontSize: 11, color: p.textSecondary),
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                      TrackMoreButton(
-                                        track: t,
-                                        isHistoryItem: recentlyPlayed.isNotEmpty,
-                                      ),
-                                    ],
-                                  ),
-                                ],
-                              ),
-                            ),
                           ),
                         );
                       },
@@ -375,6 +322,113 @@ class _DenseTrackRow extends ConsumerWidget {
         ),
       ),
     ),
+    );
+  }
+}
+
+class _RecentTrackCard extends StatefulWidget {
+  const _RecentTrackCard({
+    required this.track,
+    required this.isHistoryItem,
+    required this.onPlay,
+    required this.onRemoveHistory,
+    required this.onContextMenu,
+  });
+
+  final SonaTrack track;
+  final bool isHistoryItem;
+  final VoidCallback onPlay;
+  final VoidCallback onRemoveHistory;
+  final void Function(Offset globalPosition) onContextMenu;
+
+  @override
+  State<_RecentTrackCard> createState() => _RecentTrackCardState();
+}
+
+class _RecentTrackCardState extends State<_RecentTrackCard> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.palette;
+    final t = widget.track;
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        onSecondaryTapDown: (d) => widget.onContextMenu(d.globalPosition),
+        child: InkWell(
+          onTap: widget.onPlay,
+          borderRadius: BorderRadius.circular(12),
+          child: SizedBox(
+            width: 144,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Stack(
+                  children: [
+                    SonaArtwork(url: t.effectiveArtworkUrl, size: 144, borderRadius: 12),
+                    if (_hovered && widget.isHistoryItem)
+                      Positioned(
+                        top: 6,
+                        right: 6,
+                        child: Tooltip(
+                          message: 'Убрать из истории',
+                          child: InkWell(
+                            onTap: widget.onRemoveHistory,
+                            borderRadius: BorderRadius.circular(999),
+                            child: Container(
+                              width: 24,
+                              height: 24,
+                              decoration: BoxDecoration(
+                                color: Colors.black.withAlpha(185),
+                                shape: BoxShape.circle,
+                              ),
+                              alignment: Alignment.center,
+                              child: const Icon(Icons.close, size: 14, color: Colors.white),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            t.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w500,
+                              color: p.textPrimary,
+                            ),
+                          ),
+                          Text(
+                            t.artist,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 11, color: p.textSecondary),
+                          ),
+                        ],
+                      ),
+                    ),
+                    TrackMoreButton(
+                      track: t,
+                      isHistoryItem: widget.isHistoryItem,
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
