@@ -298,23 +298,42 @@ class _DenseTrackRow extends ConsumerWidget {
                 mainAxisAlignment: MainAxisAlignment.end,
                 children: [
                   if (track.isOfflineAvailable)
-                    Icon(Icons.check_circle, size: 16, color: p.statusGreen)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      child: Icon(Icons.check_circle, size: 16, color: p.statusGreen),
+                    )
                   else
                     IconButton(
                       onPressed: onDownload,
+                      padding: EdgeInsets.zero,
+                      style: IconButton.styleFrom(
+                        minimumSize: const Size(32, 32),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        padding: EdgeInsets.zero,
+                      ),
+                      constraints: const BoxConstraints.tightFor(width: 32, height: 32),
                       icon: Icon(Icons.download_outlined, size: 16, color: p.textSecondary),
-                      visualDensity: VisualDensity.compact,
                     ),
                   IconButton(
                     onPressed: onFavorite,
+                    padding: EdgeInsets.zero,
+                    style: IconButton.styleFrom(
+                      minimumSize: const Size(32, 32),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      padding: EdgeInsets.zero,
+                    ),
+                    constraints: const BoxConstraints.tightFor(width: 32, height: 32),
                     icon: Icon(
                       track.isFavorite ? Icons.favorite : Icons.favorite_border,
                       size: 16,
                       color: track.isFavorite ? p.accent : p.textSecondary,
                     ),
-                    visualDensity: VisualDensity.compact,
                   ),
-                  TrackMoreButton(track: track),
+                  SizedBox(
+                    width: 32,
+                    height: 32,
+                    child: TrackMoreButton(track: track),
+                  ),
                 ],
               ),
             ),

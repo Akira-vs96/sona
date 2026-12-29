@@ -109,6 +109,10 @@ class DownloadManager {
   final ValueNotifier<Map<String, DownloadTaskState>> tasks = ValueNotifier(const {});
   String? _cacheDirPath;
 
+  void setCacheDirForTest(String? path) {
+    _cacheDirPath = path;
+  }
+
   Future<String> getCacheDirectory() async {
     if (_cacheDirPath != null) return _cacheDirPath!;
     final base = await getApplicationSupportDirectory();

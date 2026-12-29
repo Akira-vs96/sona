@@ -275,6 +275,12 @@ class TrackMoreButton extends ConsumerWidget {
     return PopupMenuButton<_TrackMenuAction>(
       tooltip: 'Действия с треком',
       padding: EdgeInsets.zero,
+      constraints: const BoxConstraints(minWidth: 200),
+      style: IconButton.styleFrom(
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        minimumSize: const Size(32, 32),
+        padding: EdgeInsets.zero,
+      ),
       icon: Icon(Icons.more_vert, size: iconSize, color: p.textSecondary),
       onSelected: (action) => _handleTrackMenuAction(
         context,
