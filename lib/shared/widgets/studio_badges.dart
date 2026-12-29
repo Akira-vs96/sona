@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:sona/core/models/sona_models.dart';
+import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
 import 'package:sona/core/utils/ru_plurals.dart';
 
@@ -125,11 +127,13 @@ class CloudQuotaBar extends StatelessWidget {
     required this.quota,
     this.onRefresh,
     this.maxWidth = 220,
+    this.compact = false,
   });
 
   final CloudQuotaInfo? quota;
   final VoidCallback? onRefresh;
   final double maxWidth;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -138,9 +142,11 @@ class CloudQuotaBar extends StatelessWidget {
     final usedGb = (q?.usedGb ?? 0.0).toStringAsFixed(2);
     final limitGb = (q?.limitGb ?? 5.5).toStringAsFixed(1);
     final countLabel = q != null ? ' • ${formatTrackCountRu(q.trackCount)}' : '';
-    final label = q != null
-        ? 'Облако (R2): $usedGb / $limitGb ГБ$countLabel'
-        : 'Облако (R2): загрузка квоты...';
+    final label = compact
+        ? (q != null ? 'R2: $usedGb / $limitGb ГБ' : 'R2: загрузка...')
+        : (q != null
+            ? 'Облако (R2): $usedGb / $limitGb ГБ$countLabel'
+            : 'Облако (R2): загрузка квоты...');
     return ConstrainedBox(
       constraints: BoxConstraints(maxWidth: maxWidth),
       child: Column(
@@ -180,5 +186,48 @@ class CloudQuotaBar extends StatelessWidget {
         ],
       ),
     );
+  }
+}
+
+/// Shows a confirmation dialog listing cloud tracks that already exist locally
+/// or offline on this device, and removes only their R2 copies when confirmed.
+Future<void> showReclaimCloudDialog(BuildContext context, WidgetRef ref) async {
+  final controller = ref.read(sonaControllerProvider.notifier);
+  final reclaimable = await controller.getReclaimableCloudTracks();
+  if (!context.mounted) return;
+  if (reclaimable.isEmpty) {
+    controller.showToast('Нет облачных треков, которые уже сохранены на этом устройстве');
+    return;
+  }
+  final totalBytes = reclaimable.fold<int>(
+    0,
+    (sum, t) => sum + (t.cloudSizeBytes > 0 ? t.cloudSizeBytes : t.fileSizeBytes),
+  );
+  final sizeLabel = totalBytes >= 1000 * 1000 * 1000
+      ? '${(totalBytes / 1e9).toStringAsFixed(2)} ГБ'
+      : '${(totalBytes / 1e6).toStringAsFixed(1)} МБ';
+
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('Освободить облако R2'),
+      content: Text(
+        'Найдено ${formatTrackCountRu(reclaimable.length)} (~$sizeLabel), которые уже есть локально или скачаны на этом устройстве.\n\n'
+        'Файлы и обложки на дисках устройств НЕ будут удалены — освободится только место в облаке R2.',
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(ctx).pop(false),
+          child: const Text('Отмена'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(ctx).pop(true),
+          child: const Text('Освободить'),
+        ),
+      ],
+    ),
+  );
+  if (confirmed == true) {
+    await controller.reclaimCloudSpace(reclaimable);
   }
 }

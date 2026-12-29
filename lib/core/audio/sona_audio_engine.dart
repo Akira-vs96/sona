@@ -65,8 +65,9 @@ class SonaAudioEngine {
   double _volumeBeforeMute = 0.85;
   int _playRequestSeq = 0;
   String? _currentStreamRouteName;
-  bool _retriedCurrentTrack = false;
+  final Set<String> _failedStreamRoutes = {};
   bool _isRetryingStream = false;
+  static const int _maxFallbackRetries = 4;
   List<SonaTrack> _originalQueue = const [];
   final List<VoidCallback> _metadataListeners = [];
 
@@ -75,6 +76,7 @@ class SonaAudioEngine {
   final ValueNotifier<bool> isPlaying = ValueNotifier(false);
   final ValueNotifier<bool> isBuffering = ValueNotifier(false);
   final ValueNotifier<PlaybackProgress> progress = ValueNotifier(PlaybackProgress.zero);
+  final ValueNotifier<Duration> currentDuration = ValueNotifier(Duration.zero);
   final ValueNotifier<double> volume = ValueNotifier(0.85);
   final ValueNotifier<bool> shuffle = ValueNotifier(false);
   final ValueNotifier<SonaRepeatMode> repeatMode = ValueNotifier(SonaRepeatMode.off);
@@ -95,10 +97,13 @@ class SonaAudioEngine {
   Duration _lastKnownPosition = Duration.zero;
   Duration _lastKnownDuration = Duration.zero;
 
+  Duration get currentPosition => _lastKnownPosition;
+
   VoidCallback? onTrackStarted;
   VoidCallback? onPlaybackPaused;
   VoidCallback? onMetadataChanged;
   void Function(String message)? onPlaybackError;
+  void Function(SonaTrack track)? onRemoteLocalTrackUnavailable;
   void Function(SonaTrack track)? onTrackMetadataResolved;
   Future<ResolvedStream?> Function(SonaTrack track)? onResolveCloudStream;
   Future<void> Function(Map<String, String> batch)? onPersistSettings;
@@ -363,6 +368,7 @@ class SonaAudioEngine {
               currentIndex.value = idx;
               currentTrack.value = track;
               _lastKnownDuration = Duration(milliseconds: track.durationMs);
+              currentDuration.value = _lastKnownDuration;
               _lastKnownPosition = Duration(
                 milliseconds: posMs.clamp(0, track.durationMs > 0 ? track.durationMs : posMs),
               );
@@ -453,6 +459,13 @@ class SonaAudioEngine {
 
       _subs.add(player.stream.duration.listen((dur) {
         _lastKnownDuration = dur;
+        currentDuration.value = dur;
+        if (dur > Duration.zero) {
+          final cur = currentTrack.value;
+          if (cur != null && cur.durationMs <= 0) {
+            currentTrack.value = cur.copyWith(durationMs: dur.inMilliseconds);
+          }
+        }
         if (lifecycle.isUiActive.value) {
           progress.value = PlaybackProgress(position: _lastKnownPosition, duration: dur);
         }
@@ -521,6 +534,13 @@ class SonaAudioEngine {
       },
       onDurationChanged: (dur) {
         _lastKnownDuration = dur;
+        currentDuration.value = dur;
+        if (dur > Duration.zero) {
+          final cur = currentTrack.value;
+          if (cur != null && cur.durationMs <= 0) {
+            currentTrack.value = cur.copyWith(durationMs: dur.inMilliseconds);
+          }
+        }
         if (lifecycle.isUiActive.value) {
           progress.value = PlaybackProgress(position: _lastKnownPosition, duration: dur);
         }
@@ -610,10 +630,17 @@ class SonaAudioEngine {
         track!.playableLocalUri!.isNotEmpty &&
         File(track.playableLocalUri!).existsSync();
 
-    if (track != null && !isLocalFile && !_retriedCurrentTrack && !_isRetryingStream) {
-      _retriedCurrentTrack = true;
+    if (track != null &&
+        !isLocalFile &&
+        _failedStreamRoutes.length < _maxFallbackRetries &&
+        !_isRetryingStream) {
       _isRetryingStream = true;
       final failedRoute = _currentStreamRouteName;
+      if (failedRoute != null && failedRoute.isNotEmpty) {
+        _failedStreamRoutes.add(failedRoute);
+      } else {
+        _failedStreamRoutes.add('unknown_${_failedStreamRoutes.length}');
+      }
       final reqSeq = _playRequestSeq;
       try {
         final ResolvedStream? resolved;
@@ -621,11 +648,10 @@ class SonaAudioEngine {
           resolved = await onResolveCloudStream!(track);
         } else {
           musicSource.invalidateStreamCache(track, failedRoute: failedRoute);
-          final exclude = <String>{if (failedRoute != null && failedRoute.isNotEmpty) failedRoute};
           resolved = await musicSource.resolveStream(
             track,
             streamingQuality.value,
-            excludeRoutes: exclude,
+            excludeRoutes: Set<String>.from(_failedStreamRoutes),
           );
         }
         if (reqSeq != _playRequestSeq) return;
@@ -685,7 +711,7 @@ class SonaAudioEngine {
     Duration initialPosition = Duration.zero,
   }) async {
     final reqSeq = ++_playRequestSeq;
-    _retriedCurrentTrack = false;
+    _failedStreamRoutes.clear();
     _isRetryingStream = false;
     _currentStreamRouteName = null;
 
@@ -721,6 +747,7 @@ class SonaAudioEngine {
     lastPlaybackInteractionAt = DateTime.now();
     _lastKnownPosition = initialPosition;
     _lastKnownDuration = Duration(milliseconds: track.durationMs);
+    currentDuration.value = _lastKnownDuration;
     progress.value = PlaybackProgress(
       position: initialPosition,
       duration: _lastKnownDuration,
@@ -735,6 +762,18 @@ class SonaAudioEngine {
     SonaTrack effectiveTrack = track;
     if (localUri != null && localUri.isNotEmpty && File(localUri).existsSync()) {
       targetUri = localUri;
+    } else if (track.sourceType == TrackSourceType.local && !track.cloudSynced) {
+      isPlaying.value = false;
+      isBuffering.value = false;
+      if (onRemoteLocalTrackUnavailable != null) {
+        onRemoteLocalTrackUnavailable!(track);
+      } else {
+        onPlaybackError?.call(
+          'Локальный трек с другого устройства: загрузите в облако на ПК или найдите онлайн',
+        );
+      }
+      _notifyMetadataChanged();
+      return;
     } else if (track.cloudSynced && onResolveCloudStream != null) {
       isBuffering.value = true;
       try {
@@ -784,6 +823,7 @@ class SonaAudioEngine {
 
     if (targetUri == null || targetUri.isEmpty) {
       isPlaying.value = false;
+      debugPrint('SonaAudioEngine: all stream sources failed for "${track.title}" (${track.id})');
       onPlaybackError?.call('Не удалось загрузить аудиопоток: все источники недоступны');
       _notifyMetadataChanged();
       return;
@@ -1198,6 +1238,7 @@ class SonaAudioEngine {
     isPlaying.dispose();
     isBuffering.dispose();
     progress.dispose();
+    currentDuration.dispose();
     volume.dispose();
     shuffle.dispose();
     repeatMode.dispose();

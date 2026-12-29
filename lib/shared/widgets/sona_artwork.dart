@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -53,6 +54,7 @@ class SonaArtwork extends StatelessWidget {
       if (cached != null) {
         provider = ResizeImage(FileImage(cached), width: decodePx, height: decodePx);
       } else {
+        unawaited(ArtworkCache.cacheArtwork(u));
         provider = ResizeImage(
           NetworkImage(u, headers: ArtworkCache.headersForUrl(u)),
           width: decodePx,

@@ -141,7 +141,7 @@ class _DesktopNowPlayingScreenState extends ConsumerState<DesktopNowPlayingScree
                             return Column(
                               mainAxisAlignment: MainAxisAlignment.center,
                               children: [
-                                SonaArtwork(url: track.artworkUrl, size: artSize, borderRadius: 10),
+                                SonaArtwork(url: track.effectiveArtworkUrl, size: artSize, borderRadius: 10),
                                 const SizedBox(height: 18),
                           Row(
                             children: [
@@ -347,7 +347,7 @@ class _DesktopNowPlayingScreenState extends ConsumerState<DesktopNowPlayingScree
                                   key: ValueKey('${t.id}_$i'),
                                   dense: true,
                                   onTap: () => audio.playTrack(t, queueIndex: i),
-                                  leading: SonaArtwork(url: t.artworkUrl, size: 34, borderRadius: 4),
+                                  leading: SonaArtwork(url: t.effectiveArtworkUrl, size: 34, borderRadius: 4),
                                   title: Text(
                                     t.title,
                                     maxLines: 1,

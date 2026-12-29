@@ -29,11 +29,15 @@ class _SonaToastOverlayState extends ConsumerState<SonaToastOverlay> {
     super.dispose();
   }
 
-  void _scheduleDismiss(int id) {
+  void _scheduleDismiss(SonaToast toast) {
+    final id = toast.id;
     if (_lastToastId == id) return;
     _lastToastId = id;
     _timer?.cancel();
-    _timer = Timer(const Duration(milliseconds: 3500), () {
+    final duration = toast.actionLabel != null
+        ? const Duration(seconds: 7)
+        : const Duration(milliseconds: 3500);
+    _timer = Timer(duration, () {
       if (!mounted) return;
       final current = ref.read(sonaControllerProvider).toast;
       if (current?.id == id) {
@@ -47,7 +51,7 @@ class _SonaToastOverlayState extends ConsumerState<SonaToastOverlay> {
     final toast = ref.watch(sonaControllerProvider.select((s) => s.toast));
     if (toast == null) return const SizedBox.shrink();
 
-    _scheduleDismiss(toast.id);
+    _scheduleDismiss(toast);
     final p = context.palette;
     final dotColor = toast.isError
         ? p.accent
@@ -80,12 +84,32 @@ class _SonaToastOverlayState extends ConsumerState<SonaToastOverlay> {
             Flexible(
               child: Text(
                 toast.message,
-                maxLines: 2,
+                maxLines: 3,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(fontSize: 12, color: p.textPrimary, height: 1.3),
               ),
             ),
-            const SizedBox(width: 8),
+            if (toast.actionLabel != null && toast.onAction != null) ...[
+              const SizedBox(width: 8),
+              TextButton(
+                style: TextButton.styleFrom(
+                  foregroundColor: p.accent,
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: () {
+                  final action = toast.onAction!;
+                  ref.read(sonaControllerProvider.notifier).dismissToast();
+                  action();
+                },
+                child: Text(
+                  toast.actionLabel!,
+                  style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+                ),
+              ),
+            ],
+            const SizedBox(width: 6),
             InkWell(
               onTap: () => ref.read(sonaControllerProvider.notifier).dismissToast(),
               borderRadius: BorderRadius.circular(4),

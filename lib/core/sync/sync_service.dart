@@ -385,9 +385,9 @@ class SyncService {
       final deletedAtMs = _parseIsoMs(f['deleted_at']);
       await db.applyRemoteFavorite(
         trackId: trackId,
-        title: (f['title'] as String?) ?? 'Track',
-        artist: (f['artist'] as String?) ?? 'Unknown Artist',
-        album: (f['album'] as String?) ?? 'Album',
+        title: (f['title'] as String?) ?? '',
+        artist: (f['artist'] as String?) ?? '',
+        album: (f['album'] as String?) ?? '',
         durationMs: (f['duration_ms'] as num?)?.toInt() ?? 0,
         format: (f['format'] as String?) ?? 'OPUS',
         artworkUrl: f['artwork_url'] as String?,

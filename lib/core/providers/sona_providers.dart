@@ -42,12 +42,16 @@ class SonaToast {
     required this.message,
     this.isError = false,
     this.isSuccess = false,
+    this.actionLabel,
+    this.onAction,
   });
 
   final int id;
   final String message;
   final bool isError;
   final bool isSuccess;
+  final String? actionLabel;
+  final VoidCallback? onAction;
 }
 
 class SonaAppState {
@@ -56,6 +60,7 @@ class SonaAppState {
     this.themeMode = SonaThemeMode.dark,
     this.offlineMode = false,
     this.autoCachePlayed = false,
+    this.autoCleanupCloudAfterDownload = false,
     this.cacheLimitGb = 4.0,
     this.cachedBytes = 0,
     this.cachePath = '',
@@ -94,6 +99,7 @@ class SonaAppState {
   final SonaThemeMode themeMode;
   final bool offlineMode;
   final bool autoCachePlayed;
+  final bool autoCleanupCloudAfterDownload;
   final double cacheLimitGb;
   final int cachedBytes;
   final String cachePath;
@@ -160,6 +166,7 @@ class SonaAppState {
     SonaThemeMode? themeMode,
     bool? offlineMode,
     bool? autoCachePlayed,
+    bool? autoCleanupCloudAfterDownload,
     double? cacheLimitGb,
     int? cachedBytes,
     String? cachePath,
@@ -202,6 +209,8 @@ class SonaAppState {
       themeMode: themeMode ?? this.themeMode,
       offlineMode: offlineMode ?? this.offlineMode,
       autoCachePlayed: autoCachePlayed ?? this.autoCachePlayed,
+      autoCleanupCloudAfterDownload:
+          autoCleanupCloudAfterDownload ?? this.autoCleanupCloudAfterDownload,
       cacheLimitGb: cacheLimitGb ?? this.cacheLimitGb,
       cachedBytes: cachedBytes ?? this.cachedBytes,
       cachePath: cachePath ?? this.cachePath,
@@ -363,6 +372,14 @@ class SonaController extends StateNotifier<SonaAppState> {
     services.audio.onTrackStarted = _handleTrackStarted;
     services.audio.onPlaybackPaused = _handlePlaybackPaused;
     services.audio.onPlaybackError = (msg) => showToast(msg, isError: true);
+    services.audio.onRemoteLocalTrackUnavailable = (track) {
+      showToast(
+        'Локальный трек с другого устройства: загрузите в облако на ПК или найдите онлайн',
+        isError: true,
+        actionLabel: 'Найти онлайн-версию',
+        onAction: () => openOnlineSearchForTrack(track),
+      );
+    };
     services.audio.onTrackMetadataResolved = (t) => unawaited(services.db.upsertTrack(t));
     services.audio.onSettingsPersisted = (batch) {
       if (batch.keys.any(SyncService.shouldTriggerAutoSyncForKey)) {
@@ -393,6 +410,21 @@ class SonaController extends StateNotifier<SonaAppState> {
         services.cloud.resolveCloudStream(track, serverUrl: state.sync.serverUrl);
     services.downloads.onResolveCloudStream = (track) =>
         services.cloud.resolveCloudStream(track, serverUrl: state.sync.serverUrl);
+    services.downloads.onCloudTrackDownloaded = (track) async {
+      if (!state.autoCleanupCloudAfterDownload ||
+          !state.sync.isAuthenticated ||
+          state.offlineMode) {
+        return;
+      }
+      try {
+        final quota =
+            await services.cloud.deleteCloudTrack(track, serverUrl: state.sync.serverUrl);
+        state = state.copyWith(cloudQuota: quota);
+        await refreshLibrary();
+      } catch (e) {
+        debugPrint('Auto-cleanup cloud track failed for ${track.id}: $e');
+      }
+    };
     ArtworkCache.setAuthHeaderProvider((url) {
       final token = _cachedCloudJwt;
       final base = _cachedCloudServerUrl;
@@ -534,7 +566,13 @@ class SonaController extends StateNotifier<SonaAppState> {
     state = state.copyWith(clearRemotePlaybackOffer: true);
   }
 
-  void showToast(String message, {bool isError = false, bool isSuccess = false}) {
+  void showToast(
+    String message, {
+    bool isError = false,
+    bool isSuccess = false,
+    String? actionLabel,
+    VoidCallback? onAction,
+  }) {
     final nextId = ++_toastSeq;
     state = state.copyWith(
       statusMessage: message,
@@ -543,8 +581,23 @@ class SonaController extends StateNotifier<SonaAppState> {
         message: message,
         isError: isError,
         isSuccess: isSuccess,
+        actionLabel: actionLabel,
+        onAction: onAction,
       ),
     );
+  }
+
+  void openOnlineSearchForTrack(SonaTrack track) {
+    final parts = <String>[
+      if (track.artist.trim().isNotEmpty && track.artist != 'Unknown Artist') track.artist.trim(),
+      if (track.title.trim().isNotEmpty && track.title != 'Track') track.title.trim(),
+    ];
+    final query = parts.join(' ');
+    navigateDesktop(DesktopRoute.search);
+    setMobileTab(MobileTab.search);
+    if (query.isNotEmpty) {
+      unawaited(search(query));
+    }
   }
 
   void dismissToast() {
@@ -569,6 +622,7 @@ class SonaController extends StateNotifier<SonaAppState> {
     );
     final offlineMode = settings['offline_mode'] == '1';
     final autoCache = settings['auto_cache'] == '1';
+    final autoCleanupCloud = settings['cloud_auto_cleanup_after_download'] == '1';
     final minToTray = (settings['minimize_to_tray'] ?? '1') == '1';
     final limitGb = double.tryParse(settings['cache_limit_gb'] ?? '4.0') ?? 4.0;
     services.tray?.minimizeToTrayOnClose = minToTray;
@@ -585,6 +639,7 @@ class SonaController extends StateNotifier<SonaAppState> {
       themeMode: themeMode,
       offlineMode: offlineMode,
       autoCachePlayed: autoCache,
+      autoCleanupCloudAfterDownload: autoCleanupCloud,
       minimizeToTray: minToTray,
       cacheLimitGb: limitGb,
       cachedBytes: cachedBytes,
@@ -1434,6 +1489,67 @@ class SonaController extends StateNotifier<SonaAppState> {
     await uploadTracksToCloud(tracks);
   }
 
+  Future<void> setAutoCleanupCloudAfterDownload(bool enabled) async {
+    state = state.copyWith(autoCleanupCloudAfterDownload: enabled);
+    await services.db.setSetting('cloud_auto_cleanup_after_download', enabled ? '1' : '0');
+  }
+
+  Future<List<SonaTrack>> getReclaimableCloudTracks() async {
+    final candidates = await services.db.getReclaimableCloudTracks();
+    return candidates.where((t) {
+      final local = t.localPath;
+      if (local != null && local.isNotEmpty && File(local).existsSync()) return true;
+      final cached = t.cachedPath;
+      if (t.isDownloaded && cached != null && cached.isNotEmpty && File(cached).existsSync()) {
+        return true;
+      }
+      return false;
+    }).toList(growable: false);
+  }
+
+  Future<int> reclaimCloudSpace(List<SonaTrack> tracks) async {
+    if (!state.sync.isAuthenticated) {
+      showToast('Войдите в аккаунт для управления облаком', isError: true);
+      return 0;
+    }
+    if (state.offlineMode) {
+      showToast('Отключите оффлайн-режим для освобождения облака', isError: true);
+      return 0;
+    }
+    if (tracks.isEmpty) return 0;
+
+    var freed = 0;
+    CloudQuotaInfo? latestQuota = state.cloudQuota;
+    for (final t in tracks) {
+      try {
+        // Ensure artwork is cached locally before deleting the R2 object.
+        final art = t.effectiveArtworkUrl;
+        if (art != null && art.contains('/api/v1/cloud/artwork/')) {
+          final cachedArt = await ArtworkCache.cacheArtwork(art);
+          if (cachedArt != null) {
+            await services.db.setLocalArtworkUrl(t.id, cachedArt);
+          }
+        }
+        latestQuota = await services.cloud.deleteCloudTrack(t, serverUrl: state.sync.serverUrl);
+        freed++;
+      } catch (e) {
+        debugPrint('Reclaim cloud track failed for ${t.id}: $e');
+      }
+    }
+    if (latestQuota != null) {
+      state = state.copyWith(cloudQuota: latestQuota);
+    }
+    await refreshLibrary();
+    showToast(
+      freed > 0
+          ? 'Освобождено в облаке: ${formatTrackCountRu(freed)} (локальные файлы сохранены)'
+          : 'Не удалось освободить место в облаке',
+      isSuccess: freed > 0,
+      isError: freed == 0,
+    );
+    return freed;
+  }
+
   Future<void> deleteTrackFromCloud(SonaTrack track) async {
     if (!state.sync.isAuthenticated) return;
     try {
@@ -1533,7 +1649,11 @@ class SonaController extends StateNotifier<SonaAppState> {
               'album': curTrack.album,
               'duration_ms': curTrack.durationMs,
               'format': curTrack.format,
-              if (curTrack.artworkUrl != null) 'artwork_url': curTrack.artworkUrl,
+              if (SonaTrack.sanitizeRemoteArtworkUrl(curTrack.artworkUrl,
+                      cloudArtworkUrl: curTrack.cloudArtworkUrl) !=
+                  null)
+                'artwork_url': SonaTrack.sanitizeRemoteArtworkUrl(curTrack.artworkUrl,
+                    cloudArtworkUrl: curTrack.cloudArtworkUrl),
             },
             'queue_ids': services.audio.queue.value.map((t) => t.id).take(50).toList(growable: false),
           }),

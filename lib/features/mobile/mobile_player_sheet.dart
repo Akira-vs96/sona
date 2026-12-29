@@ -104,7 +104,7 @@ class MobilePlayerScreen extends ConsumerWidget {
                     ],
                   ),
                   if (isShort) const SizedBox(height: 12) else const Spacer(),
-                  SonaArtwork(url: track.artworkUrl, size: artSize, borderRadius: 12),
+                  SonaArtwork(url: track.effectiveArtworkUrl, size: artSize, borderRadius: 12),
                   const SizedBox(height: 20),
                   Row(
                     children: [
@@ -275,7 +275,7 @@ class _MobileLyricsQueueScreenState extends ConsumerState<MobileLyricsQueueScree
                 decoration: BoxDecoration(border: Border(bottom: BorderSide(color: p.border))),
                 child: Row(
                   children: [
-                    SonaArtwork(url: track.artworkUrl, size: 40, borderRadius: 6),
+                    SonaArtwork(url: track.effectiveArtworkUrl, size: 40, borderRadius: 6),
                     const SizedBox(width: 10),
                     Expanded(
                       child: Column(
@@ -346,7 +346,7 @@ class _MobileLyricsQueueScreenState extends ConsumerState<MobileLyricsQueueScree
                                   return ListTile(
                                     key: ValueKey('mq_${t.id}_$i'),
                                     onTap: () => audio.playTrack(t, queueIndex: i),
-                                    leading: SonaArtwork(url: t.artworkUrl, size: 36, borderRadius: 4),
+                                    leading: SonaArtwork(url: t.effectiveArtworkUrl, size: 36, borderRadius: 4),
                                     title: Text(
                                       t.title,
                                       maxLines: 1,

@@ -949,15 +949,25 @@ async function handleDeltaSync(request, env) {
     }
   }
 
+function sanitizeArtworkUrl(url) {
+  if (typeof url !== "string") return null;
+  const trimmed = url.trim();
+  return /^https?:\/\//i.test(trimmed) ? trimmed : null;
+}
+
   for (const fav of body.favorites || []) {
     stmts.push(
       env.DB.prepare(
         `INSERT INTO favorites (user_id, track_id, title, artist, album, duration_ms, format, artwork_url, updated_at, deleted_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(user_id, track_id) DO UPDATE SET
-           title = excluded.title, artist = excluded.artist, album = excluded.album,
-           duration_ms = excluded.duration_ms, format = excluded.format,
-           artwork_url = excluded.artwork_url, updated_at = excluded.updated_at,
+           title = CASE WHEN excluded.title != '' AND excluded.title != 'Track' THEN excluded.title ELSE favorites.title END,
+           artist = CASE WHEN excluded.artist != '' AND excluded.artist != 'Unknown Artist' THEN excluded.artist ELSE favorites.artist END,
+           album = CASE WHEN excluded.album != '' AND excluded.album != 'Album' THEN excluded.album ELSE favorites.album END,
+           duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE favorites.duration_ms END,
+           format = CASE WHEN excluded.format != '' THEN excluded.format ELSE favorites.format END,
+           artwork_url = COALESCE(excluded.artwork_url, favorites.artwork_url),
+           updated_at = excluded.updated_at,
            deleted_at = excluded.deleted_at
          WHERE excluded.updated_at >= favorites.updated_at`,
       ).bind(
@@ -968,7 +978,7 @@ async function handleDeltaSync(request, env) {
         fav.album || "",
         fav.duration_ms || 0,
         fav.format || "OPUS",
-        fav.artwork_url || null,
+        sanitizeArtworkUrl(fav.artwork_url),
         fav.updated_at || now,
         fav.deleted_at || null,
       ),
@@ -1017,7 +1027,7 @@ async function handleDeltaSync(request, env) {
         pt.artist || "",
         pt.album || "",
         pt.duration_ms || 0,
-        pt.artwork_url || null,
+        sanitizeArtworkUrl(pt.artwork_url),
         pt.source_type || "online",
         pt.format || "OPUS",
         pt.updated_at || now,
@@ -1058,7 +1068,7 @@ async function handleDeltaSync(request, env) {
         h.artist || "",
         h.album || "",
         h.duration_ms || 0,
-        h.artwork_url || null,
+        sanitizeArtworkUrl(h.artwork_url),
         h.source_type || "online",
         h.format || "OPUS",
         h.updated_at || now,

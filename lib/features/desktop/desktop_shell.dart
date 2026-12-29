@@ -660,7 +660,7 @@ class _DesktopPlayerBar extends ConsumerWidget {
                   borderRadius: BorderRadius.circular(6),
                   child: Row(
                     children: [
-                      SonaArtwork(url: track.artworkUrl, size: 46, borderRadius: 6),
+                      SonaArtwork(url: track.effectiveArtworkUrl, size: 46, borderRadius: 6),
                       const SizedBox(width: 12),
                       Expanded(
                         child: Column(

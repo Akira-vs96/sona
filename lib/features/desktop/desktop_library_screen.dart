@@ -141,12 +141,19 @@ class _DesktopLibraryScreenState extends ConsumerState<DesktopLibraryScreen> {
                     ),
                   ],
                 ),
-                if (isAuth)
+                if (isAuth) ...[
                   CloudQuotaBar(
                     quota: cloudQuota,
                     onRefresh: controller.refreshCloudQuota,
-                    maxWidth: 220,
+                    maxWidth: 190,
+                    compact: true,
                   ),
+                  TextButton.icon(
+                    onPressed: () => showReclaimCloudDialog(context, ref),
+                    icon: const Icon(Icons.cleaning_services_outlined, size: 15),
+                    label: const Text('Освободить облако', style: TextStyle(fontSize: 12)),
+                  ),
+                ],
                 Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [

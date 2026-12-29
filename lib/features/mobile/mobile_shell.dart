@@ -93,7 +93,7 @@ class MobileShell extends ConsumerWidget {
                           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                           child: Row(
                             children: [
-                              SonaArtwork(url: track.artworkUrl, size: 40, borderRadius: 6),
+                              SonaArtwork(url: track.effectiveArtworkUrl, size: 40, borderRadius: 6),
                               const SizedBox(width: 10),
                               Expanded(
                                 child: Column(

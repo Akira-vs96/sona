@@ -75,13 +75,16 @@ class ArtworkCache {
     return null;
   }
 
+  static final Set<String> _inFlight = {};
+
   static Future<String?> cacheArtwork(String? url, {Dio? dio}) async {
     if (!_isRemoteUrl(url)) return null;
+    if (!_inFlight.add(url!)) return lookupSync(url)?.path;
     try {
       final existing = lookupSync(url);
       if (existing != null) return existing.path;
       final dir = await init();
-      final hash = _hashUrl(url!);
+      final hash = _hashUrl(url);
       final ext = _extFromUrl(url);
       final targetPath = p.join(dir, '$hash$ext');
       final tmpPath = '$targetPath.part';
@@ -102,7 +105,10 @@ class ArtworkCache {
         return targetPath;
       }
       if (await tmp.exists()) await tmp.delete();
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      _inFlight.remove(url);
+    }
     return null;
   }
 

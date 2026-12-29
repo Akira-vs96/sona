@@ -15,6 +15,7 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
+import java.util.zip.GZIPInputStream
 
 class MainActivity : AudioServiceActivity() {
     private val executor = Executors.newCachedThreadPool()
@@ -91,18 +92,23 @@ class MainActivity : AudioServiceActivity() {
                             try {
                                 val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                                     requestMethod = "POST"
-                                    connectTimeout = 8000
-                                    readTimeout = 8000
+                                    connectTimeout = 12000
+                                    readTimeout = 12000
                                     doOutput = true
                                     headers.forEach { (k, v) -> setRequestProperty(k, v) }
                                 }
                                 conn.outputStream.use { os ->
                                     os.write(bodyStr.toByteArray(Charsets.UTF_8))
                                 }
-                                val stream = if (conn.responseCode in 200..299) {
+                                val rawStream = if (conn.responseCode in 200..299) {
                                     conn.inputStream
                                 } else {
                                     conn.errorStream
+                                }
+                                val stream = if (rawStream != null && conn.contentEncoding.equals("gzip", ignoreCase = true)) {
+                                    GZIPInputStream(rawStream)
+                                } else {
+                                    rawStream
                                 }
                                 val response = stream?.use {
                                     BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText()
@@ -125,18 +131,23 @@ class MainActivity : AudioServiceActivity() {
                                 val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                                     requestMethod = "GET"
                                     instanceFollowRedirects = true
-                                    connectTimeout = 8000
-                                    readTimeout = 8000
+                                    connectTimeout = 12000
+                                    readTimeout = 12000
                                     headers.forEach { (k, v) -> setRequestProperty(k, v) }
                                 }
                                 val statusCode = conn.responseCode
                                 val cookies = conn.headerFields.entries
                                     .filter { (key, _) -> key != null && key.equals("Set-Cookie", ignoreCase = true) }
                                     .flatMap { (_, values) -> values ?: emptyList() }
-                                val stream = if (statusCode in 200..299) {
+                                val rawStream = if (statusCode in 200..299) {
                                     conn.inputStream
                                 } else {
                                     conn.errorStream
+                                }
+                                val stream = if (rawStream != null && conn.contentEncoding.equals("gzip", ignoreCase = true)) {
+                                    GZIPInputStream(rawStream)
+                                } else {
+                                    rawStream
                                 }
                                 val response = stream?.use {
                                     BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText()

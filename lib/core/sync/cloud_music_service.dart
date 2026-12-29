@@ -200,6 +200,12 @@ class CloudMusicService {
           if (await artFile.exists()) {
             final artLen = await artFile.length();
             if (artLen > 0 && artLen <= maxArtworkBytes) {
+              final artExt = p.extension(artPath).toLowerCase();
+              final artMime = switch (artExt) {
+                '.png' => 'image/png',
+                '.webp' => 'image/webp',
+                _ => 'image/jpeg',
+              };
               try {
                 await sync.runAuthenticated<Response<dynamic>>(base, (token) {
                   return _dio.put<dynamic>(
@@ -208,15 +214,15 @@ class CloudMusicService {
                     options: Options(
                       headers: {
                         'Authorization': 'Bearer $token',
-                        'Content-Type': 'image/jpeg',
+                        'Content-Type': artMime,
                         'Content-Length': artLen.toString(),
                       },
                     ),
                   );
                 });
                 cloudArtUrl = '$base/api/v1/cloud/artwork/$encodedId';
-              } catch (_) {
-                // Artwork upload is best-effort
+              } catch (e) {
+                debugPrint('Cloud artwork upload warning for ${track.id}: $e');
               }
             }
           }

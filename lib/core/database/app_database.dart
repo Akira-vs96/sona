@@ -196,6 +196,21 @@ class SonaDatabase {
     await upsertTracksBatch([t]);
   }
 
+  static bool _isPlaceholderTitle(String s) {
+    final t = s.trim();
+    return t.isEmpty || t == 'Track';
+  }
+
+  static bool _isPlaceholderArtist(String s) {
+    final t = s.trim();
+    return t.isEmpty || t == 'Unknown Artist';
+  }
+
+  static bool _isPlaceholderAlbum(String s) {
+    final t = s.trim();
+    return t.isEmpty || t == 'Album';
+  }
+
   Future<void> upsertTracksBatch(List<SonaTrack> tracks) async {
     if (tracks.isEmpty) return;
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -213,9 +228,21 @@ class SonaDatabase {
             cloud_synced, cloud_sha256, cloud_size_bytes, cloud_artwork_url
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
-            title = excluded.title,
-            artist = excluded.artist,
-            album = excluded.album,
+            title = CASE
+              WHEN excluded.title != '' AND excluded.title != 'Track' THEN excluded.title
+              WHEN tracks.title = '' OR tracks.title = 'Track' THEN excluded.title
+              ELSE tracks.title
+            END,
+            artist = CASE
+              WHEN excluded.artist != '' AND excluded.artist != 'Unknown Artist' THEN excluded.artist
+              WHEN tracks.artist = '' OR tracks.artist = 'Unknown Artist' THEN excluded.artist
+              ELSE tracks.artist
+            END,
+            album = CASE
+              WHEN excluded.album != '' AND excluded.album != 'Album' THEN excluded.album
+              WHEN tracks.album = '' OR tracks.album = 'Album' THEN excluded.album
+              ELSE tracks.album
+            END,
             duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE tracks.duration_ms END,
             format = excluded.format,
             sample_rate = COALESCE(excluded.sample_rate, tracks.sample_rate),
@@ -349,14 +376,14 @@ class SonaDatabase {
       hasSince
           ? '''
             SELECT fs.track_id, fs.is_favorite, fs.updated_at, fs.deleted_at,
-                   t.title, t.artist, t.album, t.duration_ms, t.format, t.artwork_url
+                   t.title, t.artist, t.album, t.duration_ms, t.format, t.artwork_url, t.cloud_artwork_url
             FROM favorite_sync fs
             LEFT JOIN tracks t ON t.id = fs.track_id
             WHERE fs.updated_at > ?
             '''
           : '''
             SELECT fs.track_id, fs.is_favorite, fs.updated_at, fs.deleted_at,
-                   t.title, t.artist, t.album, t.duration_ms, t.format, t.artwork_url
+                   t.title, t.artist, t.album, t.duration_ms, t.format, t.artwork_url, t.cloud_artwork_url
             FROM favorite_sync fs
             LEFT JOIN tracks t ON t.id = fs.track_id
             ''',
@@ -366,6 +393,10 @@ class SonaDatabase {
     return rows.map((r) {
       final updatedAtMs = r.read<int>('updated_at');
       final deletedAtMs = r.readNullable<int>('deleted_at');
+      final safeArt = SonaTrack.sanitizeRemoteArtworkUrl(
+        r.readNullable<String>('artwork_url'),
+        cloudArtworkUrl: r.readNullable<String>('cloud_artwork_url'),
+      );
       return <String, dynamic>{
         'track_id': r.read<String>('track_id'),
         'title': r.readNullable<String>('title') ?? '',
@@ -373,7 +404,7 @@ class SonaDatabase {
         'album': r.readNullable<String>('album') ?? '',
         'duration_ms': r.readNullable<int>('duration_ms') ?? 0,
         'format': r.readNullable<String>('format') ?? 'OPUS',
-        'artwork_url': r.readNullable<String>('artwork_url'),
+        'artwork_url': safeArt,
         'updated_at': DateTime.fromMillisecondsSinceEpoch(updatedAtMs, isUtc: true).toIso8601String(),
         'deleted_at': deletedAtMs != null
             ? DateTime.fromMillisecondsSinceEpoch(deletedAtMs, isUtc: true).toIso8601String()
@@ -403,6 +434,10 @@ class SonaDatabase {
 
       final isFav = deletedAtMs == null;
       if (isFav) {
+        final safeArt = SonaTrack.sanitizeRemoteArtworkUrl(artworkUrl);
+        final incomingTitle = _isPlaceholderTitle(title) ? '' : title.trim();
+        final incomingArtist = _isPlaceholderArtist(artist) ? '' : artist.trim();
+        final incomingAlbum = _isPlaceholderAlbum(album) ? '' : album.trim();
         await _db.customStatement(
           '''
           INSERT INTO tracks (
@@ -411,20 +446,49 @@ class SonaDatabase {
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1, 0, ?, ?, NULL)
           ON CONFLICT(id) DO UPDATE SET
             is_favorite = 1,
+            title = CASE
+              WHEN (tracks.title = '' OR tracks.title = 'Track') AND ? != '' THEN ?
+              ELSE tracks.title
+            END,
+            artist = CASE
+              WHEN (tracks.artist = '' OR tracks.artist = 'Unknown Artist') AND ? != '' THEN ?
+              ELSE tracks.artist
+            END,
+            album = CASE
+              WHEN (tracks.album = '' OR tracks.album = 'Album') AND ? != '' THEN ?
+              ELSE tracks.album
+            END,
+            duration_ms = CASE WHEN tracks.duration_ms = 0 AND excluded.duration_ms > 0 THEN excluded.duration_ms ELSE tracks.duration_ms END,
+            artwork_url = CASE
+              WHEN ? IS NOT NULL AND (
+                tracks.artwork_url IS NULL OR tracks.artwork_url = '' OR
+                tracks.artwork_url LIKE 'file://%' OR tracks.artwork_url LIKE '/%' OR
+                substr(tracks.artwork_url, 2, 2) = ':\\' OR substr(tracks.artwork_url, 2, 2) = ':/'
+              ) THEN ?
+              ELSE tracks.artwork_url
+            END,
             updated_at = excluded.updated_at,
             deleted_at = NULL
           ''',
           [
             trackId,
             trackId.startsWith('local_') ? 'local' : 'online',
-            title.isEmpty ? 'Track' : title,
-            artist.isEmpty ? 'Unknown Artist' : artist,
-            album.isEmpty ? 'Album' : album,
+            incomingTitle.isEmpty ? 'Track' : incomingTitle,
+            incomingArtist.isEmpty ? 'Unknown Artist' : incomingArtist,
+            incomingAlbum.isEmpty ? 'Album' : incomingAlbum,
             durationMs,
             format.isEmpty ? 'OPUS' : format,
-            artworkUrl,
+            safeArt,
             updatedAtMs,
             updatedAtMs,
+            incomingTitle,
+            incomingTitle,
+            incomingArtist,
+            incomingArtist,
+            incomingAlbum,
+            incomingAlbum,
+            safeArt,
+            safeArt,
           ],
         );
       } else {
@@ -497,14 +561,14 @@ class SonaDatabase {
       hasSince
           ? '''
             SELECT pt.playlist_id, pt.track_id, pt.position, pt.updated_at, pt.deleted_at,
-                   t.title, t.artist, t.album, t.duration_ms, t.artwork_url, t.source_type, t.format
+                   t.title, t.artist, t.album, t.duration_ms, t.artwork_url, t.cloud_artwork_url, t.source_type, t.format
             FROM playlist_tracks pt
             LEFT JOIN tracks t ON t.id = pt.track_id
             WHERE pt.updated_at > ?
             '''
           : '''
             SELECT pt.playlist_id, pt.track_id, pt.position, pt.updated_at, pt.deleted_at,
-                   t.title, t.artist, t.album, t.duration_ms, t.artwork_url, t.source_type, t.format
+                   t.title, t.artist, t.album, t.duration_ms, t.artwork_url, t.cloud_artwork_url, t.source_type, t.format
             FROM playlist_tracks pt
             LEFT JOIN tracks t ON t.id = pt.track_id
             ''',
@@ -514,6 +578,10 @@ class SonaDatabase {
       final updatedAtMs = r.read<int>('updated_at');
       final deletedAtMs = r.readNullable<int>('deleted_at');
       final trackId = r.read<String>('track_id');
+      final safeArt = SonaTrack.sanitizeRemoteArtworkUrl(
+        r.readNullable<String>('artwork_url'),
+        cloudArtworkUrl: r.readNullable<String>('cloud_artwork_url'),
+      );
       return <String, dynamic>{
         'playlist_id': r.read<String>('playlist_id'),
         'track_id': trackId,
@@ -522,7 +590,7 @@ class SonaDatabase {
         'artist': r.readNullable<String>('artist') ?? '',
         'album': r.readNullable<String>('album') ?? '',
         'duration_ms': r.readNullable<int>('duration_ms') ?? 0,
-        'artwork_url': r.readNullable<String>('artwork_url'),
+        'artwork_url': safeArt,
         'source_type': r.readNullable<String>('source_type') ?? (trackId.startsWith('local_') ? 'local' : 'online'),
         'format': r.readNullable<String>('format') ?? 'OPUS',
         'updated_at': DateTime.fromMillisecondsSinceEpoch(updatedAtMs, isUtc: true).toIso8601String(),
@@ -544,6 +612,14 @@ class SonaDatabase {
     required String format,
     required int updatedAtMs,
   }) async {
+    final incomingTitle = _isPlaceholderTitle(title) ? '' : title.trim();
+    final incomingArtist = _isPlaceholderArtist(artist) ? '' : artist.trim();
+    final incomingAlbum = _isPlaceholderAlbum(album) ? '' : album.trim();
+    final safeArt = SonaTrack.sanitizeRemoteArtworkUrl(artworkUrl);
+    if (incomingTitle.isEmpty && incomingArtist.isEmpty) {
+      // Never create empty 'Track / Unknown Artist' stubs when metadata is absent.
+      return;
+    }
     final resolvedSource =
         sourceType.isNotEmpty ? sourceType : (trackId.startsWith('local_') ? 'local' : 'online');
     await _db.customStatement(
@@ -553,25 +629,40 @@ class SonaDatabase {
         artwork_url, is_downloaded, is_favorite, file_size_bytes, added_at, updated_at, deleted_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, NULL)
       ON CONFLICT(id) DO UPDATE SET
-        title = CASE WHEN (tracks.title = '' OR tracks.title = 'Track') AND excluded.title != '' THEN excluded.title ELSE tracks.title END,
-        artist = CASE WHEN (tracks.artist = '' OR tracks.artist = 'Unknown Artist') AND excluded.artist != '' THEN excluded.artist ELSE tracks.artist END,
-        album = CASE WHEN (tracks.album = '' OR tracks.album = 'Album') AND excluded.album != '' THEN excluded.album ELSE tracks.album END,
+        title = CASE WHEN (tracks.title = '' OR tracks.title = 'Track') AND ? != '' THEN ? ELSE tracks.title END,
+        artist = CASE WHEN (tracks.artist = '' OR tracks.artist = 'Unknown Artist') AND ? != '' THEN ? ELSE tracks.artist END,
+        album = CASE WHEN (tracks.album = '' OR tracks.album = 'Album') AND ? != '' THEN ? ELSE tracks.album END,
         duration_ms = CASE WHEN tracks.duration_ms = 0 AND excluded.duration_ms > 0 THEN excluded.duration_ms ELSE tracks.duration_ms END,
-        artwork_url = COALESCE(tracks.artwork_url, excluded.artwork_url),
+        artwork_url = CASE
+          WHEN ? IS NOT NULL AND (
+            tracks.artwork_url IS NULL OR tracks.artwork_url = '' OR
+            tracks.artwork_url LIKE 'file://%' OR tracks.artwork_url LIKE '/%' OR
+            substr(tracks.artwork_url, 2, 2) = ':\\' OR substr(tracks.artwork_url, 2, 2) = ':/'
+          ) THEN ?
+          ELSE tracks.artwork_url
+        END,
         format = CASE WHEN tracks.format = '' AND excluded.format != '' THEN excluded.format ELSE tracks.format END,
         deleted_at = NULL
       ''',
       [
         trackId,
         resolvedSource,
-        title.isEmpty ? 'Track' : title,
-        artist.isEmpty ? 'Unknown Artist' : artist,
-        album.isEmpty ? 'Album' : album,
+        incomingTitle.isEmpty ? 'Track' : incomingTitle,
+        incomingArtist.isEmpty ? 'Unknown Artist' : incomingArtist,
+        incomingAlbum.isEmpty ? 'Album' : incomingAlbum,
         durationMs,
         format.isEmpty ? 'OPUS' : format,
-        artworkUrl,
+        safeArt,
         updatedAtMs,
         updatedAtMs,
+        incomingTitle,
+        incomingTitle,
+        incomingArtist,
+        incomingArtist,
+        incomingAlbum,
+        incomingAlbum,
+        safeArt,
+        safeArt,
       ],
     );
   }
@@ -625,7 +716,7 @@ class SonaDatabase {
       hasSince
           ? '''
             SELECT ph.id, ph.track_id, ph.played_at, ph.position_ms, ph.updated_at,
-                   t.title, t.artist, t.album, t.duration_ms, t.artwork_url, t.source_type, t.format
+                   t.title, t.artist, t.album, t.duration_ms, t.artwork_url, t.cloud_artwork_url, t.source_type, t.format
             FROM play_history ph
             LEFT JOIN tracks t ON t.id = ph.track_id
             WHERE ph.updated_at > ?
@@ -633,7 +724,7 @@ class SonaDatabase {
             '''
           : '''
             SELECT ph.id, ph.track_id, ph.played_at, ph.position_ms, ph.updated_at,
-                   t.title, t.artist, t.album, t.duration_ms, t.artwork_url, t.source_type, t.format
+                   t.title, t.artist, t.album, t.duration_ms, t.artwork_url, t.cloud_artwork_url, t.source_type, t.format
             FROM play_history ph
             LEFT JOIN tracks t ON t.id = ph.track_id
             ORDER BY ph.played_at DESC LIMIT ?
@@ -644,6 +735,10 @@ class SonaDatabase {
       final playedAtMs = r.read<int>('played_at');
       final updatedAtMs = r.read<int>('updated_at');
       final trackId = r.read<String>('track_id');
+      final safeArt = SonaTrack.sanitizeRemoteArtworkUrl(
+        r.readNullable<String>('artwork_url'),
+        cloudArtworkUrl: r.readNullable<String>('cloud_artwork_url'),
+      );
       return <String, dynamic>{
         'id': r.read<String>('id'),
         'track_id': trackId,
@@ -653,7 +748,7 @@ class SonaDatabase {
         'artist': r.readNullable<String>('artist') ?? '',
         'album': r.readNullable<String>('album') ?? '',
         'duration_ms': r.readNullable<int>('duration_ms') ?? 0,
-        'artwork_url': r.readNullable<String>('artwork_url'),
+        'artwork_url': safeArt,
         'source_type': r.readNullable<String>('source_type') ?? (trackId.startsWith('local_') ? 'local' : 'online'),
         'format': r.readNullable<String>('format') ?? 'OPUS',
         'updated_at': DateTime.fromMillisecondsSinceEpoch(updatedAtMs, isUtc: true).toIso8601String(),
@@ -682,17 +777,19 @@ class SonaDatabase {
       return;
     }
     await _db.transaction(() async {
-      await _ensureRemoteTrackStub(
-        trackId: trackId,
-        title: title,
-        artist: artist,
-        album: album,
-        durationMs: durationMs,
-        artworkUrl: artworkUrl,
-        sourceType: sourceType,
-        format: format,
-        updatedAtMs: updatedAtMs,
-      );
+      if (!_isPlaceholderTitle(title) || !_isPlaceholderArtist(artist)) {
+        await _ensureRemoteTrackStub(
+          trackId: trackId,
+          title: title,
+          artist: artist,
+          album: album,
+          durationMs: durationMs,
+          artworkUrl: artworkUrl,
+          sourceType: sourceType,
+          format: format,
+          updatedAtMs: updatedAtMs,
+        );
+      }
       await _db.customStatement(
         '''
         INSERT INTO play_history (id, track_id, played_at, position_ms, updated_at)
@@ -818,6 +915,10 @@ class SonaDatabase {
       await clearTrackCloudSync(trackId);
       return;
     }
+    final incomingTitle = _isPlaceholderTitle(title) ? '' : title.trim();
+    final incomingArtist = _isPlaceholderArtist(artist) ? '' : artist.trim();
+    final incomingAlbum = _isPlaceholderAlbum(album) ? '' : album.trim();
+    final safeCloudArt = SonaTrack.sanitizeRemoteArtworkUrl(cloudArtworkUrl);
     await _db.customStatement(
       '''
       INSERT INTO tracks (
@@ -827,42 +928,91 @@ class SonaDatabase {
         cloud_synced, cloud_sha256, cloud_size_bytes, cloud_artwork_url
       ) VALUES (?, 'local', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, NULL, 1, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
-        title = CASE WHEN excluded.title != '' THEN excluded.title ELSE tracks.title END,
-        artist = CASE WHEN excluded.artist != '' THEN excluded.artist ELSE tracks.artist END,
-        album = CASE WHEN excluded.album != '' THEN excluded.album ELSE tracks.album END,
+        title = CASE
+          WHEN ? != '' THEN ?
+          ELSE tracks.title
+        END,
+        artist = CASE
+          WHEN ? != '' THEN ?
+          ELSE tracks.artist
+        END,
+        album = CASE
+          WHEN ? != '' THEN ?
+          ELSE tracks.album
+        END,
         duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE tracks.duration_ms END,
         format = CASE WHEN excluded.format != '' THEN excluded.format ELSE tracks.format END,
         sample_rate = COALESCE(excluded.sample_rate, tracks.sample_rate),
         bit_depth = COALESCE(excluded.bit_depth, tracks.bit_depth),
         bitrate_kbps = COALESCE(excluded.bitrate_kbps, tracks.bitrate_kbps),
-        artwork_url = COALESCE(tracks.artwork_url, excluded.cloud_artwork_url),
+        artwork_url = CASE
+          WHEN tracks.artwork_url IS NULL OR tracks.artwork_url = '' THEN ?
+          WHEN (tracks.local_path IS NULL OR tracks.local_path = '') AND (
+            tracks.artwork_url LIKE 'file://%' OR tracks.artwork_url LIKE '/%' OR
+            substr(tracks.artwork_url, 2, 2) = ':\\' OR substr(tracks.artwork_url, 2, 2) = ':/'
+          ) THEN COALESCE(?, tracks.artwork_url)
+          ELSE tracks.artwork_url
+        END,
         file_size_bytes = CASE WHEN tracks.file_size_bytes > 0 THEN tracks.file_size_bytes ELSE excluded.file_size_bytes END,
         cloud_synced = 1,
         cloud_sha256 = excluded.cloud_sha256,
         cloud_size_bytes = excluded.cloud_size_bytes,
-        cloud_artwork_url = COALESCE(excluded.cloud_artwork_url, tracks.cloud_artwork_url),
+        cloud_artwork_url = COALESCE(?, tracks.cloud_artwork_url),
         updated_at = MAX(tracks.updated_at, excluded.updated_at),
         deleted_at = NULL
       ''',
       [
         trackId,
-        title.isEmpty ? 'Track' : title,
-        artist.isEmpty ? 'Unknown Artist' : artist,
-        album.isEmpty ? 'Album' : album,
+        incomingTitle.isEmpty ? 'Track' : incomingTitle,
+        incomingArtist.isEmpty ? 'Unknown Artist' : incomingArtist,
+        incomingAlbum.isEmpty ? 'Album' : incomingAlbum,
         durationMs,
         format.isEmpty ? 'AUDIO' : format,
         sampleRate,
         bitDepth,
         bitrateKbps,
-        cloudArtworkUrl,
+        safeCloudArt,
         sizeBytes,
         updatedAtMs,
         updatedAtMs,
         sha256,
         sizeBytes,
-        cloudArtworkUrl,
+        safeCloudArt,
+        incomingTitle,
+        incomingTitle,
+        incomingArtist,
+        incomingArtist,
+        incomingAlbum,
+        incomingAlbum,
+        safeCloudArt,
+        safeCloudArt,
+        safeCloudArt,
       ],
     );
+  }
+
+  /// Persists a locally cached artwork file path for a track (e.g. before removing it from R2).
+  Future<void> setLocalArtworkUrl(String trackId, String localPath) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final uri = localPath.startsWith('file://') ? localPath : 'file://$localPath';
+    await _db.customStatement(
+      'UPDATE tracks SET artwork_url = ?, updated_at = ? WHERE id = ?',
+      [uri, now, trackId],
+    );
+  }
+
+  /// Cloud-synced tracks that already have a local file or offline download on this device.
+  Future<List<SonaTrack>> getReclaimableCloudTracks() async {
+    final rows = await _db.customSelect(
+      '''
+      SELECT * FROM tracks
+      WHERE deleted_at IS NULL AND cloud_synced = 1
+        AND ((local_path IS NOT NULL AND local_path != '')
+          OR (is_downloaded = 1 AND cached_path IS NOT NULL AND cached_path != ''))
+      ORDER BY added_at DESC
+      ''',
+    ).get();
+    return rows.map(_rowToTrack).toList(growable: false);
   }
 
   Future<List<SonaTrack>> getLocalTracksInFolder(String folderPath) async {
