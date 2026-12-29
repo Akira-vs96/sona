@@ -2,6 +2,8 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:sona/core/audio/stream_diagnostics_log.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/platform/android_media_store.dart';
@@ -1727,7 +1729,7 @@ class _MobileSettingsScreenState extends ConsumerState<MobileSettingsScreen> {
                 children: [
                   Icon(Icons.system_update_outlined, size: 18, color: p.accent),
                   const SizedBox(width: 8),
-                  const Text('Обновления', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+                  const Text('О приложении и обновления', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
                   const Spacer(),
                   Text('v$kSonaAppVersion', style: TextStyle(fontSize: 12, color: p.textSecondary)),
                 ],
@@ -1755,6 +1757,20 @@ class _MobileSettingsScreenState extends ConsumerState<MobileSettingsScreen> {
                         : () => controller.checkForUpdates(manual: true),
                     icon: const Icon(Icons.refresh, size: 16),
                     label: Text(state.isCheckingUpdate ? 'Проверка…' : 'Проверить обновления'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () {
+                      final report = StreamDiagnosticsLog.instance
+                          .formatReport(appVersion: kSonaAppVersion);
+                      final count = StreamDiagnosticsLog.instance.entries.length;
+                      Clipboard.setData(ClipboardData(text: report));
+                      controller.showToast(
+                        'Лог потоков скопирован ($count записей)',
+                        isSuccess: true,
+                      );
+                    },
+                    icon: const Icon(Icons.bug_report_outlined, size: 16),
+                    label: const Text('Скопировать лог потоков'),
                   ),
                   if (state.availableUpdate != null)
                     OutlinedButton.icon(

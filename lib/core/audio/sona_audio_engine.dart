@@ -7,6 +7,8 @@ import 'package:flutter/foundation.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:sona/core/audio/lifecycle_controller.dart';
 import 'package:sona/core/audio/mpv_ipc_backend.dart';
+import 'package:sona/core/audio/sona_stream_proxy.dart';
+import 'package:sona/core/audio/stream_diagnostics_log.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/sources/music_source.dart';
 
@@ -36,8 +38,10 @@ class SonaAudioEngine {
     required this.lifecycle,
     bool enableNativePlayer = true,
     Random? random,
+    SonaStreamProxy? streamProxy,
   })  : _enableNativePlayer = enableNativePlayer,
-        _rng = random ?? Random() {
+        _rng = random ?? Random(),
+        _streamProxy = streamProxy ?? SonaStreamProxy() {
     lifecycle.isUiActive.addListener(_onUiActiveChanged);
     if (_enableNativePlayer) {
       _initPlayer();
@@ -48,6 +52,7 @@ class SonaAudioEngine {
   final SonaLifecycleController lifecycle;
   final bool _enableNativePlayer;
   final Random _rng;
+  final SonaStreamProxy _streamProxy;
 
   Player? _player;
   MpvIpcBackend? _mpvIpc;
@@ -527,6 +532,12 @@ class SonaAudioEngine {
         final msg = err.trim();
         if (msg.isEmpty) return;
         debugPrint('SonaAudioEngine playback error: $msg');
+        StreamDiagnosticsLog.instance.record(
+          event: 'mpv_error',
+          track: currentTrack.value?.title,
+          route: _currentStreamRouteName,
+          detail: msg,
+        );
         unawaited(_handlePlaybackFailure(msg));
       }));
 
@@ -669,6 +680,12 @@ class SonaAudioEngine {
         '(expected ${cur.durationMs ~/ 1000}s) for "${cur.title}" '
         'on route ${_currentStreamRouteName ?? "unknown"}',
       );
+      StreamDiagnosticsLog.instance.record(
+        event: 'truncated_duration',
+        track: cur.title,
+        route: _currentStreamRouteName ?? 'unknown',
+        detail: 'actual=${dur.inSeconds}s expected=${cur.durationMs ~/ 1000}s',
+      );
       unawaited(_handlePlaybackFailure('truncated_duration_${dur.inSeconds}s'));
       return;
     }
@@ -774,12 +791,13 @@ class SonaAudioEngine {
           final player = _player;
           final mpvIpc = _mpvIpc;
           if (player != null) {
+            final uriToOpen = await _prepareProxyUriIfOnline(track, resolved);
             final platform = player.platform;
             final extraHeaders = await _applyStreamHeaders(
               platform is NativePlayer ? platform : null,
-              resolved.headers,
+              uriToOpen == resolved.url ? resolved.headers : const {},
             );
-            await player.open(Media(resolved.url, httpHeaders: extraHeaders), play: true);
+            await player.open(Media(uriToOpen, httpHeaders: extraHeaders), play: true);
             if (_lastKnownPosition > Duration.zero) {
               await player.seek(_lastKnownPosition);
             }
@@ -791,7 +809,12 @@ class SonaAudioEngine {
             _notifyMetadataChanged();
             return;
           } else if (mpvIpc != null) {
-            await mpvIpc.open(resolved.url, headers: resolved.headers, play: true);
+            final uriToOpen = await _prepareProxyUriIfOnline(track, resolved);
+            await mpvIpc.open(
+              uriToOpen,
+              headers: uriToOpen == resolved.url ? resolved.headers : const {},
+              play: true,
+            );
             if (_lastKnownPosition > Duration.zero) {
               await mpvIpc.seek(_lastKnownPosition);
             }
@@ -829,6 +852,41 @@ class SonaAudioEngine {
     debugPrint('SonaAudioEngine terminal playback failure: $rawMsg');
     onPlaybackError?.call(sanitizePlaybackError(rawMsg));
     _notifyMetadataChanged();
+  }
+
+  Future<String> _prepareProxyUriIfOnline(
+    SonaTrack track,
+    ResolvedStream resolved,
+  ) async {
+    if (!_enableNativePlayer) return resolved.url;
+    if (!resolved.url.startsWith('http://') && !resolved.url.startsWith('https://')) {
+      return resolved.url;
+    }
+    if (resolved.url.startsWith('http://127.0.0.1:')) {
+      return resolved.url;
+    }
+    final proxyUri = await _streamProxy.registerStream(
+      trackId: track.id,
+      trackTitle: track.title,
+      initialStream: resolved,
+      expectedDurationMs: track.durationMs,
+      onFallbackResolve: (excluded) async {
+        if (track.cloudSynced && onResolveCloudStream != null) {
+          return onResolveCloudStream!(track);
+        }
+        musicSource.invalidateStreamCache(track, failedRoute: _currentStreamRouteName);
+        final next = await musicSource.resolveStream(
+          track,
+          streamingQuality.value,
+          excludeRoutes: excluded,
+        );
+        if (next != null) {
+          _currentStreamRouteName = next.routeName;
+        }
+        return next;
+      },
+    );
+    return proxyUri.toString();
   }
 
   Future<void> playTrack(
@@ -886,7 +944,9 @@ class SonaAudioEngine {
     final localUri = track.playableLocalUri;
     String? targetUri;
     Map<String, String> streamHeaders = const {};
+    ResolvedStream? resolvedOnline;
     SonaTrack effectiveTrack = track;
+    final resolveSw = Stopwatch()..start();
     if (localUri != null && localUri.isNotEmpty && File(localUri).existsSync()) {
       targetUri = localUri;
     } else if (track.sourceType == TrackSourceType.local && !track.cloudSynced) {
@@ -906,6 +966,7 @@ class SonaAudioEngine {
       try {
         final resolved = await onResolveCloudStream!(track);
         if (reqSeq != _playRequestSeq) return;
+        resolvedOnline = resolved;
         targetUri = resolved?.url;
         if (resolved != null) {
           streamHeaders = resolved.headers;
@@ -924,6 +985,7 @@ class SonaAudioEngine {
       try {
         final resolved = await musicSource.resolveStream(track, streamingQuality.value);
         if (reqSeq != _playRequestSeq) return;
+        resolvedOnline = resolved;
         targetUri = resolved?.url;
         if (resolved != null) {
           streamHeaders = resolved.headers;
@@ -945,16 +1007,41 @@ class SonaAudioEngine {
         }
       }
     }
+    resolveSw.stop();
+    if (resolvedOnline != null) {
+      StreamDiagnosticsLog.instance.record(
+        event: 'resolve',
+        track: track.title,
+        route: resolvedOnline.routeName ?? 'direct',
+        contentType: resolvedOnline.mimeType,
+        elapsedMs: resolveSw.elapsedMilliseconds,
+        detail: '${resolvedOnline.codec} hls=${resolvedOnline.isHls}',
+      );
+    }
 
     if (reqSeq != _playRequestSeq) return;
 
     if (targetUri == null || targetUri.isEmpty) {
       isPlaying.value = false;
       isBuffering.value = false;
+      StreamDiagnosticsLog.instance.record(
+        event: 'resolve_failed',
+        track: track.title,
+        elapsedMs: resolveSw.elapsedMilliseconds,
+        detail: 'all_sources_unavailable',
+      );
       debugPrint('SonaAudioEngine: all stream sources failed for "${track.title}" (${track.id})');
       onPlaybackError?.call(kGenericPlaybackErrorMessage);
       _notifyMetadataChanged();
       return;
+    }
+
+    if (resolvedOnline != null && _enableNativePlayer) {
+      targetUri = await _prepareProxyUriIfOnline(track, resolvedOnline);
+      if (reqSeq != _playRequestSeq) return;
+      if (targetUri.startsWith('http://127.0.0.1:')) {
+        streamHeaders = const {};
+      }
     }
 
     if (_player == null && _mpvIpc == null && _mpvIpcInitFuture != null) {
@@ -1016,6 +1103,13 @@ class SonaAudioEngine {
     }
 
     _syncProgressTimer();
+    StreamDiagnosticsLog.instance.record(
+      event: 'playback_start',
+      track: effectiveTrack.title,
+      route: _currentStreamRouteName ?? 'local',
+      elapsedMs: resolveSw.elapsedMilliseconds,
+      detail: targetUri.startsWith('http://127.0.0.1:') ? 'via_loopback_proxy' : 'direct',
+    );
     onTrackStarted?.call();
     _notifyMetadataChanged();
   }
@@ -1367,6 +1461,7 @@ class SonaAudioEngine {
     }
     await _player?.dispose();
     await _mpvIpc?.dispose();
+    await _streamProxy.stop();
     currentTrack.dispose();
     isPlaying.dispose();
     isBuffering.dispose();

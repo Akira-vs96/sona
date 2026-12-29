@@ -6,7 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
-const String kSonaAppVersion = '0.6.1';
+const String kSonaAppVersion = '0.6.2';
 const String kSonaLatestReleaseApiUrl =
     'https://api.github.com/repos/Akira-vs96/sona/releases/latest';
 const String kSonaLatestReleaseUrl =
