@@ -897,7 +897,13 @@ class SonaController extends StateNotifier<SonaAppState> {
       if (task.status == 'completed') {
         showToast('Скачано: ${track.title}', isSuccess: true);
       } else if (task.status == 'failed') {
-        showToast('Ошибка загрузки «${track.title}»', isError: true);
+        final reason = task.error?.trim();
+        showToast(
+          reason != null && reason.isNotEmpty
+              ? 'Ошибка загрузки «${track.title}»: $reason'
+              : 'Ошибка загрузки «${track.title}»',
+          isError: true,
+        );
       }
     }
   }
