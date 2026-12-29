@@ -1130,6 +1130,28 @@ class SonaDatabase {
     });
   }
 
+  /// Soft-deletes any leftover benchmark tracks (`Bench Track *`, `Sona Audio Lab`,
+  /// `bench_*`, `Benchmark Suite`) so they never pollute a user's real library
+  /// and tombstones propagate across synced devices.
+  Future<int> purgeBenchmarkTracks() async {
+    final rows = await _db.customSelect(
+      '''
+      SELECT id FROM tracks
+      WHERE deleted_at IS NULL
+        AND (
+          id LIKE 'bench_%'
+          OR artist = 'Sona Audio Lab'
+          OR album = 'Benchmark Suite'
+          OR title LIKE 'Bench Track %'
+        )
+      ''',
+    ).get();
+    final ids = rows.map((r) => r.read<String>('id')).toList(growable: false);
+    if (ids.isEmpty) return 0;
+    await softDeleteTracks(ids);
+    return ids.length;
+  }
+
   Future<int> cleanBrokenPlaceholderTracks() async {
     final rows = await _db.customSelect(
       '''

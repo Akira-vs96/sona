@@ -30,7 +30,8 @@ import UIKit
           result(FlutterMethodNotImplemented)
           return
         }
-        var request = URLRequest(url: url, timeoutInterval: 8.0)
+        let timeoutMs = args["timeoutMs"] as? Int ?? 3000
+        var request = URLRequest(url: url, timeoutInterval: TimeInterval(timeoutMs) / 1000.0)
         request.httpMethod = "POST"
         request.httpBody = bodyStr.data(using: .utf8)
         if let headers = args["headers"] as? [String: String] {
@@ -49,7 +50,8 @@ import UIKit
           }
         }.resume()
       } else if call.method == "getText" {
-        var request = URLRequest(url: url, timeoutInterval: 8.0)
+        let timeoutMs = args["timeoutMs"] as? Int ?? 3000
+        var request = URLRequest(url: url, timeoutInterval: TimeInterval(timeoutMs) / 1000.0)
         request.httpMethod = "GET"
         if let headers = args["headers"] as? [String: String] {
           for (k, v) in headers {
@@ -81,6 +83,49 @@ import UIKit
               "body": text,
               "setCookies": cookies,
               "statusCode": statusCode,
+            ])
+          }
+        }.resume()
+      } else if call.method == "probeStream" {
+        let isHls = args["isHls"] as? Bool ?? false
+        let timeoutMs = args["timeoutMs"] as? Int ?? 2000
+        var request = URLRequest(url: url, timeoutInterval: TimeInterval(timeoutMs) / 1000.0)
+        request.httpMethod = "GET"
+        if let headers = args["headers"] as? [String: String] {
+          for (k, v) in headers {
+            request.setValue(v, forHTTPHeaderField: k)
+          }
+        }
+        if !isHls {
+          request.setValue("bytes=0-1", forHTTPHeaderField: "Range")
+        }
+        URLSession.shared.dataTask(with: request) { data, response, error in
+          DispatchQueue.main.async {
+            if let error = error {
+              result(FlutterError(code: "HTTP_ERROR", message: error.localizedDescription, details: nil))
+              return
+            }
+            var statusCode = 0
+            var contentRange = ""
+            var contentLength = ""
+            var contentType = ""
+            if let httpResp = response as? HTTPURLResponse {
+              statusCode = httpResp.statusCode
+              contentRange = httpResp.value(forHTTPHeaderField: "Content-Range") ?? ""
+              contentLength = httpResp.value(forHTTPHeaderField: "Content-Length") ?? ""
+              contentType = httpResp.value(forHTTPHeaderField: "Content-Type") ?? ""
+            }
+            var bodyPreview = ""
+            if isHls, let data = data, (200...299).contains(statusCode) {
+              let prefix = data.prefix(65536)
+              bodyPreview = String(data: prefix, encoding: .utf8) ?? ""
+            }
+            result([
+              "statusCode": statusCode,
+              "contentRange": contentRange,
+              "contentLength": contentLength,
+              "contentType": contentType,
+              "bodyPreview": bodyPreview,
             ])
           }
         }.resume()

@@ -91,14 +91,27 @@ class MobileShell extends ConsumerWidget {
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        ValueListenableBuilder<PlaybackProgress>(
-                          valueListenable: services.audio.progress,
-                          builder: (_, prog, _) => LinearProgressIndicator(
-                            value: prog.ratio,
-                            minHeight: 2,
-                            backgroundColor: p.border,
-                            color: p.accent,
-                          ),
+                        ValueListenableBuilder<bool>(
+                          valueListenable: services.audio.isBuffering,
+                          builder: (_, buffering, _) {
+                            if (buffering) {
+                              return LinearProgressIndicator(
+                                value: null,
+                                minHeight: 2,
+                                backgroundColor: p.border,
+                                color: p.accent,
+                              );
+                            }
+                            return ValueListenableBuilder<PlaybackProgress>(
+                              valueListenable: services.audio.progress,
+                              builder: (_, prog, _) => LinearProgressIndicator(
+                                value: prog.ratio,
+                                minHeight: 2,
+                                backgroundColor: p.border,
+                                color: p.accent,
+                              ),
+                            );
+                          },
                         ),
                         Padding(
                           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
@@ -111,21 +124,44 @@ class MobileShell extends ConsumerWidget {
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
                                     Text(track.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500)),
-                                    Text(track.artist, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: p.textSecondary)),
+                                    ValueListenableBuilder<bool>(
+                                      valueListenable: services.audio.isBuffering,
+                                      builder: (_, buffering, _) => Text(
+                                        buffering ? 'Загрузка…' : track.artist,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          color: buffering ? p.accent : p.textSecondary,
+                                        ),
+                                      ),
+                                    ),
                                   ],
                                 ),
                               ),
                               ValueListenableBuilder<bool>(
-                                valueListenable: services.audio.isPlaying,
-                                builder: (_, playing, _) => IconButton(
-                                  onPressed: services.audio.togglePlayPause,
-                                  icon: AnimatedSwitcher(
-                                    duration: const Duration(milliseconds: 150),
-                                    child: Icon(
-                                      playing ? Icons.pause : Icons.play_arrow,
-                                      key: ValueKey(playing),
-                                      color: p.textPrimary,
-                                    ),
+                                valueListenable: services.audio.isBuffering,
+                                builder: (_, buffering, _) => ValueListenableBuilder<bool>(
+                                  valueListenable: services.audio.isPlaying,
+                                  builder: (_, playing, _) => IconButton(
+                                    onPressed: services.audio.togglePlayPause,
+                                    icon: buffering
+                                        ? SizedBox(
+                                            width: 18,
+                                            height: 18,
+                                            child: CircularProgressIndicator(
+                                              strokeWidth: 2,
+                                              color: p.accent,
+                                            ),
+                                          )
+                                        : AnimatedSwitcher(
+                                            duration: const Duration(milliseconds: 150),
+                                            child: Icon(
+                                              playing ? Icons.pause : Icons.play_arrow,
+                                              key: ValueKey(playing),
+                                              color: p.textPrimary,
+                                            ),
+                                          ),
                                   ),
                                 ),
                               ),

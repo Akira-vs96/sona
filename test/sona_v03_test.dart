@@ -11,6 +11,7 @@ import 'package:sona/core/sources/audius_music_source.dart';
 import 'package:sona/core/sources/composite_music_source.dart';
 import 'package:sona/core/sources/download_manager.dart';
 import 'package:sona/core/sources/innertube_music_source.dart';
+import 'package:sona/core/sources/native_http_post.dart';
 import 'package:sona/core/sources/soundcloud_music_source.dart';
 
 class _MockHttpAdapter implements HttpClientAdapter {
@@ -381,7 +382,11 @@ Radiohead - Creep
         return _jsonResponse({}, statusCode: 404);
       });
 
-      final source = InnerTubeMusicSource(dio: dio);
+      final source = InnerTubeMusicSource(
+        dio: dio,
+        streamProbe: (_, _, {required isHls}) async =>
+            const StreamProbeResult(statusCode: 206, totalBytes: 2500000),
+      );
       const track = SonaTrack(
         id: 'yt_visitor01',
         sourceType: TrackSourceType.online,
@@ -452,7 +457,11 @@ Radiohead - Creep
         return _jsonResponse({}, statusCode: 404);
       });
 
-      final source = InnerTubeMusicSource(dio: dio);
+      final source = InnerTubeMusicSource(
+        dio: dio,
+        streamProbe: (_, _, {required isHls}) async =>
+            const StreamProbeResult(statusCode: 206, totalBytes: 2500000),
+      );
       const track = SonaTrack(
         id: 'yt_fallback01',
         sourceType: TrackSourceType.online,
@@ -468,8 +477,8 @@ Radiohead - Creep
       expect(first?.codec, 'OPUS');
       expect(source.cachedStreamRouteName, 'tvEmbedded');
       expect(calledClients, [
-        'IOS',
         'ANDROID',
+        'IOS',
         'ANDROID_VR',
         'VISIONOS',
         'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
@@ -536,7 +545,14 @@ Radiohead - Creep
         return _jsonResponse({}, statusCode: 404);
       });
 
-      final source = InnerTubeMusicSource(dio: dio);
+      final source = InnerTubeMusicSource(
+        dio: dio,
+        streamProbe: (_, _, {required isHls}) async => StreamProbeResult(
+          statusCode: isHls ? 200 : 206,
+          totalBytes: isHls ? null : 2500000,
+          bodyPreview: isHls ? '#EXTM3U\n#EXTINF:60.0,\nseg0.ts\n#EXT-X-ENDLIST\n' : '',
+        ),
+      );
       const track = SonaTrack(
         id: 'yt_vision01',
         sourceType: TrackSourceType.online,

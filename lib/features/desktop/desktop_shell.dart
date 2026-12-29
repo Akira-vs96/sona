@@ -735,21 +735,35 @@ class _DesktopPlayerBar extends ConsumerWidget {
                       visualDensity: VisualDensity.compact,
                     ),
                     ValueListenableBuilder<bool>(
-                      valueListenable: audio.isPlaying,
-                      builder: (_, playing, _) => InkWell(
-                        onTap: audio.togglePlayPause,
-                        borderRadius: BorderRadius.circular(18),
-                        child: Container(
-                          width: 34,
-                          height: 34,
-                          decoration: BoxDecoration(
-                            color: p.textPrimary,
-                            shape: BoxShape.circle,
-                          ),
-                          child: Icon(
-                            playing ? Icons.pause : Icons.play_arrow,
-                            size: 20,
-                            color: p.bg,
+                      valueListenable: audio.isBuffering,
+                      builder: (_, buffering, _) => ValueListenableBuilder<bool>(
+                        valueListenable: audio.isPlaying,
+                        builder: (_, playing, _) => InkWell(
+                          onTap: audio.togglePlayPause,
+                          borderRadius: BorderRadius.circular(18),
+                          child: Container(
+                            width: 34,
+                            height: 34,
+                            decoration: BoxDecoration(
+                              color: p.textPrimary,
+                              shape: BoxShape.circle,
+                            ),
+                            child: Center(
+                              child: buffering
+                                  ? SizedBox(
+                                      width: 16,
+                                      height: 16,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                        color: p.bg,
+                                      ),
+                                    )
+                                  : Icon(
+                                      playing ? Icons.pause : Icons.play_arrow,
+                                      size: 20,
+                                      color: p.bg,
+                                    ),
+                            ),
                           ),
                         ),
                       ),

@@ -282,6 +282,7 @@ class SonaServices {
     required this.cloud,
     AppUpdater? updater,
     this.enableBackgroundChecks = true,
+    this.isBenchmark = false,
     this.tray,
     this.mpris,
     this.smtc,
@@ -298,6 +299,7 @@ class SonaServices {
   final CloudMusicService cloud;
   final AppUpdater updater;
   final bool enableBackgroundChecks;
+  final bool isBenchmark;
   final DesktopTrayService? tray;
   final LinuxMprisService? mpris;
   final WindowsSmtcService? smtc;
@@ -305,6 +307,7 @@ class SonaServices {
   static Future<SonaServices> bootstrap({
     SonaDatabase? overrideDb,
     bool enableNativePlayer = true,
+    bool isBenchmark = false,
   }) async {
     final db = overrideDb ?? await SonaDatabase.openPersistent();
     if (enableNativePlayer) {
@@ -366,6 +369,7 @@ class SonaServices {
       sync: sync,
       cloud: cloud,
       enableBackgroundChecks: enableNativePlayer,
+      isBenchmark: isBenchmark,
       tray: tray,
       mpris: mpris,
       smtc: smtc,
@@ -630,6 +634,9 @@ class SonaController extends StateNotifier<SonaAppState> {
   }
 
   Future<void> initialize() async {
+    // 0. Remove any leftover benchmark tracks from real user libraries
+    final purgedBench = services.isBenchmark ? 0 : await services.db.purgeBenchmarkTracks();
+
     // 1. Instant local SQLite hydration for fast cold start
     final tracks = await services.db.getAllTracks();
     final totalTrackCount = await services.db.getTotalTrackCount();
@@ -681,6 +688,9 @@ class SonaController extends StateNotifier<SonaAppState> {
     // 2. Non-blocking background sync after first frame if authenticated & online
     await _refreshCachedCloudAuth();
     if (!offlineMode && syncState.isAuthenticated) {
+      if (purgedBench > 0) {
+        _scheduleAutoSync();
+      }
       unawaited(syncNow(silent: true));
       unawaited(refreshCloudQuota());
     }

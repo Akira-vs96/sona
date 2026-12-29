@@ -137,6 +137,12 @@ class MobilePlayerScreen extends ConsumerWidget {
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
                           Text(fmt(prog.position), style: TextStyle(fontSize: 11, color: p.textSecondary)),
+                          ValueListenableBuilder<bool>(
+                            valueListenable: audio.isBuffering,
+                            builder: (_, buffering, _) => buffering
+                                ? Text('Загрузка…', style: TextStyle(fontSize: 11, color: p.accent))
+                                : const SizedBox.shrink(),
+                          ),
                           Text(fmt(prog.duration), style: TextStyle(fontSize: 11, color: p.textSecondary)),
                         ],
                       );
@@ -155,15 +161,26 @@ class MobilePlayerScreen extends ConsumerWidget {
                       ),
                       IconButton(onPressed: audio.previous, icon: const Icon(Icons.skip_previous, size: 32)),
                       ValueListenableBuilder<bool>(
-                        valueListenable: audio.isPlaying,
-                        builder: (_, playing, _) => InkWell(
-                          onTap: audio.togglePlayPause,
-                          borderRadius: BorderRadius.circular(32),
-                          child: Container(
-                            width: 62,
-                            height: 62,
-                            decoration: BoxDecoration(color: p.textPrimary, shape: BoxShape.circle),
-                            child: Icon(playing ? Icons.pause : Icons.play_arrow, size: 34, color: p.bg),
+                        valueListenable: audio.isBuffering,
+                        builder: (_, buffering, _) => ValueListenableBuilder<bool>(
+                          valueListenable: audio.isPlaying,
+                          builder: (_, playing, _) => InkWell(
+                            onTap: audio.togglePlayPause,
+                            borderRadius: BorderRadius.circular(32),
+                            child: Container(
+                              width: 62,
+                              height: 62,
+                              decoration: BoxDecoration(color: p.textPrimary, shape: BoxShape.circle),
+                              child: Center(
+                                child: buffering
+                                    ? SizedBox(
+                                        width: 24,
+                                        height: 24,
+                                        child: CircularProgressIndicator(strokeWidth: 2.5, color: p.bg),
+                                      )
+                                    : Icon(playing ? Icons.pause : Icons.play_arrow, size: 34, color: p.bg),
+                              ),
+                            ),
                           ),
                         ),
                       ),

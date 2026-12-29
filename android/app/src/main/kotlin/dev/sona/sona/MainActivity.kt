@@ -96,6 +96,7 @@ class MainActivity : AudioServiceActivity() {
                     "postJson" -> {
                         val urlStr = call.argument<String>("url") ?: ""
                         val bodyStr = call.argument<String>("body") ?: "{}"
+                        val timeoutMs = call.argument<Int>("timeoutMs") ?: 3000
                         @Suppress("UNCHECKED_CAST")
                         val headers = call.argument<Map<String, String>>("headers") ?: emptyMap()
 
@@ -103,8 +104,8 @@ class MainActivity : AudioServiceActivity() {
                             try {
                                 val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                                     requestMethod = "POST"
-                                    connectTimeout = 12000
-                                    readTimeout = 12000
+                                    connectTimeout = minOf(timeoutMs, 2500)
+                                    readTimeout = timeoutMs
                                     doOutput = true
                                     headers.forEach { (k, v) -> setRequestProperty(k, v) }
                                 }
@@ -134,6 +135,7 @@ class MainActivity : AudioServiceActivity() {
 
                     "getText" -> {
                         val urlStr = call.argument<String>("url") ?: ""
+                        val timeoutMs = call.argument<Int>("timeoutMs") ?: 3000
                         @Suppress("UNCHECKED_CAST")
                         val headers = call.argument<Map<String, String>>("headers") ?: emptyMap()
 
@@ -142,8 +144,8 @@ class MainActivity : AudioServiceActivity() {
                                 val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                                     requestMethod = "GET"
                                     instanceFollowRedirects = true
-                                    connectTimeout = 12000
-                                    readTimeout = 12000
+                                    connectTimeout = minOf(timeoutMs, 2500)
+                                    readTimeout = timeoutMs
                                     headers.forEach { (k, v) -> setRequestProperty(k, v) }
                                 }
                                 val statusCode = conn.responseCode
@@ -175,6 +177,73 @@ class MainActivity : AudioServiceActivity() {
                                 }
                             } catch (e: Exception) {
                                 mainHandler.post { result.error("HTTP_ERROR", e.message, null) }
+                            }
+                        }
+                    }
+
+                    "probeStream" -> {
+                        val urlStr = call.argument<String>("url") ?: ""
+                        val isHls = call.argument<Boolean>("isHls") ?: false
+                        val timeoutMs = call.argument<Int>("timeoutMs") ?: 2000
+                        @Suppress("UNCHECKED_CAST")
+                        val headers = call.argument<Map<String, String>>("headers") ?: emptyMap()
+
+                        executor.execute {
+                            var conn: HttpURLConnection? = null
+                            try {
+                                conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                                    requestMethod = "GET"
+                                    instanceFollowRedirects = true
+                                    connectTimeout = timeoutMs
+                                    readTimeout = timeoutMs
+                                    headers.forEach { (k, v) -> setRequestProperty(k, v) }
+                                    if (!isHls) {
+                                        setRequestProperty("Range", "bytes=0-1")
+                                    }
+                                }
+                                val statusCode = conn.responseCode
+                                val contentRange = conn.getHeaderField("Content-Range") ?: ""
+                                val contentLength = conn.getHeaderField("Content-Length") ?: ""
+                                val contentType = conn.getHeaderField("Content-Type") ?: ""
+                                var bodyPreview = ""
+                                if (isHls && statusCode in 200..299) {
+                                    val rawStream = conn.inputStream
+                                    val stream = if (rawStream != null && conn.contentEncoding.equals("gzip", ignoreCase = true)) {
+                                        GZIPInputStream(rawStream)
+                                    } else {
+                                        rawStream
+                                    }
+                                    stream?.use {
+                                        val buf = CharArray(65536)
+                                        val reader = BufferedReader(InputStreamReader(it, Charsets.UTF_8))
+                                        val sb = StringBuilder()
+                                        var total = 0
+                                        while (total < 65536) {
+                                            val n = reader.read(buf, 0, minOf(buf.size, 65536 - total))
+                                            if (n <= 0) break
+                                            sb.append(buf, 0, n)
+                                            total += n
+                                        }
+                                        bodyPreview = sb.toString()
+                                    }
+                                } else if (statusCode in 200..299) {
+                                    conn.inputStream?.use { it.read(ByteArray(2)) }
+                                }
+                                mainHandler.post {
+                                    result.success(
+                                        mapOf(
+                                            "statusCode" to statusCode,
+                                            "contentRange" to contentRange,
+                                            "contentLength" to contentLength,
+                                            "contentType" to contentType,
+                                            "bodyPreview" to bodyPreview,
+                                        )
+                                    )
+                                }
+                            } catch (e: Exception) {
+                                mainHandler.post { result.error("HTTP_ERROR", e.message, null) }
+                            } finally {
+                                conn?.disconnect()
                             }
                         }
                     }
