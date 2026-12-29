@@ -19,7 +19,7 @@ class EqualizerPanel extends StatelessWidget {
     final p = context.palette;
     final indices = compactFiveBand ? const [0, 2, 5, 7, 9] : List.generate(10, (i) => i);
     final labels = compactFiveBand
-        ? const ['60 Гц', '230 Гц', '910 Гц', '4 кГц', '14 кГц']
+        ? const ['31', '125', '1k', '4k', '16k']
         : EqPreset.frequencyLabels;
 
     return Column(
@@ -29,27 +29,38 @@ class EqualizerPanel extends StatelessWidget {
         Row(
           children: [
             Expanded(
-              child: Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                children: EqPreset.defaults.map((preset) {
-                  return InkWell(
-                    onTap: () => engine.applyEqPreset(preset),
-                    borderRadius: BorderRadius.circular(4),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                      decoration: BoxDecoration(
-                        color: p.surfaceHover,
-                        borderRadius: BorderRadius.circular(4),
-                        border: Border.all(color: p.border, width: 1),
+              child: ValueListenableBuilder<String>(
+                valueListenable: engine.activeEqPreset,
+                builder: (_, activePreset, _) => Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: EqPreset.defaults.map((preset) {
+                    final isActive = activePreset == preset.name;
+                    return InkWell(
+                      onTap: () => engine.applyEqPreset(preset),
+                      borderRadius: BorderRadius.circular(4),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: isActive ? p.surfaceHover : p.bg,
+                          borderRadius: BorderRadius.circular(4),
+                          border: Border.all(
+                            color: isActive ? p.accent : p.border,
+                            width: 1,
+                          ),
+                        ),
+                        child: Text(
+                          preset.name,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: isActive ? FontWeight.w600 : FontWeight.w400,
+                            color: isActive ? p.textPrimary : p.textSecondary,
+                          ),
+                        ),
                       ),
-                      child: Text(
-                        preset.name,
-                        style: TextStyle(fontSize: 11, color: p.textPrimary),
-                      ),
-                    ),
-                  );
-                }).toList(),
+                    );
+                  }).toList(),
+                ),
               ),
             ),
             IconButton(
@@ -121,7 +132,7 @@ class EqualizerPanel extends StatelessWidget {
                   ),
                 ),
                 SizedBox(
-                  width: 44,
+                  width: 52,
                   child: Text(
                     '${preamp >= 0 ? '+' : ''}${preamp.toStringAsFixed(1)} dB',
                     textAlign: TextAlign.right,
@@ -132,7 +143,8 @@ class EqualizerPanel extends StatelessWidget {
             );
           },
         ),
-        if (!compactFiveBand)
+        if (!compactFiveBand) ...[
+          const SizedBox(height: 6),
           ValueListenableBuilder<bool>(
             valueListenable: engine.replayGainEnabled,
             builder: (context, rg, _) {
@@ -148,6 +160,8 @@ class EqualizerPanel extends StatelessWidget {
               );
             },
           ),
+          const SizedBox(height: 4),
+        ],
       ],
     );
   }

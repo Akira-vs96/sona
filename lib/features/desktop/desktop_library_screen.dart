@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
+import 'package:sona/core/utils/ru_plurals.dart';
 import 'package:sona/shared/widgets/sona_artwork.dart';
 import 'package:sona/shared/widgets/studio_badges.dart';
 import 'package:sona/shared/widgets/track_context_menu.dart';
@@ -86,12 +87,17 @@ class _DesktopLibraryScreenState extends ConsumerState<DesktopLibraryScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final state = ref.watch(sonaControllerProvider);
+    final (tracks, localFolders, cacheUsedGb, cacheLimitGb, autoCachePlayed) = ref.watch(
+      sonaControllerProvider.select(
+        (s) => (s.tracks, s.localFolders, s.cacheUsedGb, s.cacheLimitGb, s.autoCachePlayed),
+      ),
+    );
     final controller = ref.read(sonaControllerProvider.notifier);
     final services = ref.read(sonaServicesProvider);
     final p = context.palette;
 
-    final displayed = _sortTracks(_tab == 1 ? state.downloadedTracks : state.tracks);
+    final downloadedTracks = tracks.where((t) => t.isOfflineAvailable).toList(growable: false);
+    final displayed = _sortTracks(_tab == 1 ? downloadedTracks : tracks);
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(24, 18, 24, 12),
@@ -101,20 +107,25 @@ class _DesktopLibraryScreenState extends ConsumerState<DesktopLibraryScreen> {
           // Cache status bar
           StudioCard(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-            child: Row(
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 14,
+              runSpacing: 10,
               children: [
                 Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
                   children: [
                     Text(
-                      'Оффлайн-кэш: ${state.cacheUsedGb.toStringAsFixed(2)} / ${state.cacheLimitGb.toStringAsFixed(1)} ГБ',
+                      'Оффлайн-кэш: ${cacheUsedGb.toStringAsFixed(2)} / ${cacheLimitGb.toStringAsFixed(1)} ГБ',
                       style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: p.textPrimary),
                     ),
                     const SizedBox(height: 6),
                     SizedBox(
                       width: 170,
                       child: LinearProgressIndicator(
-                        value: (state.cacheUsedGb / state.cacheLimitGb).clamp(0.0, 1.0),
+                        value: (cacheUsedGb / cacheLimitGb).clamp(0.0, 1.0),
                         backgroundColor: p.border,
                         color: p.accent,
                         minHeight: 3,
@@ -122,13 +133,14 @@ class _DesktopLibraryScreenState extends ConsumerState<DesktopLibraryScreen> {
                     ),
                   ],
                 ),
-                const SizedBox(width: 16),
-                const FormatBadge(label: 'FLAC / OPUS 256'),
-                const Spacer(),
-                Text('Автокэш прослушанных', style: TextStyle(fontSize: 12, color: p.textSecondary)),
-                const SizedBox(width: 6),
-                Switch(value: state.autoCachePlayed, onChanged: controller.setAutoCache),
-                const SizedBox(width: 12),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text('Автокэш прослушанных', style: TextStyle(fontSize: 12, color: p.textSecondary)),
+                    const SizedBox(width: 6),
+                    Switch(value: autoCachePlayed, onChanged: controller.setAutoCache),
+                  ],
+                ),
                 FilledButton.icon(
                   style: FilledButton.styleFrom(
                     backgroundColor: p.surfaceHover,
@@ -137,62 +149,65 @@ class _DesktopLibraryScreenState extends ConsumerState<DesktopLibraryScreen> {
                   ),
                   onPressed: _pickLocalFolder,
                   icon: const Icon(Icons.add, size: 16),
-                  label: const Text('Добавить локальную папку'),
+                  label: const Text('Добавить папку'),
                 ),
               ],
             ),
           ),
           const SizedBox(height: 14),
           // Tabs
-          Row(
-            children: [
-              ...List.generate(_tabs.length, (i) {
-                final active = _tab == i;
-                return Padding(
-                  padding: const EdgeInsets.only(right: 18),
-                  child: InkWell(
-                    onTap: () => setState(() => _tab = i),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(vertical: 8),
-                      decoration: BoxDecoration(
-                        border: Border(
-                          bottom: BorderSide(
-                            color: active ? p.accent : Colors.transparent,
-                            width: 2,
-                          ),
-                        ),
-                      ),
-                      child: Text(
-                        _tabs[i],
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: active ? FontWeight.w600 : FontWeight.w400,
-                          color: active ? p.textPrimary : p.textSecondary,
-                        ),
+          Wrap(
+            spacing: 18,
+            runSpacing: 4,
+            children: List.generate(_tabs.length, (i) {
+              final active = _tab == i;
+              return InkWell(
+                onTap: () => setState(() => _tab = i),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  decoration: BoxDecoration(
+                    border: Border(
+                      bottom: BorderSide(
+                        color: active ? p.accent : Colors.transparent,
+                        width: 2,
                       ),
                     ),
                   ),
-                );
-              }),
-              const Spacer(),
-              if (_selectedIds.isNotEmpty) ...[
+                  child: Text(
+                    _tabs[i],
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+                      color: active ? p.textPrimary : p.textSecondary,
+                    ),
+                  ),
+                ),
+              );
+            }),
+          ),
+          if (_selectedIds.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
                 Text('${_selectedIds.length} выбрано', style: TextStyle(fontSize: 12, color: p.textSecondary)),
-                const SizedBox(width: 8),
                 TextButton.icon(
                   onPressed: () async {
-                    final selected = state.tracks.where((t) => _selectedIds.contains(t.id)).toList();
+                    final selected = tracks.where((t) => _selectedIds.contains(t.id)).toList();
                     setState(() => _selectedIds.clear());
                     for (final t in selected.where((t) => !t.isOfflineAvailable)) {
                       await controller.downloadTrack(t, showFeedback: false);
                     }
-                    controller.showToast('Скачивание завершено (${selected.length} треков)', isSuccess: true);
+                    controller.showToast('Скачивание завершено (${formatTrackCountRu(selected.length)})', isSuccess: true);
                   },
                   icon: const Icon(Icons.download_outlined, size: 15),
                   label: const Text('Скачать'),
                 ),
                 TextButton.icon(
                   onPressed: () async {
-                    final selected = state.tracks.where((t) => _selectedIds.contains(t.id)).toList();
+                    final selected = tracks.where((t) => _selectedIds.contains(t.id)).toList();
                     await showAddToPlaylistDialog(context, ref, selected);
                     if (mounted) setState(() => _selectedIds.clear());
                   },
@@ -202,7 +217,7 @@ class _DesktopLibraryScreenState extends ConsumerState<DesktopLibraryScreen> {
                 TextButton(
                   onPressed: () {
                     for (final id in _selectedIds) {
-                      final match = state.tracks.where((t) => t.id == id);
+                      final match = tracks.where((t) => t.id == id);
                       if (match.isNotEmpty) services.audio.addToQueue(match.first);
                     }
                     controller.showToast('Добавлено в очередь: ${_selectedIds.length}');
@@ -244,12 +259,12 @@ class _DesktopLibraryScreenState extends ConsumerState<DesktopLibraryScreen> {
                   onPressed: () => setState(() => _selectedIds.clear()),
                 ),
               ],
-            ],
-          ),
+            ),
+          ],
           const SizedBox(height: 12),
           Expanded(
             child: switch (_tab) {
-              2 => _buildFoldersTab(state, controller, p),
+              2 => _buildFoldersTab(localFolders, controller, p),
               3 => _buildDownloadsTab(services.downloads.tasks, p),
               _ => _buildTracksTable(displayed, controller, p),
             },
@@ -266,12 +281,16 @@ class _DesktopLibraryScreenState extends ConsumerState<DesktopLibraryScreen> {
       child: Row(
         mainAxisAlignment: align == TextAlign.right ? MainAxisAlignment.end : MainAxisAlignment.start,
         children: [
-          Text(
-            label,
-            style: TextStyle(
-              fontSize: 11,
-              fontWeight: FontWeight.w600,
-              color: active ? p.textPrimary : p.textSecondary,
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+                color: active ? p.textPrimary : p.textSecondary,
+              ),
             ),
           ),
           if (active)
@@ -428,8 +447,8 @@ class _DesktopLibraryScreenState extends ConsumerState<DesktopLibraryScreen> {
     );
   }
 
-  Widget _buildFoldersTab(SonaAppState state, SonaController controller, SonaPalette p) {
-    if (state.localFolders.isEmpty) {
+  Widget _buildFoldersTab(List<LocalFolderInfo> localFolders, SonaController controller, SonaPalette p) {
+    if (localFolders.isEmpty) {
       return Center(
         child: Text(
           'Локальные папки ещё не добавлены. Нажмите «+ Добавить локальную папку».',
@@ -438,10 +457,10 @@ class _DesktopLibraryScreenState extends ConsumerState<DesktopLibraryScreen> {
       );
     }
     return ListView.separated(
-      itemCount: state.localFolders.length,
+      itemCount: localFolders.length,
       separatorBuilder: (_, _) => const SizedBox(height: 8),
       itemBuilder: (ctx, i) {
-        final f = state.localFolders[i];
+        final f = localFolders[i];
         return StudioCard(
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
           child: Row(
@@ -453,7 +472,7 @@ class _DesktopLibraryScreenState extends ConsumerState<DesktopLibraryScreen> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(f.path, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500)),
-                    Text('${f.trackCount} треков', style: TextStyle(fontSize: 11, color: p.textSecondary)),
+                    Text(formatTrackCountRu(f.trackCount), style: TextStyle(fontSize: 11, color: p.textSecondary)),
                   ],
                 ),
               ),

@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
+import 'package:sona/core/utils/ru_plurals.dart';
 import 'package:sona/shared/widgets/sona_artwork.dart';
 import 'package:sona/shared/widgets/studio_badges.dart';
 import 'package:sona/shared/widgets/track_context_menu.dart';
@@ -40,15 +41,6 @@ class _DesktopFavoritesScreenState extends ConsumerState<DesktopFavoritesScreen>
       return '${totalMin ~/ 60} ч ${totalMin % 60} мин';
     }
     return '$totalMin мин';
-  }
-
-  String _formatCount(int n) {
-    final mod100 = n % 100;
-    final mod10 = n % 10;
-    if (mod100 >= 11 && mod100 <= 14) return '$n треков';
-    if (mod10 == 1) return '$n трек';
-    if (mod10 >= 2 && mod10 <= 4) return '$n трека';
-    return '$n треков';
   }
 
   List<SonaTrack> _filterAndSort(List<SonaTrack> input) {
@@ -103,12 +95,16 @@ class _DesktopFavoritesScreenState extends ConsumerState<DesktopFavoritesScreen>
       child: Row(
         mainAxisAlignment: align == TextAlign.right ? MainAxisAlignment.end : MainAxisAlignment.start,
         children: [
-          Text(
-            label,
-            style: TextStyle(
-              fontSize: 11,
-              fontWeight: FontWeight.w600,
-              color: active ? p.textPrimary : p.textSecondary,
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+                color: active ? p.textPrimary : p.textSecondary,
+              ),
             ),
           ),
           if (active)
@@ -131,24 +127,24 @@ class _DesktopFavoritesScreenState extends ConsumerState<DesktopFavoritesScreen>
     final p = context.palette;
 
     return Padding(
-      padding: const EdgeInsets.fromLTRB(24, 20, 24, 12),
+      padding: const EdgeInsets.fromLTRB(20, 14, 20, 8),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           StudioCard(
-            padding: const EdgeInsets.all(18),
+            padding: const EdgeInsets.all(14),
             child: Row(
               children: [
                 Container(
-                  width: 84,
-                  height: 84,
+                  width: 64,
+                  height: 64,
                   decoration: BoxDecoration(
                     color: p.surfaceHover,
                     borderRadius: BorderRadius.circular(8),
                     border: Border.all(color: p.border, width: 1),
                   ),
                   alignment: Alignment.center,
-                  child: Icon(Icons.favorite, size: 36, color: p.accent),
+                  child: Icon(Icons.favorite, size: 28, color: p.accent),
                 ),
                 const SizedBox(width: 18),
                 Expanded(
@@ -171,7 +167,7 @@ class _DesktopFavoritesScreenState extends ConsumerState<DesktopFavoritesScreen>
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        '${_formatCount(favorites.length)} • ${_totalDuration(favorites)}',
+                        '${formatTrackCountRu(favorites.length)} • ${_totalDuration(favorites)}',
                         style: TextStyle(fontSize: 12, color: p.textSecondary),
                       ),
                       const SizedBox(height: 12),
@@ -248,9 +244,9 @@ class _DesktopFavoritesScreenState extends ConsumerState<DesktopFavoritesScreen>
                 Expanded(flex: 3, child: _sortHeaderCell('НАЗВАНИЕ', _FavSortColumn.title, p)),
                 Expanded(flex: 2, child: _sortHeaderCell('ИСПОЛНИТЕЛЬ', _FavSortColumn.artist, p)),
                 Expanded(flex: 2, child: _sortHeaderCell('АЛЬБОМ', _FavSortColumn.album, p)),
-                SizedBox(width: 90, child: _sortHeaderCell('ФОРМАТ', _FavSortColumn.format, p)),
+                SizedBox(width: 78, child: _sortHeaderCell('ФОРМАТ', _FavSortColumn.format, p)),
                 SizedBox(width: 56, child: _sortHeaderCell('ВРЕМЯ', _FavSortColumn.duration, p, align: TextAlign.right)),
-                const SizedBox(width: 72),
+                const SizedBox(width: 92),
               ],
             ),
           ),
@@ -310,7 +306,7 @@ class _DesktopFavoritesScreenState extends ConsumerState<DesktopFavoritesScreen>
                                   ),
                                 ),
                                 SizedBox(
-                                  width: 90,
+                                  width: 78,
                                   child: t.isOfflineAvailable
                                       ? const StatusDotBadge(label: 'Оффлайн')
                                       : FormatBadge(label: t.format),
@@ -324,7 +320,7 @@ class _DesktopFavoritesScreenState extends ConsumerState<DesktopFavoritesScreen>
                                   ),
                                 ),
                                 SizedBox(
-                                  width: 72,
+                                  width: 92,
                                   child: Row(
                                     mainAxisAlignment: MainAxisAlignment.end,
                                     children: [

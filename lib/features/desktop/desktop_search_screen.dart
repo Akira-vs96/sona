@@ -83,6 +83,7 @@ class _DesktopSearchScreenState extends ConsumerState<DesktopSearchScreen> {
                   DropdownMenuItem(value: SearchSourceFilter.youtubeMusic, child: Text('YouTube Music')),
                   DropdownMenuItem(value: SearchSourceFilter.youtubeVideos, child: Text('YouTube (ремиксы)')),
                   DropdownMenuItem(value: SearchSourceFilter.soundcloud, child: Text('SoundCloud')),
+                  DropdownMenuItem(value: SearchSourceFilter.audius, child: Text('Audius')),
                   DropdownMenuItem(value: SearchSourceFilter.local, child: Text('Локальные')),
                 ],
                 onChanged: (v) {
@@ -423,6 +424,7 @@ class _DesktopSearchScreenState extends ConsumerState<DesktopSearchScreen> {
             title: pl.title,
             artist: pl.subtitle ?? 'Плейлист',
             artworkUrl: pl.artworkUrl,
+            isPlaylist: true,
           ));
         }
       },

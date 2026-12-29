@@ -109,4 +109,79 @@ void main() {
 
     await services.dispose();
   });
+
+  testWidgets('desktop sidebar shows Favorites without duplicates and avoids overflow at 900x600', (tester) async {
+    tester.view.physicalSize = const Size(900, 600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final db = await SonaDatabase.openInMemory();
+    await db.upsertTrack(const SonaTrack(
+      id: 'fav_demo',
+      sourceType: TrackSourceType.local,
+      title: 'Studio Favorite',
+      artist: 'Sona Lab',
+      album: 'Test Album',
+      durationMs: 195000,
+      format: 'FLAC',
+      isFavorite: true,
+      isDownloaded: true,
+    ));
+
+    final services = await SonaServices.bootstrap(
+      overrideDb: db,
+      enableNativePlayer: false,
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [sonaServicesProvider.overrideWithValue(services)],
+        child: const SonaApp(),
+      ),
+    );
+    final container = ProviderScope.containerOf(tester.element(find.byType(SonaApp)));
+    await tester.runAsync(() => container.read(sonaControllerProvider.notifier).refreshLibrary());
+    await tester.pumpAndSettle();
+
+    expect(find.text('Избранное'), findsOneWidget);
+    expect(find.text('Оффлайн'), findsNothing);
+    expect(find.text('Локальные папки'), findsNothing);
+
+    await tester.tap(find.text('Избранное'));
+    await tester.pumpAndSettle();
+    expect(find.text('Любимые треки'), findsOneWidget);
+    expect(find.text('1 трек • 3 мин'), findsOneWidget);
+    expect(find.text('Studio Favorite'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    await services.dispose();
+  });
+
+  testWidgets('mobile shell avoids overflow at narrow 360x640 viewport', (tester) async {
+    tester.view.physicalSize = const Size(360, 640);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final db = await SonaDatabase.openInMemory();
+    final services = await SonaServices.bootstrap(
+      overrideDb: db,
+      enableNativePlayer: false,
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [sonaServicesProvider.overrideWithValue(services)],
+        child: const SonaApp(),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Медиатека'));
+    await tester.pumpAndSettle();
+    expect(find.text('Все треки'), findsOneWidget);
+    expect(find.text('Избранное'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    await services.dispose();
+  });
 }

@@ -28,6 +28,7 @@ import 'package:sona/core/sources/music_source.dart';
 import 'package:sona/core/sources/soundcloud_music_source.dart';
 import 'package:sona/core/sync/sync_service.dart';
 import 'package:sona/core/theme/window_theme_bridge.dart';
+import 'package:sona/core/utils/ru_plurals.dart';
 import 'package:uuid/uuid.dart';
 
 enum DesktopRoute { home, search, library, favorites, settings, nowPlaying, playlist, album }
@@ -787,7 +788,7 @@ class SonaController extends StateNotifier<SonaAppState> {
             .map((pl) => SonaRemotePlaylist(
                   id: pl.id,
                   title: pl.name,
-                  subtitle: '${pl.trackCount} треков • Локальный плейлист',
+                  subtitle: '${formatTrackCountRu(pl.trackCount)} • Локальный плейлист',
                   isLocal: true,
                 ))
             .toList(growable: false);
@@ -1041,13 +1042,13 @@ class SonaController extends StateNotifier<SonaAppState> {
       showToast('Все треки плейлиста уже доступны оффлайн', isSuccess: true);
       return;
     }
-    showToast('Скачивание плейлиста (${toDownload.length} треков)...');
+    showToast('Скачивание плейлиста (${formatTrackCountRu(toDownload.length)})...');
     var done = 0;
     for (final t in toDownload) {
       await downloadTrack(t, showFeedback: false);
       done++;
     }
-    showToast('Плейлист скачан ($done треков)', isSuccess: true);
+    showToast('Плейлист скачан (${formatTrackCountRu(done)})', isSuccess: true);
   }
 
   Future<void> openAlbum(SonaAlbum album, {bool navigateDesktopRoute = true}) async {
@@ -1127,7 +1128,7 @@ class SonaController extends StateNotifier<SonaAppState> {
       showToast('Все треки альбома уже доступны оффлайн', isSuccess: true);
       return;
     }
-    showToast('Загрузка альбома «${album.title}» (${toDownload.length} треков)...');
+    showToast('Загрузка альбома «${album.title}» (${formatTrackCountRu(toDownload.length)})...');
     for (final t in toDownload) {
       await downloadTrack(t, showFeedback: false);
     }
@@ -1148,11 +1149,11 @@ class SonaController extends StateNotifier<SonaAppState> {
     );
     if (album.tracks.isEmpty && !album.id.startsWith('MPREb_')) {
       final fallback = matchingFromSearch.isNotEmpty ? matchingFromSearch : [track];
-      showToast('Загрузка альбома «${album.title}» (${fallback.length} треков)...');
+      showToast('Загрузка альбома «${album.title}» (${formatTrackCountRu(fallback.length)})...');
       for (final t in fallback) {
         await downloadTrack(t, showFeedback: false);
       }
-      showToast('Готово: ${fallback.length} треков скачано', isSuccess: true);
+      showToast('Готово: скачано ${formatTrackCountRu(fallback.length)}', isSuccess: true);
       return;
     }
     await downloadAlbum(album);

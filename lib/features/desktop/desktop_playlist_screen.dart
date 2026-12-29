@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
+import 'package:sona/core/utils/ru_plurals.dart';
 import 'package:sona/shared/widgets/sona_artwork.dart';
 import 'package:sona/shared/widgets/studio_badges.dart';
 import 'package:sona/shared/widgets/track_context_menu.dart';
@@ -128,7 +129,7 @@ class DesktopPlaylistScreen extends ConsumerWidget {
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        '${tracks.length} треков • ${_totalDuration(tracks)}',
+                        '${formatTrackCountRu(tracks.length)} • ${_totalDuration(tracks)}',
                         style: TextStyle(fontSize: 12, color: p.textSecondary),
                       ),
                       const SizedBox(height: 12),
@@ -197,7 +198,7 @@ class DesktopPlaylistScreen extends ConsumerWidget {
                 Expanded(flex: 3, child: Text('АЛЬБОМ', style: _hdrStyle(p))),
                 SizedBox(width: 96, child: Text('ФОРМАТ', style: _hdrStyle(p))),
                 SizedBox(width: 56, child: Text('ВРЕМЯ', textAlign: TextAlign.right, style: _hdrStyle(p))),
-                const SizedBox(width: 72),
+                const SizedBox(width: 92),
               ],
             ),
           ),
@@ -269,7 +270,7 @@ class DesktopPlaylistScreen extends ConsumerWidget {
                                       style: TextStyle(fontSize: 12, color: p.textSecondary)),
                                 ),
                                 SizedBox(
-                                  width: 72,
+                                  width: 92,
                                   child: Row(
                                     mainAxisAlignment: MainAxisAlignment.end,
                                     children: [

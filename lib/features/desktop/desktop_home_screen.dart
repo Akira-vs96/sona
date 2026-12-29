@@ -12,14 +12,15 @@ class DesktopHomeScreen extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final state = ref.watch(sonaControllerProvider);
+    final (tracks, recentlyPlayed, remoteOffer) = ref.watch(
+      sonaControllerProvider.select((s) => (s.tracks, s.recentlyPlayed, s.remotePlaybackOffer)),
+    );
     final controller = ref.read(sonaControllerProvider.notifier);
     final p = context.palette;
 
-    final continueTracks = state.recentlyPlayed.isNotEmpty
-        ? state.recentlyPlayed.take(6).toList()
-        : state.tracks.take(6).toList();
-    final remoteOffer = state.remotePlaybackOffer;
+    final continueTracks = recentlyPlayed.isNotEmpty
+        ? recentlyPlayed.take(6).toList()
+        : tracks.take(6).toList();
 
     return CustomScrollView(
       slivers: [
@@ -159,19 +160,19 @@ class DesktopHomeScreen extends ConsumerWidget {
           itemExtent: 44,
           delegate: SliverChildBuilderDelegate(
             (ctx, index) {
-              final track = state.tracks[index];
+              final track = tracks[index];
               return Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 24),
                 child: _DenseTrackRow(
                   index: index + 1,
                   track: track,
-                  onTap: () => controller.playTrack(track, queue: state.tracks),
+                  onTap: () => controller.playTrack(track, queue: tracks),
                   onFavorite: () => controller.toggleFavorite(track),
                   onDownload: () => controller.downloadTrack(track),
                 ),
               );
             },
-            childCount: state.tracks.length,
+            childCount: tracks.length,
           ),
         ),
         const SliverToBoxAdapter(child: SizedBox(height: 24)),
@@ -198,7 +199,7 @@ class _TrackTableHeader extends StatelessWidget {
           Expanded(flex: 3, child: Text('АЛЬБОМ', style: style)),
           SizedBox(width: 96, child: Text('ФОРМАТ', style: style)),
           SizedBox(width: 56, child: Text('ВРЕМЯ', textAlign: TextAlign.right, style: style)),
-          const SizedBox(width: 100),
+          const SizedBox(width: 112),
         ],
       ),
     );
@@ -282,7 +283,7 @@ class _DenseTrackRow extends ConsumerWidget {
               ),
             ),
             SizedBox(
-              width: 100,
+              width: 112,
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.end,
                 children: [

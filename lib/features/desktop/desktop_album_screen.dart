@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
+import 'package:sona/core/utils/ru_plurals.dart';
 import 'package:sona/shared/widgets/sona_artwork.dart';
 import 'package:sona/shared/widgets/studio_badges.dart';
 import 'package:sona/shared/widgets/track_context_menu.dart';
@@ -66,7 +67,7 @@ class DesktopAlbumScreen extends ConsumerWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        'АЛЬБОМ',
+                        album.isPlaylistCollection ? 'ПЛЕЙЛИСТ' : 'АЛЬБОМ',
                         style: TextStyle(
                           fontSize: 10,
                           fontWeight: FontWeight.w600,
@@ -86,7 +87,7 @@ class DesktopAlbumScreen extends ConsumerWidget {
                         [
                           album.artist,
                           if (album.year != null) '${album.year}',
-                          '${tracks.length} треков',
+                          formatTrackCountRu(tracks.length),
                           if (tracks.isNotEmpty) _totalDuration(tracks),
                         ].join(' • '),
                         style: TextStyle(fontSize: 12, color: p.textSecondary),
@@ -117,7 +118,7 @@ class DesktopAlbumScreen extends ConsumerWidget {
                                       ),
                                     ),
                             icon: const Icon(Icons.download_outlined, size: 16),
-                            label: const Text('Скачать альбом'),
+                            label: Text(album.isPlaylistCollection ? 'Скачать плейлист' : 'Скачать альбом'),
                           ),
                           OutlinedButton.icon(
                             onPressed: tracks.isEmpty

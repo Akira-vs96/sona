@@ -27,12 +27,12 @@ class MobileShell extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final state = ref.watch(sonaControllerProvider);
+    final mobileTab = ref.watch(sonaControllerProvider.select((s) => s.mobileTab));
     final controller = ref.read(sonaControllerProvider.notifier);
     final services = ref.read(sonaServicesProvider);
     final p = context.palette;
 
-    final body = switch (state.mobileTab) {
+    final body = switch (mobileTab) {
       MobileTab.home => const MobileHomeScreen(),
       MobileTab.search => const MobileSearchScreen(),
       MobileTab.library => const MobileLibraryScreen(),
@@ -157,7 +157,7 @@ class MobileShell extends ConsumerWidget {
                 child: NavigationBar(
                   height: 60,
                   backgroundColor: p.shell,
-                  selectedIndex: state.mobileTab.index,
+                  selectedIndex: mobileTab.index,
                   onDestinationSelected: (i) => controller.setMobileTab(MobileTab.values[i]),
                   destinations: const [
                     NavigationDestination(icon: Icon(Icons.home_outlined), selectedIcon: Icon(Icons.home), label: 'Главная'),

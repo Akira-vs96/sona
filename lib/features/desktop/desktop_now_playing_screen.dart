@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
+import 'package:sona/core/utils/ru_plurals.dart';
 import 'package:sona/shared/widgets/lyrics_view.dart';
 import 'package:sona/shared/widgets/sona_artwork.dart';
 import 'package:sona/shared/widgets/studio_badges.dart';
@@ -18,11 +19,12 @@ class DesktopNowPlayingScreen extends ConsumerStatefulWidget {
 class _DesktopNowPlayingScreenState extends ConsumerState<DesktopNowPlayingScreen> {
   @override
   Widget build(BuildContext context) {
-    final state = ref.watch(sonaControllerProvider);
+    final lyrics = ref.watch(sonaControllerProvider.select((s) => s.lyrics));
+    final isLoadingLyrics = ref.watch(sonaControllerProvider.select((s) => s.isLoadingLyrics));
+    final queueExpanded = ref.watch(sonaControllerProvider.select((s) => s.nowPlayingQueueExpanded));
     final controller = ref.read(sonaControllerProvider.notifier);
     final audio = ref.read(sonaServicesProvider).audio;
     final p = context.palette;
-    final queueExpanded = state.nowPlayingQueueExpanded;
 
     return Column(
       children: [
@@ -59,16 +61,18 @@ class _DesktopNowPlayingScreenState extends ConsumerState<DesktopNowPlayingScree
               const Spacer(),
               Text('Сейчас играет', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: p.textPrimary)),
               const Spacer(),
-              ValueListenableBuilder<SonaTrack?>(
-                valueListenable: audio.currentTrack,
-                builder: (_, _, _) => Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                  decoration: BoxDecoration(
-                    color: p.surface,
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: p.border, width: 1),
+              Flexible(
+                child: ValueListenableBuilder<SonaTrack?>(
+                  valueListenable: audio.currentTrack,
+                  builder: (_, _, _) => Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    decoration: BoxDecoration(
+                      color: p.surface,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: p.border, width: 1),
+                    ),
+                    child: StatusDotBadge(label: audio.audioPathIndicator, isActive: true),
                   ),
-                  child: StatusDotBadge(label: audio.audioPathIndicator, isActive: true),
                 ),
               ),
               const SizedBox(width: 8),
@@ -119,21 +123,26 @@ class _DesktopNowPlayingScreenState extends ConsumerState<DesktopNowPlayingScree
               // Left column: Artwork, waveform scrubber, transport & volume
               SizedBox(
                 width: 390,
-                child: Padding(
-                  padding: const EdgeInsets.all(28),
-                  child: ValueListenableBuilder<SonaTrack?>(
-                    valueListenable: audio.currentTrack,
-                    builder: (_, track, _) {
-                      if (track == null) {
-                        return Center(
-                          child: Text('Выберите трек для воспроизведения', style: TextStyle(color: p.textSecondary)),
-                        );
-                      }
-                      return Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          SonaArtwork(url: track.artworkUrl, size: 280, borderRadius: 10),
-                          const SizedBox(height: 22),
+                child: LayoutBuilder(
+                  builder: (ctx, c) {
+                    final artSize = (c.maxHeight - 320).clamp(140.0, 280.0);
+                    return SingleChildScrollView(
+                      padding: const EdgeInsets.all(24),
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(minHeight: (c.maxHeight - 48).clamp(0.0, double.infinity)),
+                        child: ValueListenableBuilder<SonaTrack?>(
+                          valueListenable: audio.currentTrack,
+                          builder: (_, track, _) {
+                            if (track == null) {
+                              return Center(
+                                child: Text('Выберите трек для воспроизведения', style: TextStyle(color: p.textSecondary)),
+                              );
+                            }
+                            return Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                SonaArtwork(url: track.artworkUrl, size: artSize, borderRadius: 10),
+                                const SizedBox(height: 18),
                           Row(
                             children: [
                               Expanded(
@@ -266,6 +275,9 @@ class _DesktopNowPlayingScreenState extends ConsumerState<DesktopNowPlayingScree
                     },
                   ),
                 ),
+                );
+                },
+                ),
               ),
               VerticalDivider(color: p.border, width: 1),
               // Center column: Synced LRC Lyrics
@@ -279,8 +291,8 @@ class _DesktopNowPlayingScreenState extends ConsumerState<DesktopNowPlayingScree
                     ),
                     Expanded(
                       child: SyncedLyricsView(
-                        lyrics: state.lyrics,
-                        isLoading: state.isLoadingLyrics,
+                        lyrics: lyrics,
+                        isLoading: isLoadingLyrics,
                         progressListenable: audio.progress,
                         onSeek: audio.seek,
                       ),
@@ -307,7 +319,7 @@ class _DesktopNowPlayingScreenState extends ConsumerState<DesktopNowPlayingScree
                               child: const Text('Очистить', style: TextStyle(fontSize: 12)),
                             ),
                             IconButton(
-                              onPressed: () => controller.saveQueueAsPlaylist('Очередь ${DateTime.now().hour}:${DateTime.now().minute}'),
+                              onPressed: () => controller.saveQueueAsPlaylist(formatQueuePlaylistName(DateTime.now())),
                               icon: Icon(Icons.playlist_add_check, size: 18, color: p.textSecondary),
                               tooltip: 'Сохранить как плейлист',
                               visualDensity: VisualDensity.compact,

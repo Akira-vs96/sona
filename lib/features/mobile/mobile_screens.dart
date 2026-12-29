@@ -5,6 +5,7 @@ import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/platform/android_permissions.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
+import 'package:sona/core/utils/ru_plurals.dart';
 import 'package:sona/shared/widgets/eq_panel.dart';
 import 'package:sona/shared/widgets/playlist_import_dialog.dart';
 import 'package:sona/shared/widgets/sona_artwork.dart';
@@ -16,12 +17,16 @@ class MobileHomeScreen extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final state = ref.watch(sonaControllerProvider);
+    final (tracks, recentlyPlayed, offlineMode, isAuth, remoteOffer) = ref.watch(
+      sonaControllerProvider.select(
+        (s) => (s.tracks, s.recentlyPlayed, s.offlineMode, s.sync.isAuthenticated, s.remotePlaybackOffer),
+      ),
+    );
     final controller = ref.read(sonaControllerProvider.notifier);
     final p = context.palette;
-    final gridTracks = state.recentlyPlayed.isNotEmpty
-        ? state.recentlyPlayed.take(4).toList()
-        : state.tracks.take(4).toList();
+    final gridTracks = recentlyPlayed.isNotEmpty
+        ? recentlyPlayed.take(4).toList()
+        : tracks.take(4).toList();
 
     return ListView(
       padding: const EdgeInsets.all(16),
@@ -40,36 +45,36 @@ class MobileHomeScreen extends ConsumerWidget {
                 children: [
                   const Text('Sona', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
                   StatusDotBadge(
-                    label: state.sync.isAuthenticated ? 'Синхронизировано' : 'Локально',
-                    isActive: state.sync.isAuthenticated && !state.offlineMode,
+                    label: isAuth ? 'Синхронизировано' : 'Локально',
+                    isActive: isAuth && !offlineMode,
                   ),
                 ],
               ),
             ),
             Text('Оффлайн', style: TextStyle(fontSize: 11, color: p.textSecondary)),
-            Switch(value: state.offlineMode, onChanged: controller.setOfflineMode),
+            Switch(value: offlineMode, onChanged: controller.setOfflineMode),
           ],
         ),
         const SizedBox(height: 18),
-        if (state.remotePlaybackOffer != null) ...[
+        if (remoteOffer != null) ...[
           StudioCard(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
             child: Row(
               children: [
-                SonaArtwork(url: state.remotePlaybackOffer!.track.artworkUrl, size: 40, borderRadius: 6),
+                SonaArtwork(url: remoteOffer.track.artworkUrl, size: 40, borderRadius: 6),
                 const SizedBox(width: 10),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        'С ${state.remotePlaybackOffer!.deviceName}',
+                        'С ${remoteOffer.deviceName}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: p.accent),
                       ),
                       Text(
-                        state.remotePlaybackOffer!.track.title,
+                        remoteOffer.track.title,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
@@ -130,10 +135,10 @@ class MobileHomeScreen extends ConsumerWidget {
         const SizedBox(height: 20),
         Text('Недавно добавленные', style: Theme.of(context).textTheme.titleMedium),
         const SizedBox(height: 8),
-        ...state.tracks.take(20).map((t) => ListTile(
+        ...tracks.take(20).map((t) => ListTile(
               contentPadding: EdgeInsets.zero,
               dense: true,
-              onTap: () => controller.playTrack(t, queue: state.tracks),
+              onTap: () => controller.playTrack(t, queue: tracks),
               leading: SonaArtwork(url: t.artworkUrl, size: 42, borderRadius: 6),
               title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
               subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
@@ -217,6 +222,7 @@ class _MobileSearchScreenState extends ConsumerState<MobileSearchScreen> {
                   (SearchSourceFilter.youtubeMusic, 'YouTube Music'),
                   (SearchSourceFilter.youtubeVideos, 'YouTube (ремиксы)'),
                   (SearchSourceFilter.soundcloud, 'SoundCloud'),
+                  (SearchSourceFilter.audius, 'Audius'),
                   (SearchSourceFilter.local, 'Локальные'),
                 ])
                   Padding(
@@ -399,6 +405,7 @@ class _MobileSearchScreenState extends ConsumerState<MobileSearchScreen> {
                                               title: pl.title,
                                               artist: pl.subtitle ?? 'Плейлист',
                                               artworkUrl: pl.artworkUrl,
+                                              isPlaylist: true,
                                             ),
                                             navigateDesktopRoute: false,
                                           );
@@ -620,7 +627,7 @@ class _MobileLibraryScreenState extends ConsumerState<MobileLibraryScreen> {
                                   contentPadding: EdgeInsets.zero,
                                   leading: Icon(Icons.queue_music, color: p.accent),
                                   title: Text(pl.name),
-                                  subtitle: Text('${pl.trackCount} треков'),
+                                  subtitle: Text(formatTrackCountRu(pl.trackCount)),
                                   trailing: const Icon(Icons.chevron_right, size: 18),
                                   onTap: () {
                                     controller.openPlaylist(pl.id, navigateDesktopRoute: false);
@@ -668,7 +675,7 @@ class _MobileLibraryScreenState extends ConsumerState<MobileLibraryScreen> {
                                   contentPadding: EdgeInsets.zero,
                                   leading: Icon(Icons.folder_outlined, color: p.accent),
                                   title: Text(f.path, maxLines: 1, overflow: TextOverflow.ellipsis),
-                                  subtitle: Text('${f.trackCount} треков'),
+                                  subtitle: Text(formatTrackCountRu(f.trackCount)),
                                   trailing: Row(
                                     mainAxisSize: MainAxisSize.min,
                                     children: [
@@ -885,7 +892,7 @@ class MobilePlaylistDetailScreen extends ConsumerWidget {
                       ),
                       const SizedBox(width: 12),
                       Text(
-                        '${tracks.length} треков',
+                        formatTrackCountRu(tracks.length),
                         style: TextStyle(fontSize: 12, color: p.textSecondary),
                       ),
                     ],
@@ -921,11 +928,14 @@ class MobileAlbumDetailScreen extends ConsumerWidget {
       appBar: AppBar(
         backgroundColor: p.shell,
         elevation: 0,
-        title: Text(album?.title ?? 'Альбом', style: const TextStyle(fontSize: 16)),
+        title: Text(
+          album?.title ?? (album?.isPlaylistCollection == true ? 'Плейлист' : 'Альбом'),
+          style: const TextStyle(fontSize: 16),
+        ),
         actions: [
           if (album != null && tracks.isNotEmpty)
             IconButton(
-              tooltip: 'Скачать альбом',
+              tooltip: album.isPlaylistCollection ? 'Скачать плейлист' : 'Скачать альбом',
               icon: const Icon(Icons.download_outlined, size: 20),
               onPressed: () => controller.downloadAlbum(SonaAlbum(
                 id: album.id,
@@ -955,7 +965,7 @@ class MobileAlbumDetailScreen extends ConsumerWidget {
                               children: [
                                 Text(album.title, maxLines: 2, overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
-                                Text('${album.artist} • ${tracks.length} треков',
+                                Text('${album.artist} • ${formatTrackCountRu(tracks.length)}',
                                     style: TextStyle(fontSize: 12, color: p.textSecondary)),
                                 const SizedBox(height: 8),
                                 Wrap(

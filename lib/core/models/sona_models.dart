@@ -8,7 +8,7 @@ enum StreamingQuality { flac, kbps320, kbps192 }
 
 enum SourceFilter { all, online, offline, local }
 
-enum SearchSourceFilter { all, youtubeMusic, youtubeVideos, soundcloud, local }
+enum SearchSourceFilter { all, youtubeMusic, youtubeVideos, soundcloud, audius, local }
 
 enum SonaThemeMode { dark, light, system }
 
@@ -190,6 +190,7 @@ class SonaAlbum {
     this.artworkUrl,
     this.year,
     this.tracks = const [],
+    this.isPlaylist = false,
   });
 
   final String id;
@@ -198,6 +199,14 @@ class SonaAlbum {
   final String? artworkUrl;
   final int? year;
   final List<SonaTrack> tracks;
+  final bool isPlaylist;
+
+  bool get isPlaylistCollection =>
+      isPlaylist ||
+      id.startsWith('VL') ||
+      id.startsWith('PL') ||
+      id.startsWith('RDCLAK') ||
+      id.startsWith('sc_pl_');
 }
 
 class SonaArtist {

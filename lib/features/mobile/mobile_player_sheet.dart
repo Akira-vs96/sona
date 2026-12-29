@@ -1,9 +1,12 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:sona/core/audio/sona_audio_engine.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
+import 'package:sona/core/utils/ru_plurals.dart';
 import 'package:sona/shared/widgets/eq_panel.dart';
 import 'package:sona/shared/widgets/lyrics_view.dart';
 import 'package:sona/shared/widgets/sona_artwork.dart';
@@ -67,10 +70,17 @@ class MobilePlayerScreen extends ConsumerWidget {
             if (track == null) {
               return Center(child: Text('Нет активного трека', style: TextStyle(color: p.textSecondary)));
             }
-            return Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
-              child: Column(
-                children: [
+            return LayoutBuilder(
+              builder: (ctx, c) {
+                final artSize = math
+                    .min(c.maxWidth - 48, c.maxHeight - 360)
+                    .clamp(150.0, 280.0);
+                final isShort = c.maxHeight < 620;
+                final content = Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+                  child: Column(
+                    mainAxisSize: isShort ? MainAxisSize.min : MainAxisSize.max,
+                    children: [
                   Row(
                     children: [
                       IconButton(
@@ -93,9 +103,9 @@ class MobilePlayerScreen extends ConsumerWidget {
                       ),
                     ],
                   ),
-                  const Spacer(),
-                  SonaArtwork(url: track.artworkUrl, size: 280, borderRadius: 12),
-                  const SizedBox(height: 24),
+                  if (isShort) const SizedBox(height: 12) else const Spacer(),
+                  SonaArtwork(url: track.artworkUrl, size: artSize, borderRadius: 12),
+                  const SizedBox(height: 20),
                   Row(
                     children: [
                       Expanded(
@@ -170,35 +180,49 @@ class MobilePlayerScreen extends ConsumerWidget {
                       ),
                     ],
                   ),
-                  const Spacer(),
+                  if (isShort) const SizedBox(height: 16) else const Spacer(),
                   // Bottom 4-button action bar: Текст, Эквалайзер, Таймер сна, Очередь
                   Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      TextButton.icon(
-                        onPressed: () => _openLyricsOrQueue(context, 0),
-                        icon: Icon(Icons.lyrics_outlined, size: 17, color: p.textSecondary),
-                        label: Text('Текст', style: TextStyle(fontSize: 11, color: p.textSecondary)),
+                      Expanded(
+                        child: TextButton.icon(
+                          style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 4)),
+                          onPressed: () => _openLyricsOrQueue(context, 0),
+                          icon: Icon(Icons.lyrics_outlined, size: 16, color: p.textSecondary),
+                          label: Text('Текст', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: p.textSecondary)),
+                        ),
                       ),
-                      TextButton.icon(
-                        onPressed: () => _showEqSheet(context, audio),
-                        icon: Icon(Icons.equalizer, size: 17, color: p.textSecondary),
-                        label: Text('EQ', style: TextStyle(fontSize: 11, color: p.textSecondary)),
+                      Expanded(
+                        child: TextButton.icon(
+                          style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 4)),
+                          onPressed: () => _showEqSheet(context, audio),
+                          icon: Icon(Icons.equalizer, size: 16, color: p.textSecondary),
+                          label: Text('EQ', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: p.textSecondary)),
+                        ),
                       ),
-                      TextButton.icon(
-                        onPressed: () => _showSleepSheet(context, audio),
-                        icon: Icon(Icons.bedtime_outlined, size: 17, color: p.textSecondary),
-                        label: Text('Сон', style: TextStyle(fontSize: 11, color: p.textSecondary)),
+                      Expanded(
+                        child: TextButton.icon(
+                          style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 4)),
+                          onPressed: () => _showSleepSheet(context, audio),
+                          icon: Icon(Icons.bedtime_outlined, size: 16, color: p.textSecondary),
+                          label: Text('Сон', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: p.textSecondary)),
+                        ),
                       ),
-                      TextButton.icon(
-                        onPressed: () => _openLyricsOrQueue(context, 1),
-                        icon: Icon(Icons.queue_music, size: 17, color: p.textSecondary),
-                        label: Text('Очередь', style: TextStyle(fontSize: 11, color: p.textSecondary)),
+                      Expanded(
+                        child: TextButton.icon(
+                          style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 4)),
+                          onPressed: () => _openLyricsOrQueue(context, 1),
+                          icon: Icon(Icons.queue_music, size: 16, color: p.textSecondary),
+                          label: Text('Очередь', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: p.textSecondary)),
+                        ),
                       ),
                     ],
                   ),
                 ],
               ),
+            );
+                return isShort ? SingleChildScrollView(child: content) : content;
+              },
             );
           },
         ),
@@ -290,12 +314,9 @@ class _MobileLyricsQueueScreenState extends ConsumerState<MobileLyricsQueueScree
                             const Spacer(),
                             TextButton.icon(
                               onPressed: () {
-                                final now = DateTime.now();
-                                final hh = now.hour.toString().padLeft(2, '0');
-                                final mm = now.minute.toString().padLeft(2, '0');
                                 ref
                                     .read(sonaControllerProvider.notifier)
-                                    .saveQueueAsPlaylist('Очередь $hh:$mm');
+                                    .saveQueueAsPlaylist(formatQueuePlaylistName(DateTime.now()));
                               },
                               icon: const Icon(Icons.playlist_add_check, size: 16),
                               label: const Text('Сохранить', style: TextStyle(fontSize: 12)),

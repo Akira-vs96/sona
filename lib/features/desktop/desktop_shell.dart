@@ -619,16 +619,21 @@ class _DesktopPlayerBar extends ConsumerWidget {
 
     return Container(
       height: 76,
-      padding: const EdgeInsets.symmetric(horizontal: 16),
+      padding: const EdgeInsets.symmetric(horizontal: 14),
       decoration: BoxDecoration(
         color: p.shell,
         border: Border(top: BorderSide(color: p.border, width: 1)),
       ),
-      child: Row(
-        children: [
-          // Left: Track info
-          SizedBox(
-            width: 260,
+      child: LayoutBuilder(
+        builder: (ctx, c) {
+          final isCompact = c.maxWidth < 1040;
+          final leftWidth = isCompact ? 196.0 : 260.0;
+          final rightWidth = isCompact ? 290.0 : 368.0;
+          return Row(
+            children: [
+              // Left: Track info
+              SizedBox(
+                width: leftWidth,
             child: ValueListenableBuilder<SonaTrack?>(
               valueListenable: audio.currentTrack,
               builder: (ctx, track, _) {
@@ -787,19 +792,21 @@ class _DesktopPlayerBar extends ConsumerWidget {
               ],
             ),
           ),
-          // Right: Format badge, Lyrics, EQ, Queue, Output device, Volume
+          // Right: Format badge, Lyrics, EQ, Queue, Sleep Timer, Output device, Volume
           SizedBox(
-            width: 320,
+            width: rightWidth,
             child: Row(
               mainAxisAlignment: MainAxisAlignment.end,
               children: [
-                ValueListenableBuilder<SonaTrack?>(
-                  valueListenable: audio.currentTrack,
-                  builder: (_, track, _) => track != null
-                      ? FormatBadge(label: track.formatBadge)
-                      : const SizedBox.shrink(),
-                ),
-                const SizedBox(width: 6),
+                if (!isCompact) ...[
+                  ValueListenableBuilder<SonaTrack?>(
+                    valueListenable: audio.currentTrack,
+                    builder: (_, track, _) => track != null
+                        ? FormatBadge(label: track.formatBadge)
+                        : const SizedBox.shrink(),
+                  ),
+                  const SizedBox(width: 4),
+                ],
                 IconButton(
                   onPressed: onOpenLyrics,
                   icon: Icon(Icons.lyrics_outlined, size: 17, color: p.textSecondary),
@@ -862,7 +869,7 @@ class _DesktopPlayerBar extends ConsumerWidget {
                   ),
                 ),
                 SizedBox(
-                  width: 78,
+                  width: isCompact ? 54 : 76,
                   child: ValueListenableBuilder<double>(
                     valueListenable: audio.volume,
                     builder: (_, vol, _) => Slider(
@@ -876,7 +883,9 @@ class _DesktopPlayerBar extends ConsumerWidget {
               ],
             ),
           ),
-        ],
+            ],
+          );
+        },
       ),
     );
   }

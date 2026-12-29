@@ -65,6 +65,13 @@ class CompositeMusicSource implements MusicSource {
           tracks: deduplicateAndRankTracks(sc.tracks, trimmed),
           playlists: sc.playlists,
         );
+      case SearchSourceFilter.audius:
+        final au = audius != null
+            ? await _safe(() => audius!.search(trimmed, limit: limit))
+            : const SearchResults();
+        return SearchResults(
+          tracks: deduplicateAndRankTracks(au.tracks, trimmed),
+        );
       case SearchSourceFilter.local:
         return const SearchResults();
       case SearchSourceFilter.all:
