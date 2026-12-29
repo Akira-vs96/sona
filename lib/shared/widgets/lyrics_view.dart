@@ -6,8 +6,8 @@ import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/sources/lrclib_lyrics_service.dart';
 import 'package:sona/core/theme/sona_theme.dart';
 
-/// Synced LRC lyrics view with smooth auto-scroll to active line
-/// and temporary pause when the user scrolls manually.
+/// Synced LRC lyrics view with smooth auto-scroll to active line.
+/// Rebuilds the list ONLY when `activeIndex` actually changes (zero 3 Hz rebuilds).
 class SyncedLyricsView extends StatefulWidget {
   const SyncedLyricsView({
     super.key,
@@ -29,26 +29,55 @@ class SyncedLyricsView extends StatefulWidget {
 class _SyncedLyricsViewState extends State<SyncedLyricsView> {
   final ScrollController _scrollController = ScrollController();
   final Map<int, GlobalKey> _lineKeys = {};
+  final ValueNotifier<int> _activeIndexNotifier = ValueNotifier(-1);
   Timer? _resumeAutoScrollTimer;
-  int _lastActiveIdx = -1;
+  int _lastScrolledIdx = -1;
   bool _userScrolling = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.progressListenable.addListener(_onProgressChanged);
+    _updateActiveIndex();
+  }
 
   @override
   void didUpdateWidget(SyncedLyricsView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.progressListenable != widget.progressListenable) {
+      oldWidget.progressListenable.removeListener(_onProgressChanged);
+      widget.progressListenable.addListener(_onProgressChanged);
+    }
     if (oldWidget.lyrics.rawLrc != widget.lyrics.rawLrc) {
       _lineKeys.clear();
-      _lastActiveIdx = -1;
+      _lastScrolledIdx = -1;
       _userScrolling = false;
       _resumeAutoScrollTimer?.cancel();
+      _activeIndexNotifier.value = -1;
+      _updateActiveIndex();
     }
   }
 
   @override
   void dispose() {
+    widget.progressListenable.removeListener(_onProgressChanged);
     _resumeAutoScrollTimer?.cancel();
+    _activeIndexNotifier.dispose();
     _scrollController.dispose();
     super.dispose();
+  }
+
+  void _onProgressChanged() {
+    _updateActiveIndex();
+  }
+
+  void _updateActiveIndex() {
+    if (!widget.lyrics.hasSynced) return;
+    final nextIdx = widget.lyrics.activeIndexAt(widget.progressListenable.value.position);
+    if (nextIdx != _activeIndexNotifier.value) {
+      _activeIndexNotifier.value = nextIdx;
+      _scrollToActive(nextIdx);
+    }
   }
 
   GlobalKey _keyFor(int index) => _lineKeys.putIfAbsent(index, GlobalKey.new);
@@ -62,8 +91,8 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
   }
 
   void _scrollToActive(int activeIdx) {
-    if (activeIdx < 0 || _userScrolling || activeIdx == _lastActiveIdx) return;
-    _lastActiveIdx = activeIdx;
+    if (activeIdx < 0 || _userScrolling || activeIdx == _lastScrolledIdx) return;
+    _lastScrolledIdx = activeIdx;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || _userScrolling) return;
       final ctx = _lineKeys[activeIdx]?.currentContext;
@@ -124,11 +153,9 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
         _onUserScroll();
         return false;
       },
-      child: ValueListenableBuilder<PlaybackProgress>(
-        valueListenable: widget.progressListenable,
-        builder: (context, prog, _) {
-          final activeIdx = widget.lyrics.activeIndexAt(prog.position);
-          _scrollToActive(activeIdx);
+      child: ValueListenableBuilder<int>(
+        valueListenable: _activeIndexNotifier,
+        builder: (context, activeIdx, _) {
           return ListView.builder(
             controller: _scrollController,
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
@@ -141,7 +168,7 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
                 onTap: () {
                   _userScrolling = false;
                   _resumeAutoScrollTimer?.cancel();
-                  _lastActiveIdx = -1;
+                  _lastScrolledIdx = -1;
                   widget.onSeek(line.timestamp);
                 },
                 borderRadius: BorderRadius.circular(6),

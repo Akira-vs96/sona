@@ -253,9 +253,16 @@ class _DesktopSettingsScreenState extends ConsumerState<DesktopSettingsScreen> {
                             valueListenable: audio.crossfadeSeconds,
                             builder: (_, cf, _) => Row(
                               children: [
-                                Text('Crossfade: ${cf.toStringAsFixed(0)} сек', style: TextStyle(fontSize: 12, color: p.textSecondary)),
+                                Text('Плавный переход (Fade): ${cf.toStringAsFixed(1)} сек',
+                                    style: TextStyle(fontSize: 12, color: p.textSecondary)),
                                 Expanded(
-                                  child: Slider(min: 0, max: 12, divisions: 12, value: cf, onChanged: audio.setCrossfade),
+                                  child: Slider(
+                                    min: 0,
+                                    max: 4,
+                                    divisions: 8,
+                                    value: cf.clamp(0.0, 4.0),
+                                    onChanged: audio.setCrossfade,
+                                  ),
                                 ),
                               ],
                             ),

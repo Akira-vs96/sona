@@ -52,7 +52,14 @@ class AudiusMusicSource implements MusicSource {
   }
 
   @override
-  Future<ResolvedStream?> resolveStream(SonaTrack track, StreamingQuality quality) async {
+  void invalidateStreamCache(SonaTrack track, {String? failedRoute}) {}
+
+  @override
+  Future<ResolvedStream?> resolveStream(
+    SonaTrack track,
+    StreamingQuality quality, {
+    Set<String> excludeRoutes = const {},
+  }) async {
     if (!supportsTrack(track)) return null;
     final rawId = track.id.substring(3).trim();
     if (rawId.isEmpty) return null;

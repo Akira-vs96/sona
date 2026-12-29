@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
 import 'package:sona/core/models/sona_models.dart';
+import 'package:sona/core/utils/local_track_id.dart';
 
 const _supportedExtensions = {'.flac', '.mp3', '.opus', '.ogg', '.m4a', '.aac', '.wav'};
 
@@ -112,7 +113,7 @@ SonaTrack _readTrackBasic(File file, String ext) {
     }
   } catch (_) {}
 
-  final id = 'local_${file.path.hashCode.toUnsigned(32).toRadixString(16)}';
+  final id = localTrackIdForPath(file.path);
   return SonaTrack(
     id: id,
     sourceType: TrackSourceType.local,

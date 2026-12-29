@@ -127,7 +127,16 @@ class SoundCloudMusicSource implements MusicSource {
   }
 
   @override
-  Future<ResolvedStream?> resolveStream(SonaTrack track, StreamingQuality quality) async {
+  void invalidateStreamCache(SonaTrack track, {String? failedRoute}) {
+    _clientId = null;
+  }
+
+  @override
+  Future<ResolvedStream?> resolveStream(
+    SonaTrack track,
+    StreamingQuality quality, {
+    Set<String> excludeRoutes = const {},
+  }) async {
     final numericId = track.id.startsWith('sc_') ? track.id.substring(3) : track.id;
     if (numericId.isEmpty) return null;
 

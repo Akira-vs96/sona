@@ -82,7 +82,7 @@ class _PlaylistImportViewState extends ConsumerState<_PlaylistImportView>
   Future<void> _pickFile() async {
     final res = await FilePicker.platform.pickFiles(
       type: FileType.custom,
-      allowedExtensions: const ['m3u', 'm3u8', 'csv', 'txt'],
+      allowedExtensions: const ['m3u', 'm3u8', 'csv', 'json', 'txt'],
     );
     if (res == null || res.files.isEmpty) return;
     final file = res.files.first;
@@ -114,7 +114,7 @@ class _PlaylistImportViewState extends ConsumerState<_PlaylistImportView>
       return;
     }
     if (tabIdx == 1 && (_selectedFilePath == null || _selectedFilePath!.isEmpty)) {
-      setState(() => _error = 'Выберите файл .m3u, .m3u8, .csv или .txt');
+      setState(() => _error = 'Выберите файл .m3u, .m3u8, .csv, .json или .txt');
       return;
     }
     if (tabIdx == 2 && _textCtrl.text.trim().isEmpty) {
@@ -444,7 +444,7 @@ class _PlaylistImportViewState extends ConsumerState<_PlaylistImportView>
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  '.m3u, .m3u8, .csv (Spotify/Exportify, VK, Яндекс), .txt',
+                  '.m3u, .m3u8, .csv (Spotify/Exportify, VK, Яндекс), .json (бэкап Sona), .txt',
                   textAlign: TextAlign.center,
                   style: TextStyle(fontSize: 11, color: p.textSecondary),
                 ),

@@ -16,6 +16,7 @@ import 'package:sona/core/audio/windows_smtc_service.dart';
 import 'package:sona/core/database/app_database.dart';
 import 'package:sona/core/import/playlist_import_service.dart';
 import 'package:sona/core/models/sona_models.dart';
+import 'package:sona/core/platform/android_permissions.dart';
 import 'package:sona/core/rust/sona_rust_bridge.dart';
 import 'package:sona/core/sources/artwork_cache.dart';
 import 'package:sona/core/sources/audius_music_source.dart';
@@ -58,6 +59,7 @@ class SonaAppState {
     this.cachePath = '',
     this.minimizeToTray = true,
     this.tracks = const [],
+    this.totalTrackCount = 0,
     this.recentlyPlayed = const [],
     this.playlists = const [],
     this.localFolders = const [],
@@ -94,6 +96,7 @@ class SonaAppState {
   final String cachePath;
   final bool minimizeToTray;
   final List<SonaTrack> tracks;
+  final int totalTrackCount;
   final List<SonaTrack> recentlyPlayed;
   final List<SonaPlaylist> playlists;
   final List<LocalFolderInfo> localFolders;
@@ -132,6 +135,8 @@ class SonaAppState {
   List<SonaTrack> get favoriteTracks =>
       tracks.where((t) => t.isFavorite).toList(growable: false);
 
+  bool get hasMoreTracks => tracks.length < totalTrackCount;
+
   SonaPlaylist? get selectedPlaylist {
     final id = selectedPlaylistId;
     if (id == null) return null;
@@ -156,6 +161,7 @@ class SonaAppState {
     String? cachePath,
     bool? minimizeToTray,
     List<SonaTrack>? tracks,
+    int? totalTrackCount,
     List<SonaTrack>? recentlyPlayed,
     List<SonaPlaylist>? playlists,
     List<LocalFolderInfo>? localFolders,
@@ -195,6 +201,7 @@ class SonaAppState {
       cachePath: cachePath ?? this.cachePath,
       minimizeToTray: minimizeToTray ?? this.minimizeToTray,
       tracks: tracks ?? this.tracks,
+      totalTrackCount: totalTrackCount ?? this.totalTrackCount,
       recentlyPlayed: recentlyPlayed ?? this.recentlyPlayed,
       playlists: playlists ?? this.playlists,
       localFolders: localFolders ?? this.localFolders,
@@ -507,6 +514,7 @@ class SonaController extends StateNotifier<SonaAppState> {
   Future<void> initialize() async {
     // 1. Instant local SQLite hydration for fast cold start
     final tracks = await services.db.getAllTracks();
+    final totalTrackCount = await services.db.getTotalTrackCount();
     final recent = await services.db.getRecentlyPlayed();
     final playlists = await services.db.getPlaylists();
     final folders = await services.db.getLocalFolders();
@@ -542,6 +550,7 @@ class SonaController extends StateNotifier<SonaAppState> {
       cachedBytes: cachedBytes,
       cachePath: cachePath,
       tracks: tracks,
+      totalTrackCount: totalTrackCount,
       recentlyPlayed: recent,
       playlists: playlists,
       localFolders: folders,
@@ -556,7 +565,9 @@ class SonaController extends StateNotifier<SonaAppState> {
   }
 
   Future<void> refreshLibrary() async {
-    final tracks = await services.db.getAllTracks();
+    final limit = state.tracks.length > 2000 ? state.tracks.length : 2000;
+    final tracks = await services.db.getAllTracks(limit: limit);
+    final totalTrackCount = await services.db.getTotalTrackCount();
     final recent = await services.db.getRecentlyPlayed();
     final playlists = await services.db.getPlaylists();
     final folders = await services.db.getLocalFolders();
@@ -569,12 +580,23 @@ class SonaController extends StateNotifier<SonaAppState> {
     }
     state = state.copyWith(
       tracks: tracks,
+      totalTrackCount: totalTrackCount,
       recentlyPlayed: recent,
       playlists: playlists,
       localFolders: folders,
       cachedBytes: cachedBytes,
       selectedPlaylistTracks: plTracks,
     );
+  }
+
+  Future<void> loadMoreTracks() async {
+    if (!state.hasMoreTracks) return;
+    final more = await services.db.getAllTracks(limit: 2000, offset: state.tracks.length);
+    if (more.isEmpty) return;
+    final seen = state.tracks.map((t) => t.id).toSet();
+    final appended = more.where((t) => seen.add(t.id)).toList(growable: false);
+    if (appended.isEmpty) return;
+    state = state.copyWith(tracks: [...state.tracks, ...appended]);
   }
 
   void _handleTrackStarted() {
@@ -686,9 +708,11 @@ class SonaController extends StateNotifier<SonaAppState> {
     await services.db.clearCachedTrack(track.id);
     if (services.audio.currentTrack.value?.id == track.id) {
       services.audio.currentTrack.value = services.audio.currentTrack.value!.copyWith(
+        clearCachedPath: true,
         isDownloaded: false,
       );
     }
+    _patchSearchTrack(track.id, (t) => t.copyWith(clearCachedPath: true, isDownloaded: false));
     await refreshLibrary();
     showToast('Удалено из кэша: ${track.title}');
   }
@@ -719,6 +743,13 @@ class SonaController extends StateNotifier<SonaAppState> {
 
   Future<void> addLocalFolder(String folderPath) async {
     if (folderPath.trim().isEmpty) return;
+    if (Platform.isAndroid) {
+      final granted = await AndroidPermissions.requestAudioPermission();
+      if (!granted) {
+        showToast('Нет разрешения на доступ к аудиофайлам', isError: true);
+        return;
+      }
+    }
     String? coverCache;
     try {
       final base = await getApplicationSupportDirectory();
@@ -727,6 +758,12 @@ class SonaController extends StateNotifier<SonaAppState> {
 
     final scanned = await SonaRustBridge.scanDirectory(folderPath, coverCacheDir: coverCache);
     await services.db.upsertTracksBatch(scanned);
+    final existingPaths = scanned
+        .map((t) => t.localPath)
+        .whereType<String>()
+        .where((s) => s.isNotEmpty)
+        .toSet();
+    await services.db.pruneMissingLocalTracksInFolder(folderPath, existingPaths);
     await services.db.upsertLocalFolder(folderPath, scanned.length);
     await refreshLibrary();
     showToast('Просканировано треков: ${scanned.length}', isSuccess: true);

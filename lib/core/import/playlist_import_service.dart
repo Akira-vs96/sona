@@ -9,8 +9,9 @@ import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/sources/composite_music_source.dart';
 import 'package:sona/core/sources/innertube_music_source.dart';
 import 'package:sona/core/sources/soundcloud_music_source.dart';
+import 'package:sona/core/utils/local_track_id.dart';
 
-enum ImportSourceKind { youtube, spotify, soundcloud, m3u, csv, text, unknown }
+enum ImportSourceKind { youtube, spotify, soundcloud, m3u, csv, json, text, unknown }
 
 /// Lightweight track description extracted from Spotify/CSV/M3U/TXT before online matching.
 class ImportTrackSeed {
@@ -332,6 +333,18 @@ class PlaylistImportService {
       );
     }
 
+    if (ext == '.json') {
+      final parsed = await Isolate.run(() => parseSonaJsonBackup(content));
+      return matchSeeds(
+        parsed.seeds,
+        directTracks: parsed.directTracks,
+        suggestedTitle: parsed.title ?? fallbackTitle,
+        sourceKind: ImportSourceKind.json,
+        cancelToken: cancelToken,
+        onProgress: onProgress,
+      );
+    }
+
     final parsed = await Isolate.run(() => parseTextTrackList(content));
     return matchSeeds(
       parsed.seeds,
@@ -576,7 +589,7 @@ ParsedImportList parseM3uContent(String content, {String? baseDir}) {
             (pendingArtist != null && pendingArtist.isNotEmpty) ? pendingArtist : fArtist;
         final ext = p.extension(candidatePath).replaceFirst('.', '').toUpperCase();
         directTracks.add(SonaTrack(
-          id: 'local_${_stableHash(candidatePath)}',
+          id: localTrackIdForPath(candidatePath),
           sourceType: TrackSourceType.local,
           title: tTitle.isNotEmpty ? tTitle : fallbackName,
           artist: tArtist.isNotEmpty ? tArtist : 'Unknown Artist',
@@ -818,6 +831,89 @@ SonaTrack? pickBestTrackMatch(ImportTrackSeed seed, List<SonaTrack> candidates) 
   return bestScore >= 28.0 ? bestTrack : null;
 }
 
+/// Pure top-level parser for Sona `.json` playlist backups exported by [exportPlaylistToJson].
+ParsedImportList parseSonaJsonBackup(String content) {
+  try {
+    final cleaned = _stripBom(content).trim();
+    if (cleaned.isEmpty) return const ParsedImportList();
+    final root = jsonDecode(cleaned);
+    if (root is! Map<String, dynamic>) return const ParsedImportList();
+
+    final plMap = root['playlist'];
+    final title = plMap is Map<String, dynamic>
+        ? (plMap['name'] as String?)?.trim()
+        : (root['name'] as String?)?.trim();
+
+    final rawTracks = root['tracks'];
+    if (rawTracks is! List) return ParsedImportList(title: title);
+
+    final directTracks = <SonaTrack>[];
+    final seeds = <ImportTrackSeed>[];
+
+    for (final item in rawTracks.whereType<Map<String, dynamic>>()) {
+      final id = (item['id'] as String?)?.trim() ?? '';
+      final tTitle = (item['title'] as String?)?.trim() ?? '';
+      if (tTitle.isEmpty) continue;
+      final artist = (item['artist'] as String?)?.trim() ?? 'Unknown Artist';
+      final album = (item['album'] as String?)?.trim() ?? 'Album';
+      final durationMs = (item['duration_ms'] as num?)?.toInt() ?? 0;
+      final format = (item['format'] as String?)?.trim() ?? 'OPUS';
+      final artworkUrl = item['artwork_url'] as String?;
+      final localPath = item['local_path'] as String?;
+      final sourceStr = (item['source_type'] as String?)?.trim() ?? 'online';
+
+      if (localPath != null && localPath.isNotEmpty && File(localPath).existsSync()) {
+        directTracks.add(SonaTrack(
+          id: localTrackIdForPath(localPath),
+          sourceType: TrackSourceType.local,
+          title: tTitle,
+          artist: artist,
+          album: album,
+          durationMs: durationMs,
+          format: format,
+          artworkUrl: artworkUrl,
+          localPath: localPath,
+          isDownloaded: true,
+          addedAt: DateTime.now(),
+        ));
+        continue;
+      }
+
+      final isDirectOnline = id.startsWith('yt_') || id.startsWith('sc_') || id.startsWith('au_');
+      if (isDirectOnline && sourceStr != 'local') {
+        directTracks.add(SonaTrack(
+          id: id,
+          sourceType: TrackSourceType.online,
+          title: tTitle,
+          artist: artist,
+          album: album,
+          durationMs: durationMs,
+          format: format,
+          artworkUrl: artworkUrl,
+          addedAt: DateTime.now(),
+        ));
+      } else {
+        seeds.add(ImportTrackSeed(
+          title: tTitle,
+          artist: artist == 'Unknown Artist' ? '' : artist,
+          album: album,
+          durationMs: durationMs,
+          artworkUrl: artworkUrl,
+          rawLine: '$artist - $tTitle',
+        ));
+      }
+    }
+
+    return ParsedImportList(
+      title: (title != null && title.isNotEmpty) ? title : null,
+      directTracks: directTracks,
+      seeds: seeds,
+    );
+  } catch (_) {
+    return const ParsedImportList();
+  }
+}
+
 /// Formats a playlist as a standard UTF-8 `.m3u8` file.
 String exportPlaylistToM3u8(String playlistName, List<SonaTrack> tracks) {
   final buf = StringBuffer()
@@ -957,13 +1053,4 @@ int _parseFlexibleDurationMs(String text) {
   final numVal = int.tryParse(t);
   if (numVal == null || numVal <= 0) return 0;
   return numVal > 10000 ? numVal : numVal * 1000;
-}
-
-String _stableHash(String input) {
-  var h = 0x811c9dc5;
-  for (final u in input.codeUnits) {
-    h ^= u;
-    h = (h * 0x01000193) & 0xFFFFFFFF;
-  }
-  return h.toRadixString(16).padLeft(8, '0');
 }

@@ -10,6 +10,7 @@ class ResolvedStream {
     this.mimeType,
     this.isHls = false,
     this.headers = const {},
+    this.routeName,
   });
 
   final String url;
@@ -19,6 +20,7 @@ class ResolvedStream {
   final String? mimeType;
   final bool isHls;
   final Map<String, String> headers;
+  final String? routeName;
 }
 
 /// Remote playlist metadata and tracks returned by URL import / browse APIs.
@@ -45,10 +47,17 @@ abstract class MusicSource {
 
   Future<SearchResults> search(String query, {int limit = 20});
   Future<String?> resolveStreamUrl(SonaTrack track, StreamingQuality quality);
-  Future<ResolvedStream?> resolveStream(SonaTrack track, StreamingQuality quality) async {
+  Future<ResolvedStream?> resolveStream(
+    SonaTrack track,
+    StreamingQuality quality, {
+    Set<String> excludeRoutes = const {},
+  }) async {
     final url = await resolveStreamUrl(track, quality);
     if (url == null || url.isEmpty) return null;
     return ResolvedStream(url: url, codec: track.format, bitrateKbps: track.bitrateKbps);
   }
+
+  /// Clears cached route/session metadata after a stream fails to play (e.g. HTTP 403).
+  void invalidateStreamCache(SonaTrack track, {String? failedRoute}) {}
   Future<List<SonaTrack>> getAlbumTracks(String albumId);
 }

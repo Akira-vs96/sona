@@ -1,7 +1,12 @@
 package dev.sona.sona
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import com.ryanheise.audioservice.AudioServiceActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -14,9 +19,65 @@ import java.util.concurrent.Executors
 class MainActivity : AudioServiceActivity() {
     private val executor = Executors.newCachedThreadPool()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val pendingPermissionResults = mutableMapOf<Int, MethodChannel.Result>()
+
+    companion object {
+        private const val REQ_AUDIO_PERMISSION = 4101
+        private const val REQ_NOTIFICATION_PERMISSION = 4102
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        val pending = pendingPermissionResults.remove(requestCode)
+        if (pending != null) {
+            val granted = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+            pending.success(granted)
+            return
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    }
+
+    private fun handlePermissionRequest(permission: String, requestCode: Int, result: MethodChannel.Result) {
+        if (ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED) {
+            result.success(true)
+            return
+        }
+        pendingPermissionResults[requestCode] = result
+        ActivityCompat.requestPermissions(this, arrayOf(permission), requestCode)
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dev.sona.player/permissions")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "requestAudioPermission" -> {
+                        val perm = if (Build.VERSION.SDK_INT >= 33) {
+                            Manifest.permission.READ_MEDIA_AUDIO
+                        } else {
+                            Manifest.permission.READ_EXTERNAL_STORAGE
+                        }
+                        handlePermissionRequest(perm, REQ_AUDIO_PERMISSION, result)
+                    }
+
+                    "requestNotificationPermission" -> {
+                        if (Build.VERSION.SDK_INT >= 33) {
+                            handlePermissionRequest(
+                                Manifest.permission.POST_NOTIFICATIONS,
+                                REQ_NOTIFICATION_PERMISSION,
+                                result,
+                            )
+                        } else {
+                            result.success(true)
+                        }
+                    }
+
+                    else -> result.notImplemented()
+                }
+            }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dev.sona.player/native_http")
             .setMethodCallHandler { call, result ->
                 when (call.method) {

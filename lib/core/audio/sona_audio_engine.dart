@@ -63,6 +63,10 @@ class SonaAudioEngine {
   bool _hasOpenedCurrentInPlayer = false;
   String? _desiredDevice;
   double _volumeBeforeMute = 0.85;
+  int _playRequestSeq = 0;
+  String? _currentStreamRouteName;
+  bool _retriedCurrentTrack = false;
+  bool _isRetryingStream = false;
   List<SonaTrack> _originalQueue = const [];
   final List<VoidCallback> _metadataListeners = [];
 
@@ -76,6 +80,7 @@ class SonaAudioEngine {
   final ValueNotifier<SonaRepeatMode> repeatMode = ValueNotifier(SonaRepeatMode.off);
   final ValueNotifier<List<SonaTrack>> queue = ValueNotifier(const []);
   final ValueNotifier<int> currentIndex = ValueNotifier(-1);
+  final ValueNotifier<int> seekRevision = ValueNotifier(0);
   final ValueNotifier<List<String>> audioDevices = ValueNotifier(const ['Auto (Default)']);
   final ValueNotifier<String> selectedDevice = ValueNotifier('Auto (Default)');
   final ValueNotifier<List<double>> eqGainsDb = ValueNotifier(List<double>.filled(10, 0.0));
@@ -311,7 +316,7 @@ class SonaAudioEngine {
 
       final cf = double.tryParse(settings['audio_crossfade'] ?? '');
       if (cf != null) {
-        crossfadeSeconds.value = cf.clamp(0.0, 12.0);
+        crossfadeSeconds.value = cf.clamp(0.0, 4.0);
       }
 
       final qName = settings['audio_streaming_quality'];
@@ -462,11 +467,7 @@ class SonaAudioEngine {
         final msg = err.trim();
         if (msg.isEmpty) return;
         debugPrint('SonaAudioEngine playback error: $msg');
-        isPlaying.value = false;
-        _hasOpenedCurrentInPlayer = false;
-        _syncProgressTimer();
-        onPlaybackError?.call('Ошибка воспроизведения: $msg');
-        _notifyMetadataChanged();
+        unawaited(_handlePlaybackFailure(msg));
       }));
 
       _subs.add(player.stream.audioDevices.listen((devices) {
@@ -527,11 +528,7 @@ class SonaAudioEngine {
         unawaited(_handleTrackCompleted());
       },
       onError: (msg) {
-        isPlaying.value = false;
-        _hasOpenedCurrentInPlayer = false;
-        _syncProgressTimer();
-        onPlaybackError?.call(msg);
-        _notifyMetadataChanged();
+        unawaited(_handlePlaybackFailure(msg));
       },
     );
     if (backend != null) {
@@ -606,12 +603,86 @@ class SonaAudioEngine {
     return '${track.audioPathSpec} → $currentOutputBackend';
   }
 
+  Future<void> _handlePlaybackFailure(String rawMsg) async {
+    final track = currentTrack.value;
+    final isLocalFile = track?.playableLocalUri != null &&
+        track!.playableLocalUri!.isNotEmpty &&
+        File(track.playableLocalUri!).existsSync();
+
+    if (track != null && !isLocalFile && !_retriedCurrentTrack && !_isRetryingStream) {
+      _retriedCurrentTrack = true;
+      _isRetryingStream = true;
+      final failedRoute = _currentStreamRouteName;
+      final reqSeq = _playRequestSeq;
+      try {
+        musicSource.invalidateStreamCache(track, failedRoute: failedRoute);
+        final exclude = <String>{if (failedRoute != null && failedRoute.isNotEmpty) failedRoute};
+        final resolved = await musicSource.resolveStream(
+          track,
+          streamingQuality.value,
+          excludeRoutes: exclude,
+        );
+        if (reqSeq != _playRequestSeq) return;
+        if (resolved != null && resolved.url.isNotEmpty) {
+          _currentStreamRouteName = resolved.routeName;
+          final effective = track.copyWith(
+            format: resolved.codec,
+            bitrateKbps: resolved.bitrateKbps ?? track.bitrateKbps,
+            sampleRate: resolved.sampleRate ?? track.sampleRate,
+          );
+          currentTrack.value = effective;
+          onTrackMetadataResolved?.call(effective);
+          final player = _player;
+          final mpvIpc = _mpvIpc;
+          if (player != null) {
+            await player.open(Media(resolved.url, httpHeaders: resolved.headers), play: true);
+            if (_lastKnownPosition > Duration.zero) {
+              await player.seek(_lastKnownPosition);
+            }
+            _hasOpenedCurrentInPlayer = true;
+            isPlaying.value = true;
+            seekRevision.value++;
+            _syncProgressTimer();
+            _notifyMetadataChanged();
+            return;
+          } else if (mpvIpc != null) {
+            await mpvIpc.open(resolved.url, headers: resolved.headers, play: true);
+            if (_lastKnownPosition > Duration.zero) {
+              await mpvIpc.seek(_lastKnownPosition);
+            }
+            _hasOpenedCurrentInPlayer = true;
+            isPlaying.value = true;
+            seekRevision.value++;
+            _syncProgressTimer();
+            _notifyMetadataChanged();
+            return;
+          }
+        }
+      } catch (e) {
+        debugPrint('Stream fallback retry failed: $e');
+      } finally {
+        _isRetryingStream = false;
+      }
+    }
+
+    isPlaying.value = false;
+    _hasOpenedCurrentInPlayer = false;
+    _syncProgressTimer();
+    onPlaybackError?.call('Ошибка воспроизведения: $rawMsg');
+    _notifyMetadataChanged();
+  }
+
   Future<void> playTrack(
     SonaTrack track, {
     List<SonaTrack>? replaceQueue,
     int? queueIndex,
     Duration initialPosition = Duration.zero,
   }) async {
+    final reqSeq = ++_playRequestSeq;
+    _retriedCurrentTrack = false;
+    _isRetryingStream = false;
+    _currentStreamRouteName = null;
+
     if (replaceQueue != null) {
       _originalQueue = List<SonaTrack>.unmodifiable(replaceQueue);
       if (shuffle.value && replaceQueue.length > 1) {
@@ -662,9 +733,11 @@ class SonaAudioEngine {
       isBuffering.value = true;
       try {
         final resolved = await musicSource.resolveStream(track, streamingQuality.value);
+        if (reqSeq != _playRequestSeq) return;
         targetUri = resolved?.url;
         if (resolved != null) {
           streamHeaders = resolved.headers;
+          _currentStreamRouteName = resolved.routeName;
           effectiveTrack = track.copyWith(
             format: resolved.codec,
             bitrateKbps: resolved.bitrateKbps ?? track.bitrateKbps,
@@ -677,9 +750,13 @@ class SonaAudioEngine {
         targetUri = null;
         debugPrint('Stream resolution error: $e');
       } finally {
-        isBuffering.value = false;
+        if (reqSeq == _playRequestSeq) {
+          isBuffering.value = false;
+        }
       }
     }
+
+    if (reqSeq != _playRequestSeq) return;
 
     if (targetUri == null || targetUri.isEmpty) {
       isPlaying.value = false;
@@ -690,6 +767,7 @@ class SonaAudioEngine {
 
     if (_player == null && _mpvIpc == null && _mpvIpcInitFuture != null) {
       await _mpvIpcInitFuture;
+      if (reqSeq != _playRequestSeq) return;
     }
 
     final player = _player;
@@ -697,33 +775,34 @@ class SonaAudioEngine {
     if (player != null) {
       try {
         if (crossfadeSeconds.value > 0.2 && isPlaying.value) {
-          await _crossfadeOpen(player, targetUri, headers: streamHeaders);
+          final completed = await _crossfadeOpen(player, targetUri, reqSeq, headers: streamHeaders);
+          if (!completed || reqSeq != _playRequestSeq) return;
         } else {
           await player.open(Media(targetUri, httpHeaders: streamHeaders), play: true);
         }
+        if (reqSeq != _playRequestSeq) return;
         if (initialPosition > Duration.zero) {
           await player.seek(initialPosition);
         }
         _hasOpenedCurrentInPlayer = true;
         isPlaying.value = true;
+        seekRevision.value++;
       } catch (e) {
-        isPlaying.value = false;
-        onPlaybackError?.call('Ошибка воспроизведения «${track.title}»: $e');
-        _notifyMetadataChanged();
+        await _handlePlaybackFailure('«${track.title}»: $e');
         return;
       }
     } else if (mpvIpc != null) {
       try {
         await mpvIpc.open(targetUri, headers: streamHeaders, play: true);
+        if (reqSeq != _playRequestSeq) return;
         if (initialPosition > Duration.zero) {
           await mpvIpc.seek(initialPosition);
         }
         _hasOpenedCurrentInPlayer = true;
         isPlaying.value = true;
+        seekRevision.value++;
       } catch (e) {
-        isPlaying.value = false;
-        onPlaybackError?.call('Ошибка воспроизведения «${track.title}»: $e');
-        _notifyMetadataChanged();
+        await _handlePlaybackFailure('«${track.title}»: $e');
         return;
       }
     } else if (_enableNativePlayer) {
@@ -736,6 +815,7 @@ class SonaAudioEngine {
       // Headless / unit test mode
       _hasOpenedCurrentInPlayer = true;
       isPlaying.value = true;
+      seekRevision.value++;
     }
 
     _syncProgressTimer();
@@ -743,25 +823,39 @@ class SonaAudioEngine {
     _notifyMetadataChanged();
   }
 
-  Future<void> _crossfadeOpen(
+  Future<bool> _crossfadeOpen(
     Player player,
-    String uri, {
+    String uri,
+    int reqSeq, {
     Map<String, String> headers = const {},
   }) async {
     _crossfadeTimer?.cancel();
     final targetVol = volume.value * 100.0;
-    final fadeMs = (crossfadeSeconds.value * 400).round().clamp(150, 2000);
+    final fadeMs = (crossfadeSeconds.value * 400).round().clamp(150, 1600);
     const steps = 6;
     final stepDur = Duration(milliseconds: fadeMs ~/ steps);
     for (var i = steps - 1; i >= 0; i--) {
+      if (reqSeq != _playRequestSeq) {
+        await player.setVolume(targetVol);
+        return false;
+      }
       await player.setVolume(targetVol * (i / steps));
       await Future<void>.delayed(stepDur);
+    }
+    if (reqSeq != _playRequestSeq) {
+      await player.setVolume(targetVol);
+      return false;
     }
     await player.open(Media(uri, httpHeaders: headers), play: true);
     for (var i = 1; i <= steps; i++) {
+      if (reqSeq != _playRequestSeq) {
+        await player.setVolume(targetVol);
+        return false;
+      }
       await player.setVolume(targetVol * (i / steps));
       await Future<void>.delayed(stepDur);
     }
+    return true;
   }
 
   Future<void> togglePlayPause() async {
@@ -811,6 +905,7 @@ class SonaAudioEngine {
     progress.value = PlaybackProgress(position: clamped, duration: _lastKnownDuration);
     await _player?.seek(clamped);
     await _mpvIpc?.seek(clamped);
+    seekRevision.value++;
     _schedulePersist({'audio_position_ms': clamped.inMilliseconds.toString()});
     _notifyMetadataChanged();
   }
@@ -992,7 +1087,7 @@ class SonaAudioEngine {
   }
 
   void setCrossfade(double seconds) {
-    crossfadeSeconds.value = seconds.clamp(0.0, 12.0);
+    crossfadeSeconds.value = seconds.clamp(0.0, 4.0);
     _schedulePersist({'audio_crossfade': crossfadeSeconds.value.toStringAsFixed(1)});
   }
 
@@ -1084,6 +1179,7 @@ class SonaAudioEngine {
     repeatMode.dispose();
     queue.dispose();
     currentIndex.dispose();
+    seekRevision.dispose();
     audioDevices.dispose();
     selectedDevice.dispose();
     eqGainsDb.dispose();

@@ -2,6 +2,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:sona/core/models/sona_models.dart';
+import 'package:sona/core/platform/android_permissions.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
 import 'package:sona/shared/widgets/eq_panel.dart';
@@ -641,6 +642,11 @@ class _MobileLibraryScreenState extends ConsumerState<MobileLibraryScreen> {
                       alignment: Alignment.centerRight,
                       child: OutlinedButton.icon(
                         onPressed: () async {
+                          final ok = await AndroidPermissions.requestAudioPermission();
+                          if (!ok) {
+                            controller.showToast('Нет разрешения на доступ к аудиофайлам', isError: true);
+                            return;
+                          }
                           final dir = await FilePicker.platform.getDirectoryPath();
                           if (dir != null) await controller.addLocalFolder(dir);
                         },
@@ -1226,10 +1232,16 @@ class _MobileSettingsScreenState extends ConsumerState<MobileSettingsScreen> {
                 valueListenable: audio.crossfadeSeconds,
                 builder: (_, cf, _) => Row(
                   children: [
-                    Text('Crossfade: ${cf.toStringAsFixed(0)} сек',
+                    Text('Плавный переход (Fade): ${cf.toStringAsFixed(1)} сек',
                         style: TextStyle(fontSize: 12, color: p.textSecondary)),
                     Expanded(
-                      child: Slider(min: 0, max: 12, divisions: 12, value: cf, onChanged: audio.setCrossfade),
+                      child: Slider(
+                        min: 0,
+                        max: 4,
+                        divisions: 8,
+                        value: cf.clamp(0.0, 4.0),
+                        onChanged: audio.setCrossfade,
+                      ),
                     ),
                   ],
                 ),

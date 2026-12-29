@@ -347,10 +347,29 @@ class InnerTubeMusicSource implements MusicSource {
   }
 
   @override
-  Future<ResolvedStream?> resolveStream(SonaTrack track, StreamingQuality quality) async {
+  void invalidateStreamCache(SonaTrack track, {String? failedRoute}) {
+    if (failedRoute == null || _preferredStreamRoute?.name == failedRoute) {
+      _preferredStreamRoute = null;
+    }
+    if (failedRoute == 'visionOs') {
+      _webSessionCookie = null;
+      _webSessionVisitorData = null;
+      _webSessionFetchedAt = null;
+    } else if (failedRoute == 'ios') {
+      _iosVisitorData = null;
+    }
+  }
+
+  @override
+  Future<ResolvedStream?> resolveStream(
+    SonaTrack track,
+    StreamingQuality quality, {
+    Set<String> excludeRoutes = const {},
+  }) async {
     final videoId = track.id.startsWith('yt_') ? track.id.substring(3) : track.id;
 
     for (final route in _orderedStreamRoutes()) {
+      if (excludeRoutes.contains(route.name)) continue;
       ResolvedStream? resolved;
       try {
         resolved = switch (route) {
@@ -368,7 +387,16 @@ class InnerTubeMusicSource implements MusicSource {
 
       if (resolved != null && resolved.url.isNotEmpty) {
         _preferredStreamRoute = route;
-        return resolved;
+        return ResolvedStream(
+          url: resolved.url,
+          codec: resolved.codec,
+          bitrateKbps: resolved.bitrateKbps,
+          sampleRate: resolved.sampleRate,
+          mimeType: resolved.mimeType,
+          isHls: resolved.isHls,
+          headers: resolved.headers,
+          routeName: route.name,
+        );
       }
       if (_preferredStreamRoute == route) {
         _preferredStreamRoute = null;

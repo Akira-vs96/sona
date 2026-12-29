@@ -26,7 +26,19 @@ class _DesktopLibraryScreenState extends ConsumerState<DesktopLibraryScreen> {
   bool _sortAscending = true;
   static const _tabs = ['Все треки', 'Скачано', 'Локальные папки', 'Очередь загрузок'];
 
+  List<SonaTrack>? _cachedSource;
+  int _cachedTab = -1;
+  _LibrarySortColumn _cachedSortCol = _LibrarySortColumn.title;
+  bool _cachedSortAsc = true;
+  List<SonaTrack> _cachedSorted = const [];
+
   List<SonaTrack> _sortTracks(List<SonaTrack> input) {
+    if (identical(_cachedSource, input) &&
+        _cachedTab == _tab &&
+        _cachedSortCol == _sortColumn &&
+        _cachedSortAsc == _sortAscending) {
+      return _cachedSorted;
+    }
     final sorted = List<SonaTrack>.from(input);
     sorted.sort((a, b) {
       final cmp = switch (_sortColumn) {
@@ -38,6 +50,11 @@ class _DesktopLibraryScreenState extends ConsumerState<DesktopLibraryScreen> {
       };
       return _sortAscending ? cmp : -cmp;
     });
+    _cachedSource = input;
+    _cachedTab = _tab;
+    _cachedSortCol = _sortColumn;
+    _cachedSortAsc = _sortAscending;
+    _cachedSorted = sorted;
     return sorted;
   }
 
@@ -323,9 +340,16 @@ class _DesktopLibraryScreenState extends ConsumerState<DesktopLibraryScreen> {
           ),
         ),
         Expanded(
-          child: ListView.builder(
-            itemCount: tracks.length,
-            itemExtent: 48,
+          child: NotificationListener<ScrollNotification>(
+            onNotification: (n) {
+              if (_tab == 0 && n.metrics.pixels >= n.metrics.maxScrollExtent - 300) {
+                controller.loadMoreTracks();
+              }
+              return false;
+            },
+            child: ListView.builder(
+              itemCount: tracks.length,
+              itemExtent: 48,
             itemBuilder: (ctx, i) {
               final t = tracks[i];
               final checked = _selectedIds.contains(t.id);
@@ -398,6 +422,7 @@ class _DesktopLibraryScreenState extends ConsumerState<DesktopLibraryScreen> {
               );
             },
           ),
+        ),
         ),
       ],
     );

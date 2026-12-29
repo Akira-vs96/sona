@@ -231,12 +231,19 @@ class SonaDatabase {
     });
   }
 
-  Future<List<SonaTrack>> getAllTracks({int limit = 1000}) async {
+  Future<List<SonaTrack>> getAllTracks({int limit = 2000, int offset = 0}) async {
     final rows = await _db.customSelect(
-      'SELECT * FROM tracks WHERE deleted_at IS NULL ORDER BY added_at DESC LIMIT ?',
-      variables: [Variable.withInt(limit)],
+      'SELECT * FROM tracks WHERE deleted_at IS NULL ORDER BY added_at DESC LIMIT ? OFFSET ?',
+      variables: [Variable.withInt(limit), Variable.withInt(offset)],
     ).get();
     return rows.map(_rowToTrack).toList(growable: false);
+  }
+
+  Future<int> getTotalTrackCount() async {
+    final row = await _db.customSelect(
+      'SELECT COUNT(*) AS cnt FROM tracks WHERE deleted_at IS NULL',
+    ).getSingle();
+    return row.read<int>('cnt');
   }
 
   Future<List<SonaTrack>> getDownloadedTracks() async {
@@ -941,6 +948,47 @@ class SonaDatabase {
         await _db.customStatement('DELETE FROM local_folders WHERE path = ?', [cleanPath]);
       }
       return count;
+    });
+  }
+
+  /// Soft-deletes local tracks inside [folderPath] that are no longer present in [existingPaths].
+  Future<int> pruneMissingLocalTracksInFolder(String folderPath, Set<String> existingPaths) async {
+    var cleanPath = folderPath.trim();
+    final sep = Platform.pathSeparator;
+    while (cleanPath.length > 1 && cleanPath.endsWith(sep)) {
+      cleanPath = cleanPath.substring(0, cleanPath.length - 1);
+    }
+    final prefix = cleanPath.endsWith(sep) ? cleanPath : '$cleanPath$sep';
+    final normalizedExisting = existingPaths.map(p.normalize).toSet();
+    final now = DateTime.now().millisecondsSinceEpoch;
+
+    return _db.transaction(() async {
+      final rows = await _db.customSelect(
+        '''
+        SELECT id, local_path FROM tracks
+        WHERE source_type = 'local' AND deleted_at IS NULL
+          AND (local_path = ? OR substr(local_path, 1, ?) = ?)
+        ''',
+        variables: [
+          Variable.withString(cleanPath),
+          Variable.withInt(prefix.length),
+          Variable.withString(prefix),
+        ],
+      ).get();
+
+      var pruned = 0;
+      for (final r in rows) {
+        final id = r.read<String>('id');
+        final lp = r.readNullable<String>('local_path') ?? '';
+        if (lp.isNotEmpty && !normalizedExisting.contains(p.normalize(lp))) {
+          await _db.customStatement(
+            'UPDATE tracks SET deleted_at = ?, updated_at = ? WHERE id = ?',
+            [now, now, id],
+          );
+          pruned++;
+        }
+      }
+      return pruned;
     });
   }
 
