@@ -358,7 +358,7 @@ void main() {
           title: 'Lossless Cloud',
           artist: 'Akira',
           album: 'R2',
-          durationMs: 180000,
+          durationMs: 18000,
           format: 'FLAC',
           cloudSynced: true,
         );

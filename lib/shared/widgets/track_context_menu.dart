@@ -14,6 +14,8 @@ enum _TrackMenuAction {
   deleteFromCloud,
   goToAlbum,
   removeFromPlaylist,
+  removeFromHistory,
+  deleteFromLibrary,
 }
 
 Future<void> showAddToPlaylistDialog(
@@ -107,10 +109,119 @@ Future<void> showAddToPlaylistDialog(
   newCtrl.dispose();
 }
 
+Future<void> showDeleteTrackDialog(
+  BuildContext context,
+  WidgetRef ref,
+  SonaTrack track,
+) async {
+  final controller = ref.read(sonaControllerProvider.notifier);
+  final isLocal = track.hasLocalFile || track.sourceType == TrackSourceType.local;
+  final hasCache = track.isOfflineAvailable && !track.hasLocalFile;
+  var deleteFromCloud = false;
+
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setState) {
+        final p = ctx.palette;
+        return AlertDialog(
+          title: const Text('Удалить из медиатеки?', style: TextStyle(fontSize: 16)),
+          content: SizedBox(
+            width: 360,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '${track.title} — ${track.artist}',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: p.textPrimary),
+                ),
+                if (isLocal) ...[
+                  const SizedBox(height: 10),
+                  Text(
+                    'Локальный файл на диске не будет удалён — уберётся только запись из медиатеки Sona.',
+                    style: TextStyle(fontSize: 12, color: p.textSecondary),
+                  ),
+                ],
+                if (hasCache) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    'Скачанный файл в кэше будет удалён с устройства.',
+                    style: TextStyle(fontSize: 12, color: p.textSecondary),
+                  ),
+                ],
+                if (track.cloudSynced) ...[
+                  const SizedBox(height: 8),
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    value: deleteFromCloud,
+                    activeColor: p.danger,
+                    onChanged: (v) => setState(() => deleteFromCloud = v ?? false),
+                    title: const Text('Удалить и из облака R2', style: TextStyle(fontSize: 13)),
+                    controlAffinity: ListTileControlAffinity.leading,
+                  ),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Отмена')),
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: p.danger),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Удалить'),
+            ),
+          ],
+        );
+      },
+    ),
+  );
+
+  if (confirmed == true) {
+    await controller.deleteTrackFromLibrary(track, deleteFromCloud: deleteFromCloud);
+  }
+}
+
+Future<void> showClearHistoryDialog(
+  BuildContext context,
+  WidgetRef ref,
+) async {
+  final controller = ref.read(sonaControllerProvider.notifier);
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (ctx) {
+      final p = ctx.palette;
+      return AlertDialog(
+        title: const Text('Очистить историю?', style: TextStyle(fontSize: 16)),
+        content: Text(
+          'Все записи из «Продолжить прослушивание» будут удалены и синхронизированы на остальных устройствах.',
+          style: TextStyle(fontSize: 13, color: p.textSecondary),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Отмена')),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: p.danger),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Очистить'),
+          ),
+        ],
+      );
+    },
+  );
+  if (confirmed == true) {
+    await controller.clearPlayHistory();
+  }
+}
+
 List<PopupMenuEntry<_TrackMenuAction>> _buildTrackMenuItems(
   BuildContext context,
   SonaTrack track, {
   String? playlistId,
+  bool isHistoryItem = false,
+  bool showDeleteFromLibrary = true,
 }) {
   final p = context.palette;
   final canCacheLocally = !track.hasLocalFile && (track.sourceType == TrackSourceType.online || track.cloudSynced);
@@ -197,6 +308,28 @@ List<PopupMenuEntry<_TrackMenuAction>> _buildTrackMenuItems(
           ],
         ),
       ),
+    if (isHistoryItem)
+      PopupMenuItem(
+        value: _TrackMenuAction.removeFromHistory,
+        child: Row(
+          children: [
+            Icon(Icons.history_toggle_off, size: 17, color: p.textSecondary),
+            const SizedBox(width: 10),
+            const Text('Убрать из истории'),
+          ],
+        ),
+      ),
+    if (showDeleteFromLibrary)
+      PopupMenuItem(
+        value: _TrackMenuAction.deleteFromLibrary,
+        child: Row(
+          children: [
+            Icon(Icons.delete_forever_outlined, size: 17, color: p.danger),
+            const SizedBox(width: 10),
+            Text('Удалить из медиатеки', style: TextStyle(color: p.danger)),
+          ],
+        ),
+      ),
   ];
 }
 
@@ -251,6 +384,12 @@ Future<void> _handleTrackMenuAction(
         await controller.removeTrackFromPlaylist(playlistId, track.id);
       }
       break;
+    case _TrackMenuAction.removeFromHistory:
+      await controller.removeFromHistory(track.id);
+      break;
+    case _TrackMenuAction.deleteFromLibrary:
+      await showDeleteTrackDialog(context, ref, track);
+      break;
   }
 }
 
@@ -262,12 +401,16 @@ class TrackMoreButton extends ConsumerWidget {
     this.playlistId,
     this.onGoToAlbum,
     this.iconSize = 16,
+    this.isHistoryItem = false,
+    this.showDeleteFromLibrary = true,
   });
 
   final SonaTrack track;
   final String? playlistId;
   final VoidCallback? onGoToAlbum;
   final double iconSize;
+  final bool isHistoryItem;
+  final bool showDeleteFromLibrary;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -275,7 +418,7 @@ class TrackMoreButton extends ConsumerWidget {
     return PopupMenuButton<_TrackMenuAction>(
       tooltip: 'Действия с треком',
       padding: EdgeInsets.zero,
-      constraints: const BoxConstraints(minWidth: 200),
+      constraints: const BoxConstraints(minWidth: 220),
       style: IconButton.styleFrom(
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         minimumSize: const Size(32, 32),
@@ -290,7 +433,13 @@ class TrackMoreButton extends ConsumerWidget {
         playlistId: playlistId,
         onGoToAlbum: onGoToAlbum,
       ),
-      itemBuilder: (ctx) => _buildTrackMenuItems(ctx, track, playlistId: playlistId),
+      itemBuilder: (ctx) => _buildTrackMenuItems(
+        ctx,
+        track,
+        playlistId: playlistId,
+        isHistoryItem: isHistoryItem,
+        showDeleteFromLibrary: showDeleteFromLibrary,
+      ),
     );
   }
 }
@@ -303,6 +452,8 @@ Future<void> showTrackContextMenu(
   SonaTrack track, {
   String? playlistId,
   VoidCallback? onGoToAlbum,
+  bool isHistoryItem = false,
+  bool showDeleteFromLibrary = true,
 }) async {
   final overlay = Overlay.of(context).context.findRenderObject() as RenderBox?;
   if (overlay == null) return;
@@ -312,7 +463,13 @@ Future<void> showTrackContextMenu(
       globalPosition & const Size(1, 1),
       Offset.zero & overlay.size,
     ),
-    items: _buildTrackMenuItems(context, track, playlistId: playlistId),
+    items: _buildTrackMenuItems(
+      context,
+      track,
+      playlistId: playlistId,
+      isHistoryItem: isHistoryItem,
+      showDeleteFromLibrary: showDeleteFromLibrary,
+    ),
   );
   if (action != null && context.mounted) {
     await _handleTrackMenuAction(

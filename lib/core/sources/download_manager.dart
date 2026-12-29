@@ -165,55 +165,78 @@ class DownloadManager {
 
       final cacheDir = await getCacheDirectory();
       final isHls = resolved.isHls || resolved.url.toLowerCase().contains('.m3u8');
-      final ext = switch (resolved.codec.toUpperCase()) {
-        'FLAC' => 'flac',
-        'OPUS' => 'opus',
-        'AAC' => 'm4a',
-        'M4A' => 'm4a',
-        'MP3' => 'mp3',
-        'OGG' => 'ogg',
-        'WAV' => 'wav',
-        _ => isHls ? 'ts' : 'webm',
-      };
+      final ext = isHls
+          ? 'ts'
+          : switch (resolved.codec.toUpperCase()) {
+              'FLAC' => 'flac',
+              'OPUS' => 'opus',
+              'AAC' => 'm4a',
+              'M4A' => 'm4a',
+              'MP3' => 'mp3',
+              'OGG' => 'ogg',
+              'WAV' => 'wav',
+              _ => 'webm',
+            };
       final safeId = track.id.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
       final outPath = p.join(cacheDir, '$safeId.$ext');
       final tmpPath = '$outPath.part';
 
-      if (isHls) {
-        await _downloadHlsToFile(track, resolved, tmpPath);
-      } else {
-        await _downloadProgressiveToFile(track, resolved, tmpPath);
-      }
-
-      final tmpFile = File(tmpPath);
-      final size = await tmpFile.length();
-      await tmpFile.rename(outPath);
-
-      // Cache artwork locally before marking downloaded so R2 relay cleanup never loses covers.
       try {
-        final cachedArtPath =
-            await ArtworkCache.cacheArtwork(track.effectiveArtworkUrl, dio: _dio);
-        if (cachedArtPath != null && track.cloudSynced) {
-          await db.setLocalArtworkUrl(track.id, cachedArtPath);
+        if (isHls) {
+          await _downloadHlsToFile(track, resolved, tmpPath);
+        } else {
+          await _downloadProgressiveToFile(track, resolved, tmpPath);
         }
-      } catch (_) {}
 
-      await db.markDownloaded(track.id, outPath, size);
-      await _enforceQuota(maxCacheBytes);
+        final tmpFile = File(tmpPath);
+        final size = await tmpFile.length();
+        if (size <= 0) {
+          throw Exception('Downloaded audio file is empty');
+        }
+        if (track.durationMs > 30000) {
+          final minPlausibleBytes = ((track.durationMs / 1000.0) * 4000).round();
+          if (size < minPlausibleBytes) {
+            throw Exception(
+              'Downloaded audio file appears truncated ($size bytes for ${track.durationMs}ms)',
+            );
+          }
+        }
+        await tmpFile.rename(outPath);
 
-      if (track.cloudSynced && onCloudTrackDownloaded != null) {
-        unawaited(onCloudTrackDownloaded!(track));
+        // Cache artwork locally before marking downloaded so R2 relay cleanup never loses covers.
+        try {
+          final cachedArtPath =
+              await ArtworkCache.cacheArtwork(track.effectiveArtworkUrl, dio: _dio);
+          if (cachedArtPath != null && track.cloudSynced) {
+            await db.setLocalArtworkUrl(track.id, cachedArtPath);
+          }
+        } catch (_) {}
+
+        await db.markDownloaded(track.id, outPath, size);
+        await _enforceQuota(maxCacheBytes);
+
+        if (track.cloudSynced && onCloudTrackDownloaded != null) {
+          unawaited(onCloudTrackDownloaded!(track));
+        }
+
+        _updateTask(DownloadTaskState(
+          trackId: track.id,
+          title: track.title,
+          artist: track.artist,
+          status: 'completed',
+          progress: 1.0,
+          downloadedBytes: size,
+          totalBytes: size,
+        ));
+      } catch (_) {
+        final tmpFile = File(tmpPath);
+        if (await tmpFile.exists()) {
+          try {
+            await tmpFile.delete();
+          } catch (_) {}
+        }
+        rethrow;
       }
-
-      _updateTask(DownloadTaskState(
-        trackId: track.id,
-        title: track.title,
-        artist: track.artist,
-        status: 'completed',
-        progress: 1.0,
-        downloadedBytes: size,
-        totalBytes: size,
-      ));
     } catch (e) {
       _updateTask(DownloadTaskState(
         trackId: track.id,
