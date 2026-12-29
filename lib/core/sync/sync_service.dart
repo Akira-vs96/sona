@@ -344,12 +344,14 @@ class SyncService {
     final deviceId = await getOrCreateDeviceId();
     final sinceMs = current.lastSyncedAt?.millisecondsSinceEpoch;
 
-    final [favorites, playlists, playlistTracks, playHistory, allSettings] = await Future.wait([
+    final [favorites, playlists, playlistTracks, playHistory, allSettings, firstLibraryBatch] =
+        await Future.wait([
       db.getFavoritesForSync(sinceMs: sinceMs),
       db.getPlaylistsForSync(sinceMs: sinceMs),
       db.getPlaylistTracksForSync(sinceMs: sinceMs),
       db.getPlayHistoryForSync(sinceMs: sinceMs),
       db.getSettingsWithTimestamps(sinceMs: sinceMs),
+      db.getLibraryTracksForSync(sinceMs: sinceMs, limit: 200, offset: 0),
     ]);
 
     final syncSettings = allSettings
@@ -368,12 +370,39 @@ class SyncService {
           'playlists': playlists,
           'playlist_tracks': playlistTracks,
           'play_history': playHistory,
+          'library_tracks': firstLibraryBatch,
           if (localPlaybackState != null) 'playback_state': localPlaybackState,
           'settings': syncSettings,
         },
         options: Options(headers: {'Authorization': 'Bearer $activeToken'}),
       );
     });
+
+    // Push remaining library_tracks batches (200 per request) if >200 changed.
+    if (firstLibraryBatch.length == 200) {
+      var offset = 200;
+      while (true) {
+        final nextBatch = await db.getLibraryTracksForSync(
+          sinceMs: sinceMs,
+          limit: 200,
+          offset: offset,
+        );
+        if (nextBatch.isEmpty) break;
+        await _withAuthRefresh(current.serverUrl, (activeToken) {
+          return _dio.post<Map<String, dynamic>>(
+            '${current.serverUrl}/api/v1/sync/delta',
+            data: {
+              'since': current.lastSyncedAt?.toUtc().toIso8601String(),
+              'device_id': deviceId,
+              'library_tracks': nextBatch,
+            },
+            options: Options(headers: {'Authorization': 'Bearer $activeToken'}),
+          );
+        });
+        if (nextBatch.length < 200) break;
+        offset += 200;
+      }
+    }
 
     final data = resp.data ?? const {};
 
@@ -473,6 +502,28 @@ class SyncService {
       final value = (s['value'] ?? '').toString();
       final updatedAtMs = _parseIsoMs(s['updated_at']) ?? DateTime.now().millisecondsSinceEpoch;
       await db.applyRemoteSetting(key, value, updatedAtMs);
+    }
+
+    // 6b. Apply full library tracks metadata (LWW, tombstones, no local disk paths)
+    for (final lt in (data['library_tracks'] as List? ?? const []).whereType<Map<String, dynamic>>()) {
+      final trackId = lt['track_id'] as String?;
+      if (trackId == null || trackId.isEmpty) continue;
+      final updatedAtMs = _parseIsoMs(lt['updated_at']) ?? DateTime.now().millisecondsSinceEpoch;
+      final addedAtMs = _parseIsoMs(lt['added_at']) ?? updatedAtMs;
+      final deletedAtMs = _parseIsoMs(lt['deleted_at']);
+      await db.applyRemoteLibraryTrack(
+        trackId: trackId,
+        sourceType: (lt['source_type'] as String?) ?? (trackId.startsWith('local_') ? 'local' : 'online'),
+        title: (lt['title'] as String?) ?? '',
+        artist: (lt['artist'] as String?) ?? '',
+        album: (lt['album'] as String?) ?? '',
+        durationMs: (lt['duration_ms'] as num?)?.toInt() ?? 0,
+        artworkUrl: lt['artwork_url'] as String?,
+        format: (lt['format'] as String?) ?? 'OPUS',
+        addedAtMs: addedAtMs,
+        updatedAtMs: updatedAtMs,
+        deletedAtMs: deletedAtMs,
+      );
     }
 
     // 7. Apply cloud-synced local audio tracks (R2)

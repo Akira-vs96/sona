@@ -12,8 +12,8 @@ use uuid::Uuid;
 use crate::{
     auth::extract_bearer_claims,
     models::{
-        DeltaSyncRequest, DeltaSyncResponse, SyncFavorite, SyncPlayHistory, SyncPlaybackState,
-        SyncPlaylist, SyncPlaylistTrack, SyncSetting,
+        DeltaSyncRequest, DeltaSyncResponse, SyncFavorite, SyncLibraryTrack, SyncPlayHistory,
+        SyncPlaybackState, SyncPlaylist, SyncPlaylistTrack, SyncSetting,
     },
     routes::auth::fetch_devices,
     AppState,
@@ -229,6 +229,52 @@ pub async fn delta_sync(
         .await;
     }
 
+    // Apply library tracks (metadata-only, LWW by updated_at)
+    for lt in &req.library_tracks {
+        if lt.track_id.is_empty()
+            || lt.track_id.starts_with("bench_")
+            || lt.artist == "Sona Audio Lab"
+            || lt.album == "Benchmark Suite"
+            || lt.title.starts_with("Bench Track ")
+        {
+            continue;
+        }
+        let _ = sqlx::query(
+            r#"
+            INSERT INTO library_tracks (
+                user_id, track_id, source_type, title, artist, album,
+                duration_ms, artwork_url, format, added_at, updated_at, deleted_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            ON CONFLICT (user_id, track_id) DO UPDATE SET
+                source_type = CASE WHEN EXCLUDED.source_type != '' THEN EXCLUDED.source_type ELSE library_tracks.source_type END,
+                title = CASE WHEN EXCLUDED.title != '' AND EXCLUDED.title != 'Track' THEN EXCLUDED.title ELSE library_tracks.title END,
+                artist = CASE WHEN EXCLUDED.artist != '' AND EXCLUDED.artist != 'Unknown Artist' THEN EXCLUDED.artist ELSE library_tracks.artist END,
+                album = CASE WHEN EXCLUDED.album != '' AND EXCLUDED.album != 'Album' THEN EXCLUDED.album ELSE library_tracks.album END,
+                duration_ms = CASE WHEN EXCLUDED.duration_ms > 0 THEN EXCLUDED.duration_ms ELSE library_tracks.duration_ms END,
+                artwork_url = COALESCE(EXCLUDED.artwork_url, library_tracks.artwork_url),
+                format = CASE WHEN EXCLUDED.format != '' THEN EXCLUDED.format ELSE library_tracks.format END,
+                updated_at = EXCLUDED.updated_at,
+                deleted_at = EXCLUDED.deleted_at
+            WHERE EXCLUDED.updated_at >= library_tracks.updated_at
+            "#,
+        )
+        .bind(user_id)
+        .bind(&lt.track_id)
+        .bind(&lt.source_type)
+        .bind(&lt.title)
+        .bind(&lt.artist)
+        .bind(&lt.album)
+        .bind(lt.duration_ms)
+        .bind(&lt.artwork_url)
+        .bind(&lt.format)
+        .bind(lt.added_at)
+        .bind(lt.updated_at)
+        .bind(lt.deleted_at)
+        .execute(&mut *tx)
+        .await;
+    }
+
     // Apply playback state
     if let Some(ps) = &req.playback_state {
         let _ = sqlx::query(
@@ -367,6 +413,30 @@ pub async fn delta_sync(
     })
     .collect();
 
+    let library_tracks = sqlx::query(
+        "SELECT track_id, source_type, title, artist, album, duration_ms, artwork_url, format, added_at, updated_at, deleted_at FROM library_tracks WHERE user_id = $1 AND updated_at > $2 ORDER BY updated_at ASC LIMIT 500",
+    )
+    .bind(user_id)
+    .bind(since)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .map(|r| SyncLibraryTrack {
+        track_id: r.get("track_id"),
+        source_type: r.get("source_type"),
+        title: r.get("title"),
+        artist: r.get("artist"),
+        album: r.get("album"),
+        duration_ms: r.get("duration_ms"),
+        artwork_url: r.get("artwork_url"),
+        format: r.get("format"),
+        added_at: r.get("added_at"),
+        updated_at: r.get("updated_at"),
+        deleted_at: r.get("deleted_at"),
+    })
+    .collect();
+
     let playback_state = sqlx::query(
         "SELECT track_id, position_ms, queue_json, updated_at FROM playback_state WHERE user_id = $1 AND updated_at > $2",
     )
@@ -407,6 +477,7 @@ pub async fn delta_sync(
         playlists,
         playlist_tracks,
         play_history,
+        library_tracks,
         playback_state,
         settings,
         devices,

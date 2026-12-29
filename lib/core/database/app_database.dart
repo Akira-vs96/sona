@@ -77,7 +77,8 @@ class SonaDatabase {
         cloud_synced INTEGER NOT NULL DEFAULT 0,
         cloud_sha256 TEXT,
         cloud_size_bytes INTEGER NOT NULL DEFAULT 0,
-        cloud_artwork_url TEXT
+        cloud_artwork_url TEXT,
+        matched_online_id TEXT
       );
     ''');
     // Safe additive migrations for existing v0.1-v0.4 SQLite databases
@@ -94,6 +95,9 @@ class SonaDatabase {
     }
     if (!cols.contains('cloud_artwork_url')) {
       await _db.customStatement('ALTER TABLE tracks ADD COLUMN cloud_artwork_url TEXT;');
+    }
+    if (!cols.contains('matched_online_id')) {
+      await _db.customStatement('ALTER TABLE tracks ADD COLUMN matched_online_id TEXT;');
     }
     await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_tracks_title ON tracks(title);');
     await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist);');
@@ -196,12 +200,17 @@ class SonaDatabase {
       cloudSha256: r.readNullable<String>('cloud_sha256'),
       cloudSizeBytes: r.read<int>('cloud_size_bytes'),
       cloudArtworkUrl: r.readNullable<String>('cloud_artwork_url'),
+      matchedOnlineId: r.readNullable<String>('matched_online_id'),
     );
   }
 
   Future<void> upsertTrack(SonaTrack t) async {
     await upsertTracksBatch([t]);
   }
+
+  static final RegExp _durationRegex = RegExp(r'^\d{1,2}:\d{2}(?::\d{2})?$');
+
+  static bool isDurationString(String s) => _durationRegex.hasMatch(s.trim());
 
   static bool _isPlaceholderTitle(String s) {
     final t = s.trim();
@@ -210,7 +219,7 @@ class SonaDatabase {
 
   static bool _isPlaceholderArtist(String s) {
     final t = s.trim();
-    return t.isEmpty || t == 'Unknown Artist';
+    return t.isEmpty || t == 'Unknown Artist' || isDurationString(t);
   }
 
   static bool _isPlaceholderAlbum(String s) {
@@ -232,8 +241,8 @@ class SonaDatabase {
             sample_rate, bit_depth, bitrate_kbps, artwork_url, local_path,
             cached_path, is_downloaded, is_favorite, waveform_json,
             file_size_bytes, added_at, updated_at, deleted_at,
-            cloud_synced, cloud_sha256, cloud_size_bytes, cloud_artwork_url
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
+            cloud_synced, cloud_sha256, cloud_size_bytes, cloud_artwork_url, matched_online_id
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             title = CASE
               WHEN excluded.title != '' AND excluded.title != 'Track' THEN excluded.title
@@ -265,6 +274,7 @@ class SonaDatabase {
             cloud_sha256 = COALESCE(excluded.cloud_sha256, tracks.cloud_sha256),
             cloud_size_bytes = CASE WHEN excluded.cloud_size_bytes > 0 THEN excluded.cloud_size_bytes ELSE tracks.cloud_size_bytes END,
             cloud_artwork_url = COALESCE(excluded.cloud_artwork_url, tracks.cloud_artwork_url),
+            matched_online_id = COALESCE(excluded.matched_online_id, tracks.matched_online_id),
             updated_at = excluded.updated_at,
             deleted_at = NULL
           ''',
@@ -272,7 +282,7 @@ class SonaDatabase {
             t.id,
             t.sourceType == TrackSourceType.local ? 'local' : 'online',
             t.title,
-            t.artist,
+            isDurationString(t.artist) ? 'Unknown Artist' : t.artist,
             t.album,
             t.durationMs,
             t.format,
@@ -292,6 +302,7 @@ class SonaDatabase {
             t.cloudSha256,
             t.cloudSizeBytes,
             t.cloudArtworkUrl,
+            t.matchedOnlineId,
           ],
         );
       }
@@ -1128,6 +1139,209 @@ class SonaDatabase {
         [now, trackId],
       );
     });
+  }
+
+  Future<void> setMatchedOnlineId(
+    String trackId,
+    String matchedOnlineId, {
+    String? artworkUrl,
+  }) async {
+    final safeArt = SonaTrack.sanitizeRemoteArtworkUrl(artworkUrl);
+    await _db.customStatement(
+      '''
+      UPDATE tracks SET
+        matched_online_id = ?,
+        artwork_url = CASE
+          WHEN ? IS NOT NULL AND (
+            artwork_url IS NULL OR artwork_url = '' OR
+            artwork_url LIKE 'file://%' OR artwork_url LIKE '/%' OR
+            substr(artwork_url, 2, 2) = ':\\' OR substr(artwork_url, 2, 2) = ':/'
+          ) THEN ?
+          ELSE artwork_url
+        END
+      WHERE id = ?
+      ''',
+      [matchedOnlineId, safeArt, safeArt, trackId],
+    );
+  }
+
+  /// Repairs tracks where a duration string (e.g. "3:52") was erroneously stored as `artist`.
+  Future<int> repairCorruptedArtists() async {
+    final rows = await _db.customSelect(
+      "SELECT id, artist FROM tracks WHERE artist GLOB '[0-9]*:[0-9][0-9]*'",
+    ).get();
+    var fixed = 0;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    for (final r in rows) {
+      final artist = r.read<String>('artist');
+      if (isDurationString(artist)) {
+        await _db.customStatement(
+          "UPDATE tracks SET artist = 'Unknown Artist', updated_at = ? WHERE id = ?",
+          [now, r.read<String>('id')],
+        );
+        fixed++;
+      }
+    }
+    return fixed;
+  }
+
+  /// Minimal metadata rows for full library sync (`library_tracks` in D1).
+  /// Never includes local disk paths or benchmark tracks.
+  Future<List<Map<String, dynamic>>> getLibraryTracksForSync({
+    int? sinceMs,
+    int limit = 200,
+    int offset = 0,
+  }) async {
+    final hasSince = sinceMs != null && sinceMs > 0;
+    final rows = await _db.customSelect(
+      hasSince
+          ? '''
+            SELECT id, source_type, title, artist, album, duration_ms,
+                   artwork_url, cloud_artwork_url, format, added_at, updated_at, deleted_at
+            FROM tracks
+            WHERE updated_at > ?
+              AND id NOT LIKE 'bench_%'
+              AND artist != 'Sona Audio Lab'
+              AND album != 'Benchmark Suite'
+              AND title NOT LIKE 'Bench Track %'
+            ORDER BY updated_at ASC
+            LIMIT ? OFFSET ?
+            '''
+          : '''
+            SELECT id, source_type, title, artist, album, duration_ms,
+                   artwork_url, cloud_artwork_url, format, added_at, updated_at, deleted_at
+            FROM tracks
+            WHERE id NOT LIKE 'bench_%'
+              AND artist != 'Sona Audio Lab'
+              AND album != 'Benchmark Suite'
+              AND title NOT LIKE 'Bench Track %'
+            ORDER BY updated_at ASC
+            LIMIT ? OFFSET ?
+            ''',
+      variables: hasSince
+          ? [Variable.withInt(sinceMs), Variable.withInt(limit), Variable.withInt(offset)]
+          : [Variable.withInt(limit), Variable.withInt(offset)],
+    ).get();
+
+    return rows.map((r) {
+      final addedAtMs = r.read<int>('added_at');
+      final updatedAtMs = r.read<int>('updated_at');
+      final deletedAtMs = r.readNullable<int>('deleted_at');
+      final rawArtist = r.read<String>('artist');
+      final safeArt = SonaTrack.sanitizeRemoteArtworkUrl(
+        r.readNullable<String>('artwork_url'),
+        cloudArtworkUrl: r.readNullable<String>('cloud_artwork_url'),
+      );
+      return <String, dynamic>{
+        'track_id': r.read<String>('id'),
+        'source_type': r.read<String>('source_type'),
+        'title': r.read<String>('title'),
+        'artist': isDurationString(rawArtist) ? '' : rawArtist,
+        'album': r.read<String>('album'),
+        'duration_ms': r.read<int>('duration_ms'),
+        'artwork_url': safeArt,
+        'format': r.read<String>('format'),
+        'added_at': DateTime.fromMillisecondsSinceEpoch(addedAtMs, isUtc: true).toIso8601String(),
+        'updated_at': DateTime.fromMillisecondsSinceEpoch(updatedAtMs, isUtc: true).toIso8601String(),
+        'deleted_at': deletedAtMs != null
+            ? DateTime.fromMillisecondsSinceEpoch(deletedAtMs, isUtc: true).toIso8601String()
+            : null,
+      };
+    }).toList(growable: false);
+  }
+
+  /// Applies a remote `library_tracks` metadata record using LWW (`updated_at`).
+  /// Never deletes local files on disk and never overwrites valid metadata with placeholders.
+  Future<void> applyRemoteLibraryTrack({
+    required String trackId,
+    required String sourceType,
+    required String title,
+    required String artist,
+    required String album,
+    required int durationMs,
+    String? artworkUrl,
+    required String format,
+    required int addedAtMs,
+    required int updatedAtMs,
+    int? deletedAtMs,
+  }) async {
+    if (trackId.startsWith('bench_') ||
+        artist == 'Sona Audio Lab' ||
+        album == 'Benchmark Suite' ||
+        title.startsWith('Bench Track ')) {
+      return;
+    }
+    if (deletedAtMs != null) {
+      await _db.customStatement(
+        'UPDATE tracks SET deleted_at = ?, updated_at = ? WHERE id = ? AND updated_at <= ?',
+        [deletedAtMs, updatedAtMs, trackId, updatedAtMs],
+      );
+      return;
+    }
+    final incomingTitle = _isPlaceholderTitle(title) ? '' : title.trim();
+    final incomingArtist = _isPlaceholderArtist(artist) ? '' : artist.trim();
+    final incomingAlbum = _isPlaceholderAlbum(album) ? '' : album.trim();
+    final safeArt = SonaTrack.sanitizeRemoteArtworkUrl(artworkUrl);
+    if (incomingTitle.isEmpty && incomingArtist.isEmpty) return;
+
+    final resolvedSource = sourceType == 'local' ? 'local' : 'online';
+    await _db.customStatement(
+      '''
+      INSERT INTO tracks (
+        id, source_type, title, artist, album, duration_ms, format,
+        artwork_url, is_downloaded, is_favorite, file_size_bytes, added_at, updated_at, deleted_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, NULL)
+      ON CONFLICT(id) DO UPDATE SET
+        source_type = CASE
+          WHEN tracks.local_path IS NOT NULL AND tracks.local_path != '' THEN tracks.source_type
+          ELSE excluded.source_type
+        END,
+        title = CASE
+          WHEN ? != '' AND (tracks.title = '' OR tracks.title = 'Track' OR excluded.updated_at >= tracks.updated_at) THEN ?
+          ELSE tracks.title
+        END,
+        artist = CASE
+          WHEN ? != '' AND (tracks.artist = '' OR tracks.artist = 'Unknown Artist' OR excluded.updated_at >= tracks.updated_at) THEN ?
+          ELSE tracks.artist
+        END,
+        album = CASE
+          WHEN ? != '' AND (tracks.album = '' OR tracks.album = 'Album' OR excluded.updated_at >= tracks.updated_at) THEN ?
+          ELSE tracks.album
+        END,
+        duration_ms = CASE WHEN tracks.duration_ms = 0 AND excluded.duration_ms > 0 THEN excluded.duration_ms ELSE tracks.duration_ms END,
+        artwork_url = CASE
+          WHEN ? IS NOT NULL AND (
+            tracks.artwork_url IS NULL OR tracks.artwork_url = '' OR
+            tracks.artwork_url LIKE 'file://%' OR tracks.artwork_url LIKE '/%' OR
+            substr(tracks.artwork_url, 2, 2) = ':\\' OR substr(tracks.artwork_url, 2, 2) = ':/'
+          ) THEN ?
+          ELSE tracks.artwork_url
+        END,
+        format = CASE WHEN tracks.format = '' AND excluded.format != '' THEN excluded.format ELSE tracks.format END,
+        updated_at = MAX(tracks.updated_at, excluded.updated_at),
+        deleted_at = CASE WHEN tracks.deleted_at IS NOT NULL AND tracks.deleted_at >= excluded.updated_at THEN tracks.deleted_at ELSE NULL END
+      ''',
+      [
+        trackId,
+        resolvedSource,
+        incomingTitle.isEmpty ? 'Track' : incomingTitle,
+        incomingArtist.isEmpty ? 'Unknown Artist' : incomingArtist,
+        incomingAlbum.isEmpty ? 'Album' : incomingAlbum,
+        durationMs,
+        format.isEmpty ? 'OPUS' : format,
+        safeArt,
+        addedAtMs,
+        updatedAtMs,
+        incomingTitle,
+        incomingTitle,
+        incomingArtist,
+        incomingArtist,
+        incomingAlbum,
+        incomingAlbum,
+        safeArt,
+        safeArt,
+      ],
+    );
   }
 
   /// Soft-deletes any leftover benchmark tracks (`Bench Track *`, `Sona Audio Lab`,

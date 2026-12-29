@@ -152,6 +152,7 @@ class SonaAudioEngine {
   VoidCallback? onMetadataChanged;
   void Function(String message)? onPlaybackError;
   void Function(SonaTrack track)? onRemoteLocalTrackUnavailable;
+  Future<SonaTrack?> Function(SonaTrack track)? onAutoMatchLocalTrack;
   void Function(SonaTrack track)? onTrackMetadataResolved;
   Future<ResolvedStream?> Function(SonaTrack track)? onResolveCloudStream;
   Future<void> Function(Map<String, String> batch)? onPersistSettings;
@@ -950,17 +951,69 @@ class SonaAudioEngine {
     if (localUri != null && localUri.isNotEmpty && File(localUri).existsSync()) {
       targetUri = localUri;
     } else if (track.sourceType == TrackSourceType.local && !track.cloudSynced) {
-      isPlaying.value = false;
-      isBuffering.value = false;
-      if (onRemoteLocalTrackUnavailable != null) {
-        onRemoteLocalTrackUnavailable!(track);
-      } else {
-        onPlaybackError?.call(
-          'Локальный трек с другого устройства: загрузите в облако на ПК или найдите онлайн',
+      // Level 1 auto-matching (0 bytes in R2): reuse cached matchedOnlineId or search online.
+      isBuffering.value = true;
+      SonaTrack? matchedTarget;
+      if (track.matchedOnlineId != null && track.matchedOnlineId!.isNotEmpty) {
+        matchedTarget = track.copyWith(
+          id: track.matchedOnlineId!,
         );
+        matchedTarget = SonaTrack(
+          id: track.matchedOnlineId!,
+          sourceType: TrackSourceType.online,
+          title: track.title,
+          artist: track.artist,
+          album: track.album,
+          durationMs: track.durationMs,
+          format: track.format,
+          artworkUrl: track.artworkUrl,
+        );
+      } else if (onAutoMatchLocalTrack != null) {
+        try {
+          matchedTarget = await onAutoMatchLocalTrack!(track);
+        } catch (e) {
+          debugPrint('Auto-match error for ${track.title}: $e');
+        }
       }
-      _notifyMetadataChanged();
-      return;
+      if (reqSeq != _playRequestSeq) return;
+      if (matchedTarget != null) {
+        try {
+          final resolved = await musicSource.resolveStream(matchedTarget, streamingQuality.value);
+          if (reqSeq != _playRequestSeq) return;
+          resolvedOnline = resolved;
+          targetUri = resolved?.url;
+          if (resolved != null) {
+            streamHeaders = resolved.headers;
+            _currentStreamRouteName = resolved.routeName;
+            effectiveTrack = track.copyWith(
+              matchedOnlineId: matchedTarget.id,
+              bitrateKbps: resolved.bitrateKbps ?? track.bitrateKbps,
+              sampleRate: resolved.sampleRate ?? track.sampleRate,
+            );
+            currentTrack.value = effectiveTrack;
+            onTrackMetadataResolved?.call(effectiveTrack);
+          }
+        } catch (e) {
+          targetUri = null;
+          debugPrint('Auto-matched stream resolution error: $e');
+        } finally {
+          if (reqSeq == _playRequestSeq) {
+            isBuffering.value = false;
+          }
+        }
+      } else {
+        isPlaying.value = false;
+        isBuffering.value = false;
+        if (onRemoteLocalTrackUnavailable != null) {
+          onRemoteLocalTrackUnavailable!(track);
+        } else {
+          onPlaybackError?.call(
+            'Трек не найден онлайн. Загрузите этот трек в облако (R2) на исходном устройстве',
+          );
+        }
+        _notifyMetadataChanged();
+        return;
+      }
     } else if (track.cloudSynced && onResolveCloudStream != null) {
       isBuffering.value = true;
       try {

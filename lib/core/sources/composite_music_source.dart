@@ -209,13 +209,72 @@ class CompositeMusicSource implements MusicSource {
     }
     return innerTube.getAlbumTracks(albumId);
   }
+
+  /// Level 1 cross-device auto-match: finds the best online match for a local
+  /// track using minimal metadata (`artist + title`, duration ±10s) so it can
+  /// play/download seamlessly with 0 bytes in R2.
+  Future<SonaTrack?> findBestOnlineMatch(SonaTrack localTrack) async {
+    final queryParts = <String>[
+      if (localTrack.artist.trim().isNotEmpty &&
+          localTrack.artist != 'Unknown Artist' &&
+          !RegExp(r'^\d{1,2}:\d{2}(?::\d{2})?$').hasMatch(localTrack.artist.trim()))
+        localTrack.artist.trim(),
+      if (localTrack.title.trim().isNotEmpty && localTrack.title != 'Track')
+        localTrack.title.trim(),
+    ];
+    final query = queryParts.join(' ');
+    if (query.isEmpty) return null;
+
+    try {
+      final yt = await innerTube.searchWithMode(query, limit: 8);
+      final ytRanked = rankFallbackCandidates(
+        localTrack,
+        yt.tracks,
+        maxDurationDiffMs: 10000,
+      );
+      if (ytRanked.isNotEmpty) return ytRanked.first;
+    } catch (e) {
+      debugPrint('CompositeMusicSource: YT auto-match failed: $e');
+    }
+
+    try {
+      final sc = await soundCloud.search(query, limit: 6);
+      final scRanked = rankFallbackCandidates(
+        localTrack,
+        sc.tracks,
+        maxDurationDiffMs: 10000,
+      );
+      if (scRanked.isNotEmpty) return scRanked.first;
+    } catch (e) {
+      debugPrint('CompositeMusicSource: SC auto-match failed: $e');
+    }
+
+    if (audius != null) {
+      try {
+        final au = await audius!.search(query, limit: 6);
+        final auRanked = rankFallbackCandidates(
+          localTrack,
+          au.tracks,
+          maxDurationDiffMs: 10000,
+        );
+        if (auRanked.isNotEmpty) return auRanked.first;
+      } catch (e) {
+        debugPrint('CompositeMusicSource: Audius auto-match failed: $e');
+      }
+    }
+    return null;
+  }
 }
 
 /// Filters and ranks cross-source fallback candidates (SoundCloud/Audius) by
-/// normalized `artist + title` token overlap and duration similarity (±15s).
+/// normalized `artist + title` token overlap and duration similarity.
 /// Rejects 30-second previews when targeting full-length tracks.
 @visibleForTesting
-List<SonaTrack> rankFallbackCandidates(SonaTrack target, List<SonaTrack> candidates) {
+List<SonaTrack> rankFallbackCandidates(
+  SonaTrack target,
+  List<SonaTrack> candidates, {
+  int maxDurationDiffMs = 15000,
+}) {
   final targetTitle = normalizeTrackText(target.title);
   final targetArtist = normalizeTrackText(target.artist);
   final targetTitleTokens = targetTitle.split(' ').where((w) => w.length > 1).toSet();
@@ -229,7 +288,7 @@ List<SonaTrack> rankFallbackCandidates(SonaTrack target, List<SonaTrack> candida
   for (final cand in candidates) {
     if (target.durationMs > 0 && cand.durationMs > 0) {
       if (target.durationMs > 45000 && cand.durationMs <= 35000) continue;
-      if ((cand.durationMs - target.durationMs).abs() > 15000) continue;
+      if ((cand.durationMs - target.durationMs).abs() > maxDurationDiffMs) continue;
     }
 
     final candTitle = normalizeTrackText(cand.title);

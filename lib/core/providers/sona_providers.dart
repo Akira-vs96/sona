@@ -403,12 +403,14 @@ class SonaController extends StateNotifier<SonaAppState> {
     services.audio.onPlaybackError = (msg) => showToast(msg, isError: true);
     services.audio.onRemoteLocalTrackUnavailable = (track) {
       showToast(
-        'Локальный трек с другого устройства: загрузите в облако на ПК или найдите онлайн',
+        'Трек не найден онлайн. Загрузите этот трек в облако (R2) на исходном устройстве',
         isError: true,
-        actionLabel: 'Найти онлайн-версию',
+        actionLabel: 'Найти вручную',
         onAction: () => openOnlineSearchForTrack(track),
       );
     };
+    services.audio.onAutoMatchLocalTrack = _autoMatchLocalTrack;
+    services.downloads.onAutoMatchLocalTrack = _autoMatchLocalTrack;
     services.audio.onTrackMetadataResolved = (t) => unawaited(services.db.upsertTrack(t));
     services.audio.onSettingsPersisted = (batch) {
       if (batch.keys.any(SyncService.shouldTriggerAutoSyncForKey)) {
@@ -633,9 +635,38 @@ class SonaController extends StateNotifier<SonaAppState> {
     state = state.copyWith(clearToast: true);
   }
 
+  Future<SonaTrack?> _autoMatchLocalTrack(SonaTrack track) async {
+    if (state.offlineMode) return null;
+    if (track.matchedOnlineId != null && track.matchedOnlineId!.isNotEmpty) {
+      return SonaTrack(
+        id: track.matchedOnlineId!,
+        sourceType: TrackSourceType.online,
+        title: track.title,
+        artist: track.artist,
+        album: track.album,
+        durationMs: track.durationMs,
+        format: track.format,
+        artworkUrl: track.artworkUrl,
+      );
+    }
+    final ms = services.musicSource;
+    if (ms is! CompositeMusicSource) return null;
+    final match = await ms.findBestOnlineMatch(track);
+    if (match != null) {
+      await services.db.setMatchedOnlineId(
+        track.id,
+        match.id,
+        artworkUrl: match.artworkUrl,
+      );
+      unawaited(refreshLibrary());
+    }
+    return match;
+  }
+
   Future<void> initialize() async {
-    // 0. Remove any leftover benchmark tracks from real user libraries
+    // 0. Remove any leftover benchmark tracks & repair corrupted duration-as-artist rows
     final purgedBench = services.isBenchmark ? 0 : await services.db.purgeBenchmarkTracks();
+    final repairedArtists = services.isBenchmark ? 0 : await services.db.repairCorruptedArtists();
 
     // 1. Instant local SQLite hydration for fast cold start
     final tracks = await services.db.getAllTracks();
@@ -688,7 +719,7 @@ class SonaController extends StateNotifier<SonaAppState> {
     // 2. Non-blocking background sync after first frame if authenticated & online
     await _refreshCachedCloudAuth();
     if (!offlineMode && syncState.isAuthenticated) {
-      if (purgedBench > 0) {
+      if (purgedBench > 0 || repairedArtists > 0) {
         _scheduleAutoSync();
       }
       unawaited(syncNow(silent: true));
@@ -1033,6 +1064,7 @@ class SonaController extends StateNotifier<SonaAppState> {
     await services.db.pruneMissingLocalTracksInFolder(folderPath, existingPaths);
     await services.db.upsertLocalFolder(folderPath, scanned.length);
     await refreshLibrary();
+    if (scanned.isNotEmpty) _scheduleAutoSync();
     if (scanned.isNotEmpty && state.sync.isAuthenticated && !state.offlineMode) {
       showToast(
         'Просканировано треков: ${scanned.length}',
@@ -1077,6 +1109,7 @@ class SonaController extends StateNotifier<SonaAppState> {
       addedTracks.addAll(scanned);
     }
     await refreshLibrary();
+    if (totalTracks > 0) _scheduleAutoSync();
     if (totalTracks > 0 && state.sync.isAuthenticated && !state.offlineMode) {
       showToast(
         'Добавлено папок: ${cleaned.length} ($totalTracks треков)',
@@ -1092,6 +1125,7 @@ class SonaController extends StateNotifier<SonaAppState> {
   Future<void> removeLocalFolder(String folderPath) async {
     final removed = await services.db.removeLocalFolder(folderPath);
     await refreshLibrary();
+    if (removed > 0) _scheduleAutoSync();
     showToast('Папка удалена (скрыто локальных треков: $removed)');
   }
 

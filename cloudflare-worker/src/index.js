@@ -24,8 +24,9 @@ const MAX_DELTA_FAVORITES = 500;
 const MAX_DELTA_PLAYLISTS = 200;
 const MAX_DELTA_PLAYLIST_TRACKS = 500;
 const MAX_DELTA_HISTORY = 500;
+const MAX_DELTA_LIBRARY_TRACKS = 200;
 const MAX_DELTA_SETTINGS = 200;
-const MAX_DELTA_TOTAL_STMTS = 1000;
+const MAX_DELTA_TOTAL_STMTS = 1200;
 const MAX_RATE_KEYS = 5_000;
 const memRateLimits = new Map();
 let lastAuthRlPruneMs = 0;
@@ -920,6 +921,7 @@ async function handleDeltaSync(request, env) {
   const playlistsIn = Array.isArray(body.playlists) ? body.playlists : [];
   const playlistTracksIn = Array.isArray(body.playlist_tracks) ? body.playlist_tracks : [];
   const playHistoryIn = Array.isArray(body.play_history) ? body.play_history : [];
+  const libraryTracksIn = Array.isArray(body.library_tracks) ? body.library_tracks : [];
   const settingsIn = Array.isArray(body.settings) ? body.settings : [];
 
   if (
@@ -927,8 +929,9 @@ async function handleDeltaSync(request, env) {
     playlistsIn.length > MAX_DELTA_PLAYLISTS ||
     playlistTracksIn.length > MAX_DELTA_PLAYLIST_TRACKS ||
     playHistoryIn.length > MAX_DELTA_HISTORY ||
+    libraryTracksIn.length > MAX_DELTA_LIBRARY_TRACKS ||
     settingsIn.length > MAX_DELTA_SETTINGS ||
-    favoritesIn.length + playlistsIn.length + playlistTracksIn.length + playHistoryIn.length + settingsIn.length > MAX_DELTA_TOTAL_STMTS
+    favoritesIn.length + playlistsIn.length + playlistTracksIn.length + playHistoryIn.length + libraryTracksIn.length + settingsIn.length > MAX_DELTA_TOTAL_STMTS
   ) {
     return errResponse("Sync payload exceeds batch size limit", 413);
   }
@@ -955,6 +958,26 @@ function sanitizeArtworkUrl(url) {
   return /^https?:\/\//i.test(trimmed) ? trimmed : null;
 }
 
+function sanitizeArtist(artist) {
+  if (typeof artist !== "string") return "";
+  const trimmed = artist.trim();
+  if (/^\d{1,2}:\d{2}(?::\d{2})?$/.test(trimmed)) return "";
+  return trimmed;
+}
+
+function isBenchmarkTrack(item) {
+  const id = String(item?.track_id || "");
+  const artist = String(item?.artist || "");
+  const album = String(item?.album || "");
+  const title = String(item?.title || "");
+  return (
+    id.startsWith("bench_") ||
+    artist === "Sona Audio Lab" ||
+    album === "Benchmark Suite" ||
+    title.startsWith("Bench Track ")
+  );
+}
+
   for (const fav of body.favorites || []) {
     stmts.push(
       env.DB.prepare(
@@ -974,7 +997,7 @@ function sanitizeArtworkUrl(url) {
         userId,
         fav.track_id,
         fav.title || "",
-        fav.artist || "",
+        sanitizeArtist(fav.artist),
         fav.album || "",
         fav.duration_ms || 0,
         fav.format || "OPUS",
@@ -1024,7 +1047,7 @@ function sanitizeArtworkUrl(url) {
         userId,
         pt.position || 0,
         pt.title || "",
-        pt.artist || "",
+        sanitizeArtist(pt.artist),
         pt.album || "",
         pt.duration_ms || 0,
         sanitizeArtworkUrl(pt.artwork_url),
@@ -1065,7 +1088,7 @@ function sanitizeArtworkUrl(url) {
         h.played_at || now,
         h.position_ms || 0,
         h.title || "",
-        h.artist || "",
+        sanitizeArtist(h.artist),
         h.album || "",
         h.duration_ms || 0,
         sanitizeArtworkUrl(h.artwork_url),
@@ -1073,6 +1096,47 @@ function sanitizeArtworkUrl(url) {
         h.format || "OPUS",
         h.updated_at || now,
         h.deleted_at || null,
+      ),
+    );
+  }
+
+  for (const lt of libraryTracksIn) {
+    const trackId = String(lt?.track_id || "").trim();
+    if (!trackId || isBenchmarkTrack(lt)) continue;
+    const updatedAt = lt.updated_at || now;
+    const addedAt = lt.added_at || updatedAt;
+    stmts.push(
+      env.DB.prepare(
+        `INSERT INTO library_tracks (
+           user_id, track_id, source_type, title, artist, album,
+           duration_ms, artwork_url, format, added_at, updated_at, deleted_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(user_id, track_id) DO UPDATE SET
+           source_type = CASE WHEN excluded.source_type != '' THEN excluded.source_type ELSE library_tracks.source_type END,
+           title = CASE WHEN excluded.title != '' AND excluded.title != 'Track' THEN excluded.title ELSE library_tracks.title END,
+           artist = CASE WHEN excluded.artist != '' AND excluded.artist != 'Unknown Artist' THEN excluded.artist ELSE library_tracks.artist END,
+           album = CASE WHEN excluded.album != '' AND excluded.album != 'Album' THEN excluded.album ELSE library_tracks.album END,
+           duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE library_tracks.duration_ms END,
+           artwork_url = COALESCE(excluded.artwork_url, library_tracks.artwork_url),
+           format = CASE WHEN excluded.format != '' THEN excluded.format ELSE library_tracks.format END,
+           added_at = CASE WHEN library_tracks.added_at != '' THEN library_tracks.added_at ELSE excluded.added_at END,
+           updated_at = excluded.updated_at,
+           deleted_at = excluded.deleted_at
+         WHERE excluded.updated_at >= library_tracks.updated_at`,
+      ).bind(
+        userId,
+        trackId,
+        lt.source_type === "local" ? "local" : "online",
+        String(lt.title || "").trim(),
+        sanitizeArtist(lt.artist),
+        String(lt.album || "").trim(),
+        Math.max(0, Math.round(Number(lt.duration_ms || 0) || 0)),
+        sanitizeArtworkUrl(lt.artwork_url),
+        String(lt.format || "OPUS").trim() || "OPUS",
+        addedAt,
+        updatedAt,
+        lt.deleted_at || null,
       ),
     );
   }
@@ -1106,7 +1170,7 @@ function sanitizeArtworkUrl(url) {
     await env.DB.batch(stmts);
   }
 
-  const [favorites, playlists, playlistTracks, playHistory, playbackState, settings, cloudTracks, devices] = await Promise.all([
+  const [favorites, playlists, playlistTracks, playHistory, libraryTracks, playbackState, settings, cloudTracks, devices] = await Promise.all([
     env.DB.prepare("SELECT track_id, title, artist, album, duration_ms, format, artwork_url, updated_at, deleted_at FROM favorites WHERE user_id = ? AND updated_at > ?")
       .bind(userId, since)
       .all(),
@@ -1119,6 +1183,10 @@ function sanitizeArtworkUrl(url) {
     env.DB.prepare("SELECT id, track_id, played_at, position_ms, title, artist, album, duration_ms, artwork_url, source_type, format, updated_at, deleted_at FROM play_history WHERE user_id = ? AND updated_at > ? ORDER BY played_at DESC LIMIT 200")
       .bind(userId, since)
       .all(),
+    env.DB.prepare("SELECT track_id, source_type, title, artist, album, duration_ms, artwork_url, format, added_at, updated_at, deleted_at FROM library_tracks WHERE user_id = ? AND updated_at > ? ORDER BY updated_at ASC LIMIT 500")
+      .bind(userId, since)
+      .all()
+      .catch(() => ({ results: [] })),
     env.DB.prepare("SELECT track_id, position_ms, queue_json, updated_at FROM playback_state WHERE user_id = ? AND updated_at > ?")
       .bind(userId, since)
       .first(),
@@ -1138,6 +1206,7 @@ function sanitizeArtworkUrl(url) {
     playlists: playlists.results || [],
     playlist_tracks: playlistTracks.results || [],
     play_history: playHistory.results || [],
+    library_tracks: libraryTracks.results || [],
     playback_state: playbackState || null,
     settings: settings.results || [],
     cloud_tracks: cloudTracks.results || [],
@@ -1158,7 +1227,7 @@ export default {
         status: "ok",
         service: "sona-sync",
         runtime: "cloudflare-workers-d1-r2",
-        version: "0.5.0",
+        version: "0.6.3",
       });
     }
 

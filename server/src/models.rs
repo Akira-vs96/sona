@@ -142,6 +142,28 @@ pub struct SyncSetting {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncLibraryTrack {
+    pub track_id: String,
+    #[serde(default = "default_source_type")]
+    pub source_type: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub album: String,
+    #[serde(default)]
+    pub duration_ms: i64,
+    #[serde(default)]
+    pub artwork_url: Option<String>,
+    #[serde(default = "default_format")]
+    pub format: String,
+    pub added_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub deleted_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeltaSyncRequest {
     pub since: Option<DateTime<Utc>>,
@@ -156,6 +178,8 @@ pub struct DeltaSyncRequest {
     pub playlist_tracks: Vec<SyncPlaylistTrack>,
     #[serde(default)]
     pub play_history: Vec<SyncPlayHistory>,
+    #[serde(default)]
+    pub library_tracks: Vec<SyncLibraryTrack>,
     pub playback_state: Option<SyncPlaybackState>,
     #[serde(default)]
     pub settings: Vec<SyncSetting>,
@@ -168,6 +192,7 @@ pub struct DeltaSyncResponse {
     pub playlists: Vec<SyncPlaylist>,
     pub playlist_tracks: Vec<SyncPlaylistTrack>,
     pub play_history: Vec<SyncPlayHistory>,
+    pub library_tracks: Vec<SyncLibraryTrack>,
     pub playback_state: Option<SyncPlaybackState>,
     pub settings: Vec<SyncSetting>,
     pub devices: Vec<DevicePublic>,
