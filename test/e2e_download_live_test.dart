@@ -3,7 +3,6 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sona/core/audio/stream_diagnostics_log.dart';
 import 'package:sona/core/database/app_database.dart';
-import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/sources/audius_music_source.dart';
 import 'package:sona/core/sources/composite_music_source.dart';
 import 'package:sona/core/sources/download_manager.dart';
