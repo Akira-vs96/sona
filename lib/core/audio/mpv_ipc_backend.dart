@@ -15,6 +15,7 @@ class MpvIpcBackend {
     this.onBufferingChanged,
     this.onPositionChanged,
     this.onDurationChanged,
+    this.onSampleRateChanged,
     this.onCompleted,
     this.onError,
   })  : _process = process,
@@ -30,6 +31,7 @@ class MpvIpcBackend {
   final void Function(bool buffering)? onBufferingChanged;
   final void Function(Duration pos)? onPositionChanged;
   final void Function(Duration dur)? onDurationChanged;
+  final void Function(int sampleRate)? onSampleRateChanged;
   final VoidCallback? onCompleted;
   final void Function(String message)? onError;
 
@@ -38,6 +40,7 @@ class MpvIpcBackend {
   bool _paused = true;
   bool _coreIdle = true;
   int _nextRequestId = 1;
+  final Set<int> _sampleRateRequestIds = <int>{};
 
   static Future<MpvIpcBackend?> start({
     double initialVolumePercent = 85.0,
@@ -45,8 +48,10 @@ class MpvIpcBackend {
     void Function(bool buffering)? onBufferingChanged,
     void Function(Duration pos)? onPositionChanged,
     void Function(Duration dur)? onDurationChanged,
+    void Function(int sampleRate)? onSampleRateChanged,
     VoidCallback? onCompleted,
     void Function(String message)? onError,
+    String ao = '',
   }) async {
     if (!Platform.isLinux && !Platform.isMacOS) return null;
 
@@ -65,13 +70,15 @@ class MpvIpcBackend {
         '--idle=yes',
         '--vid=no',
         '--vo=null',
+        if (ao.isNotEmpty) '--ao=$ao',
         '--no-terminal',
         '--audio-display=no',
         '--demuxer-max-bytes=16MiB',
         '--demuxer-max-back-bytes=8MiB',
         '--gapless-audio=yes',
         '--replaygain=track',
-        '--volume=${initialVolumePercent.round()}',
+        '--volume-max=200',
+        '--volume=${initialVolumePercent.clamp(0.0, 200.0).toStringAsFixed(1)}',
         '--input-ipc-server=$sockPath',
       ]);
     } catch (e) {
@@ -111,6 +118,7 @@ class MpvIpcBackend {
       onBufferingChanged: onBufferingChanged,
       onPositionChanged: onPositionChanged,
       onDurationChanged: onDurationChanged,
+      onSampleRateChanged: onSampleRateChanged,
       onCompleted: onCompleted,
       onError: onError,
     );
@@ -144,10 +152,29 @@ class MpvIpcBackend {
     _sendCommand(['observe_property', 3, 'pause']);
     _sendCommand(['observe_property', 4, 'paused-for-cache']);
     _sendCommand(['observe_property', 5, 'core-idle']);
+    _sendCommand(['observe_property', 6, 'audio-params/samplerate']);
   }
 
   void _handleMessage(Map<String, dynamic> msg) {
     final event = msg['event'] as String?;
+    if (event == null) {
+      final reqId = msg['request_id'];
+      if (reqId is int && _sampleRateRequestIds.remove(reqId)) {
+        final data = msg['data'];
+        if (data is num && data > 0) {
+          onSampleRateChanged?.call(data.toInt());
+        }
+      }
+      return;
+    }
+    if (event == 'log-message') {
+      final level = msg['level'] as String?;
+      final text = (msg['text'] as String?)?.trim() ?? '';
+      if ((level == 'error' || level == 'fatal') && text.isNotEmpty) {
+        onError?.call(text);
+      }
+      return;
+    }
     if (event == 'property-change') {
       final name = msg['name'] as String?;
       final data = msg['data'];
@@ -159,6 +186,10 @@ class MpvIpcBackend {
         case 'duration':
           if (data is num && data >= 0) {
             onDurationChanged?.call(Duration(milliseconds: (data * 1000).round()));
+          }
+        case 'audio-params/samplerate':
+          if (data is num && data > 0) {
+            onSampleRateChanged?.call(data.toInt());
           }
         case 'pause':
           if (data is bool) {
@@ -175,6 +206,8 @@ class MpvIpcBackend {
             onBufferingChanged?.call(data);
           }
       }
+    } else if (event == 'file-loaded' || event == 'playback-restart') {
+      _querySampleRate();
     } else if (event == 'end-file') {
       final reason = msg['reason'] as String?;
       if (reason == 'eof') {
@@ -183,6 +216,21 @@ class MpvIpcBackend {
         final err = msg['file_error']?.toString() ?? 'unknown error';
         onError?.call('Ошибка воспроизведения mpv: $err');
       }
+    }
+  }
+
+  void _querySampleRate() {
+    if (_disposed) return;
+    final reqId = _nextRequestId++;
+    _sampleRateRequestIds.add(reqId);
+    try {
+      final payload = jsonEncode({
+        'command': ['get_property', 'audio-params/samplerate'],
+        'request_id': reqId,
+      });
+      _socket.writeln(payload);
+    } catch (_) {
+      _sampleRateRequestIds.remove(reqId);
     }
   }
 
@@ -243,7 +291,11 @@ class MpvIpcBackend {
   }
 
   Future<void> setVolume(double volumePercent) async {
-    _sendCommand(['set_property', 'volume', volumePercent.clamp(0.0, 100.0)]);
+    _sendCommand(['set_property', 'volume', volumePercent.clamp(0.0, 200.0)]);
+  }
+
+  void enableLogMessages({String level = 'error'}) {
+    _sendCommand(['request_log_messages', level]);
   }
 
   Future<void> setProperty(String name, dynamic value) async {

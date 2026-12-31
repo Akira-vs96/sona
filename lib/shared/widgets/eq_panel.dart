@@ -64,9 +64,9 @@ class EqualizerPanel extends StatelessWidget {
               ),
             ),
             IconButton(
-              onPressed: () => engine.applyEqPreset(EqPreset.defaults.first),
+              onPressed: engine.resetEqualizer,
               icon: Icon(Icons.refresh, size: 17, color: p.textSecondary),
-              tooltip: 'Сбросить эквалайзер',
+              tooltip: 'Сбросить эквалайзер и Preamp',
               visualDensity: VisualDensity.compact,
             ),
           ],
@@ -95,8 +95,9 @@ class EqualizerPanel extends StatelessWidget {
                             child: Slider(
                               min: -12,
                               max: 12,
-                              value: val,
+                              value: val.clamp(-12.0, 12.0),
                               onChanged: (v) => engine.setEqBand(bandIdx, v),
+                              onChangeEnd: (_) => engine.commitEqFilters(),
                             ),
                           ),
                         ),
@@ -127,7 +128,7 @@ class EqualizerPanel extends StatelessWidget {
                   child: Slider(
                     min: -12,
                     max: 12,
-                    value: preamp,
+                    value: preamp.clamp(-12.0, 12.0),
                     onChanged: engine.setPreamp,
                   ),
                 ),
