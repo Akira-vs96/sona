@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:path/path.dart' as p;
@@ -9,6 +10,7 @@ import 'package:sona/core/database/app_database.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
+import 'package:sona/core/theme/window_theme_bridge.dart';
 import 'package:sona/features/desktop/desktop_shell.dart';
 import 'package:sona/features/mobile/mobile_shell.dart';
 
@@ -201,6 +203,17 @@ class SonaApp extends ConsumerWidget {
       theme: SonaTheme.build(Brightness.light),
       darkTheme: SonaTheme.build(Brightness.dark),
       themeMode: flutterMode,
+      builder: (context, child) {
+        final brightness = Theme.of(context).brightness;
+        final overlayStyle = WindowThemeBridge.overlayStyleForBrightness(brightness);
+        if (Platform.isAndroid || Platform.isIOS) {
+          SystemChrome.setSystemUIOverlayStyle(overlayStyle);
+        }
+        return AnnotatedRegion<SystemUiOverlayStyle>(
+          value: overlayStyle,
+          child: child ?? const SizedBox.shrink(),
+        );
+      },
       home: LayoutBuilder(
         builder: (context, constraints) {
           if (constraints.maxWidth >= 900) {

@@ -302,7 +302,7 @@ class _PlaylistImportViewState extends ConsumerState<_PlaylistImportView>
                           const SizedBox(height: 10),
                         ],
                         DropdownButtonFormField<String?>(
-                          value: _existingPlaylistId,
+                          initialValue: _existingPlaylistId,
                           dropdownColor: p.surface,
                           decoration: const InputDecoration(
                             labelText: 'Куда импортировать',
@@ -644,7 +644,7 @@ class _PlaylistImportViewState extends ConsumerState<_PlaylistImportView>
                       targetId,
                       navigateDesktopRoute: !widget.isFullScreen,
                     );
-                    if (!context.mounted) return;
+                    if (!mounted) return;
                     if (widget.isFullScreen) {
                       await Navigator.of(context).pushReplacement(
                         MaterialPageRoute<void>(

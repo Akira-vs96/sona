@@ -1817,7 +1817,7 @@ class _MobileSettingsScreenState extends ConsumerState<MobileSettingsScreen> {
                     child: Slider(
                       min: 0.5,
                       max: 32.0,
-                      value: state.cacheLimitGb,
+                      value: state.cacheLimitGb.clamp(0.5, 32.0),
                       onChanged: controller.setCacheLimitGb,
                     ),
                   ),

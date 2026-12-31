@@ -66,6 +66,7 @@ class SonaAudioEngine {
   Timer? _crossfadeTimer;
   Timer? _persistDebounceTimer;
   Timer? _preResolveTimer;
+  Timer? _eqApplyDebounceTimer;
   final Map<String, String> _pendingPersist = {};
   DateTime _lastPositionPersistAt = DateTime.fromMillisecondsSinceEpoch(0);
   bool _isRestoring = false;
@@ -73,6 +74,12 @@ class SonaAudioEngine {
   bool _sleepTimerTriggered = false;
   int _consecutiveFailures = 0;
   int _queueItemSeq = 0;
+  int? _activeStreamSampleRate;
+  String _lastAppliedAf = '';
+  @visibleForTesting
+  int debugAfApplyCount = 0;
+  @visibleForTesting
+  String debugLastAfValue = '';
   String? _currentQueueItemId;
   String? _desiredDevice;
   double _volumeBeforeMute = 0.85;
@@ -87,11 +94,81 @@ class SonaAudioEngine {
   DateTime? _preResolvedAt;
   static const int _maxFallbackRetries = 9;
   static const Duration _persistDebounceDelay = Duration(milliseconds: 650);
+  static const Duration _eqApplyDebounceDelay = Duration(milliseconds: 120);
   static const Duration _preResolveTtl = Duration(minutes: 4);
   static const String kGenericPlaybackErrorMessage =
       'Не удалось загрузить этот трек. Попробуйте позже или выберите другую версию';
   static const String kAllQueueTracksUnavailableMessage =
       'Не удалось воспроизвести очередь — все треки недоступны';
+
+  /// Converts user volume (`0.0..1.0`) and preamp gain (`-12.0..+12.0 dB`) into
+  /// libmpv's cubic softvol percent (`0.0..200.0`, where `dB = 60 * log10(vol/100)`).
+  /// Works identically across Linux, Windows, Android, and iOS without requiring
+  /// FFmpeg's `lavfi=[volume=...]` filter (which is stripped from Android libmpv).
+  @visibleForTesting
+  static double computeEffectiveVolumePercent(double volume, double preampDb) {
+    final v = volume.clamp(0.0, 1.0);
+    if (v <= 0.0001) return 0.0;
+    final db = preampDb.clamp(-12.0, 12.0);
+    final linear = v * 100.0 * pow(10.0, db / 60.0).toDouble();
+    return linear.clamp(0.0, 200.0);
+  }
+
+  /// Builds a cross-platform libmpv `af` string using ONLY mpv's built-in `format`
+  /// filter and FFmpeg's `equalizer` biquad filter (both verified present in
+  /// `media_kit_libs_android_audio` v1.1.8 `libmpv.so`, Linux, Windows, and iOS).
+  ///
+  /// - Converts to planar `floatp` BEFORE `lavfi` because `af_aresample` is stripped
+  ///   from Android `libmpv.so`.
+  /// - Never emits `volume=...` (handled via scalar `volume` + `volume-max=200`).
+  /// - Drops bands at or above `0.45 * sampleRate` to avoid Nyquist init errors
+  ///   (`Invalid frequency and/or width!`) on <= 32 kHz streams.
+  /// - Returns `''` when all bands are flat so no filter graph overhead remains.
+  @visibleForTesting
+  static String buildEqualizerAfString({
+    required List<double> gainsDb,
+    int? sampleRate,
+  }) {
+    final effectiveSr = (sampleRate != null && sampleRate >= 8000) ? sampleRate : 44100;
+    final maxFreq = effectiveSr * 0.45;
+    final filters = <String>[];
+    final count = gainsDb.length < EqPreset.frequenciesHz.length
+        ? gainsDb.length
+        : EqPreset.frequenciesHz.length;
+    for (var i = 0; i < count; i++) {
+      final gain = gainsDb[i].clamp(-12.0, 12.0);
+      if (gain.abs() <= 0.05) continue;
+      final freq = EqPreset.frequenciesHz[i];
+      if (freq >= maxFreq) continue;
+      filters.add('equalizer=f=$freq:t=q:w=1.41:g=${gain.toStringAsFixed(1)}');
+    }
+    if (filters.isEmpty) return '';
+    return 'format=format=floatp,lavfi=[${filters.join(',')}]';
+  }
+
+  /// Detects non-fatal audio filter graph initialization errors so EQ issues
+  /// never kill active playback or trigger fallback retry storms.
+  @visibleForTesting
+  static bool isAudioFilterError(String rawMsg) {
+    final lower = rawMsg.toLowerCase();
+    return lower.contains('audio filter') ||
+        lower.contains('lavfi') ||
+        lower.contains('af_biquad') ||
+        lower.contains('no such filter') ||
+        lower.contains('invalid frequency') ||
+        lower.contains('equalizer');
+  }
+
+  double get _effectiveVolumePercent =>
+      computeEffectiveVolumePercent(volume.value, preampDb.value);
+
+  Future<void> _applyEffectiveVolume() async {
+    final pct = _effectiveVolumePercent;
+    try {
+      await _player?.setVolume(pct);
+      await _mpvIpc?.setVolume(pct);
+    } catch (_) {}
+  }
 
   /// Converts internal/raw playback error strings into a clean user-facing
   /// message without leaking URLs, HTTP codes, or internal markers.
@@ -411,10 +488,8 @@ class SonaAudioEngine {
     try {
       final vol = double.tryParse(settings['audio_volume'] ?? '');
       if (vol != null) {
-        final clamped = vol.clamp(0.0, 1.0);
-        volume.value = clamped;
-        unawaited(_player?.setVolume(clamped * 100.0));
-        unawaited(_mpvIpc?.setVolume(clamped * 100.0));
+        volume.value = vol.clamp(0.0, 1.0);
+        unawaited(_applyEffectiveVolume());
       }
 
       final dev = settings['audio_device'];
@@ -681,6 +756,7 @@ class SonaAudioEngine {
         unawaited(platform.setProperty('gapless-audio', 'yes'));
         unawaited(platform.setProperty('replaygain', 'track'));
         unawaited(platform.setProperty('audio-display', 'no'));
+        unawaited(platform.setProperty('volume-max', '200'));
         unawaited(platform.setProperty('network-timeout', '8'));
         unawaited(platform.setProperty('hls-bitrate', 'max'));
         if (Platform.isAndroid) {
@@ -696,7 +772,17 @@ class SonaAudioEngine {
         ));
       }
 
-      unawaited(player.setVolume(volume.value * 100.0));
+      unawaited(player.setVolume(_effectiveVolumePercent));
+
+      _subs.add(player.stream.audioParams.listen((params) {
+        final sr = params.sampleRate;
+        if (sr != null && sr >= 8000 && sr != _activeStreamSampleRate) {
+          _activeStreamSampleRate = sr;
+          if (_lastAppliedAf.isNotEmpty) {
+            _applyAudioFiltersNow();
+          }
+        }
+      }));
 
       _subs.add(player.stream.playing.listen((playing) {
         isPlaying.value = playing;
@@ -732,14 +818,7 @@ class SonaAudioEngine {
       _subs.add(player.stream.error.listen((err) {
         final msg = err.trim();
         if (msg.isEmpty) return;
-        debugPrint('SonaAudioEngine playback error: $msg');
-        StreamDiagnosticsLog.instance.record(
-          event: 'mpv_error',
-          track: currentTrack.value?.title,
-          route: _currentStreamRouteName,
-          detail: msg,
-        );
-        unawaited(_handlePlaybackFailure(msg));
+        unawaited(_handlePlayerError(msg));
       }));
 
       _subs.add(player.stream.audioDevices.listen((devices) {
@@ -771,7 +850,7 @@ class SonaAudioEngine {
 
   Future<void> _initMpvIpcFallback() async {
     final backend = await MpvIpcBackend.start(
-      initialVolumePercent: volume.value * 100.0,
+      initialVolumePercent: _effectiveVolumePercent,
       onPlayingChanged: (playing) {
         isPlaying.value = playing;
         _syncProgressTimer();
@@ -793,15 +872,24 @@ class SonaAudioEngine {
       onDurationChanged: (dur) {
         unawaited(handleReportedDuration(dur));
       },
+      onSampleRateChanged: (sr) {
+        if (sr >= 8000 && sr != _activeStreamSampleRate) {
+          _activeStreamSampleRate = sr;
+          if (_lastAppliedAf.isNotEmpty) {
+            _applyAudioFiltersNow();
+          }
+        }
+      },
       onCompleted: () {
         unawaited(_handleTrackCompleted());
       },
       onError: (msg) {
-        unawaited(_handlePlaybackFailure(msg));
+        unawaited(_handlePlayerError(msg));
       },
     );
     if (backend != null) {
       _mpvIpc = backend;
+      await backend.setProperty('volume-max', 200);
       await backend.setProperty('replaygain', replayGainEnabled.value ? 'track' : 'no');
       await backend.setProperty('gapless-audio', gaplessEnabled.value ? 'yes' : 'no');
       await backend.setProperty('network-timeout', '8');
@@ -1547,6 +1635,48 @@ class SonaAudioEngine {
     _notifyMetadataChanged();
   }
 
+  @visibleForTesting
+  Future<void> handlePlayerErrorForTest(String rawMsg) => _handlePlayerError(rawMsg);
+
+  Future<void> _handlePlayerError(String rawMsg) async {
+    final msg = rawMsg.trim();
+    if (msg.isEmpty) return;
+    if (isAudioFilterError(msg)) {
+      debugPrint('SonaAudioEngine non-fatal audio filter error (rolling back af): $msg');
+      StreamDiagnosticsLog.instance.record(
+        event: 'audio_filter_error',
+        track: currentTrack.value?.title,
+        route: _currentStreamRouteName,
+        detail: msg,
+      );
+      _clearAfSafely();
+      return;
+    }
+    debugPrint('SonaAudioEngine playback error: $msg');
+    StreamDiagnosticsLog.instance.record(
+      event: 'mpv_error',
+      track: currentTrack.value?.title,
+      route: _currentStreamRouteName,
+      detail: msg,
+    );
+    await _handlePlaybackFailure(msg);
+  }
+
+  void _clearAfSafely() {
+    _eqApplyDebounceTimer?.cancel();
+    _eqApplyDebounceTimer = null;
+    _lastAppliedAf = '';
+    debugLastAfValue = '';
+    try {
+      final platform = _player?.platform;
+      if (platform is NativePlayer) {
+        unawaited(platform.setProperty('af', '').catchError((_) {}));
+      } else if (_mpvIpc != null) {
+        unawaited(_mpvIpc!.setProperty('af', '').catchError((_) {}));
+      }
+    } catch (_) {}
+  }
+
   Future<bool> _crossfadeOpen(
     Player player,
     String uri,
@@ -1554,7 +1684,7 @@ class SonaAudioEngine {
     Map<String, String> headers = const {},
   }) async {
     _crossfadeTimer?.cancel();
-    final targetVol = volume.value * 100.0;
+    final targetVol = _effectiveVolumePercent;
     final fadeMs = (crossfadeSeconds.value * 400).round().clamp(150, 1600);
     const steps = 6;
     final stepDur = Duration(milliseconds: fadeMs ~/ steps);
@@ -1724,8 +1854,7 @@ class SonaAudioEngine {
       _volumeBeforeMute = clamped;
     }
     volume.value = clamped;
-    await _player?.setVolume(clamped * 100.0);
-    await _mpvIpc?.setVolume(clamped * 100.0);
+    await _applyEffectiveVolume();
     if (persist) {
       _schedulePersist({'audio_volume': clamped.toStringAsFixed(3)});
     }
@@ -2170,32 +2299,54 @@ class SonaAudioEngine {
     }
   }
 
-  void setEqBand(int bandIndex, double gainDb) {
+  void setEqBand(int bandIndex, double gainDb, {bool immediate = false}) {
     if (bandIndex < 0 || bandIndex >= 10) return;
     final next = List<double>.from(eqGainsDb.value);
     next[bandIndex] = gainDb.clamp(-12.0, 12.0);
     eqGainsDb.value = List<double>.unmodifiable(next);
     activeEqPreset.value = 'Custom';
-    _applyAudioFilters();
+    _scheduleAudioFilters(immediate: immediate);
     _schedulePersist({
       'audio_eq_gains': jsonEncode(eqGainsDb.value),
       'audio_eq_preset': 'Custom',
     });
   }
 
+  /// Immediately flushes any pending debounced EQ filter graph update (e.g. `onChangeEnd`).
+  void commitEqFilters() {
+    _eqApplyDebounceTimer?.cancel();
+    _eqApplyDebounceTimer = null;
+    _applyAudioFiltersNow();
+  }
+
   void applyEqPreset(EqPreset preset) {
     eqGainsDb.value = List<double>.unmodifiable(preset.gainsDb);
     activeEqPreset.value = preset.name;
-    _applyAudioFilters();
+    _scheduleAudioFilters(immediate: true);
     _schedulePersist({
       'audio_eq_gains': jsonEncode(eqGainsDb.value),
       'audio_eq_preset': preset.name,
     });
   }
 
+  /// Resets all 10 EQ bands AND Preamp back to 0 dB (`Flat`), clearing `af`.
+  void resetEqualizer() {
+    eqGainsDb.value = List<double>.unmodifiable(EqPreset.defaults.first.gainsDb);
+    activeEqPreset.value = EqPreset.defaults.first.name;
+    preampDb.value = 0.0;
+    unawaited(_applyEffectiveVolume());
+    _scheduleAudioFilters(immediate: true);
+    _schedulePersist({
+      'audio_eq_gains': jsonEncode(eqGainsDb.value),
+      'audio_eq_preset': EqPreset.defaults.first.name,
+      'audio_eq_preamp': '0.0',
+    });
+  }
+
   void setPreamp(double db) {
     preampDb.value = db.clamp(-12.0, 12.0);
-    _applyAudioFilters();
+    // Scalar volume-based preamp avoids rebuilding libmpv's lavfi graph (and works on Android!).
+    unawaited(_applyEffectiveVolume());
     _schedulePersist({'audio_eq_preamp': preampDb.value.toStringAsFixed(1)});
   }
 
@@ -2272,24 +2423,50 @@ class SonaAudioEngine {
     });
   }
 
-  void _applyAudioFilters() {
-    final filters = <String>[];
-    if (preampDb.value.abs() > 0.05) {
-      filters.add('volume=${preampDb.value.toStringAsFixed(1)}dB');
+  void _applyAudioFilters() => _scheduleAudioFilters(immediate: true);
+
+  void _scheduleAudioFilters({bool immediate = false}) {
+    _eqApplyDebounceTimer?.cancel();
+    _eqApplyDebounceTimer = null;
+    if (immediate) {
+      _applyAudioFiltersNow();
+      return;
     }
-    final gains = eqGainsDb.value;
-    for (var i = 0; i < gains.length; i++) {
-      if (gains[i].abs() > 0.05) {
-        final f = EqPreset.frequenciesHz[i];
-        filters.add('equalizer=f=$f:t=q:w=1.41:g=${gains[i].toStringAsFixed(1)}');
+    _eqApplyDebounceTimer = Timer(_eqApplyDebounceDelay, () {
+      _eqApplyDebounceTimer = null;
+      _applyAudioFiltersNow();
+    });
+  }
+
+  void _applyAudioFiltersNow() {
+    unawaited(_applyEffectiveVolume());
+    final afValue = buildEqualizerAfString(
+      gainsDb: eqGainsDb.value,
+      sampleRate: _activeStreamSampleRate,
+    );
+    _lastAppliedAf = afValue;
+    debugLastAfValue = afValue;
+    debugAfApplyCount++;
+    try {
+      final platform = _player?.platform;
+      if (platform is NativePlayer) {
+        unawaited(
+          platform.setProperty('af', afValue).catchError((Object e) {
+            debugPrint('SonaAudioEngine setProperty(af) error: $e');
+            _clearAfSafely();
+          }),
+        );
+      } else if (_mpvIpc != null) {
+        unawaited(
+          _mpvIpc!.setProperty('af', afValue).catchError((Object e) {
+            debugPrint('SonaAudioEngine mpvIpc setProperty(af) error: $e');
+            _clearAfSafely();
+          }),
+        );
       }
-    }
-    final afValue = filters.isEmpty ? '' : 'lavfi=[${filters.join(',')}]';
-    final platform = _player?.platform;
-    if (platform is NativePlayer) {
-      unawaited(platform.setProperty('af', afValue));
-    } else if (_mpvIpc != null) {
-      unawaited(_mpvIpc!.setProperty('af', afValue));
+    } catch (e) {
+      debugPrint('SonaAudioEngine apply af exception: $e');
+      _clearAfSafely();
     }
   }
 
@@ -2302,6 +2479,7 @@ class SonaAudioEngine {
     _crossfadeTimer?.cancel();
     _persistDebounceTimer?.cancel();
     _preResolveTimer?.cancel();
+    _eqApplyDebounceTimer?.cancel();
     _metadataListeners.clear();
     for (final s in _subs) {
       await s.cancel();
