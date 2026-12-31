@@ -154,7 +154,11 @@ class _DesktopHomeScreenState extends ConsumerState<DesktopHomeScreen> {
                             onPlay: () => _historySel.handleDesktopTap(
                               continueTracks,
                               t,
-                              () => controller.playTrack(t, queue: continueTracks),
+                              () => controller.playTrack(
+                                t,
+                                queue: recentlyPlayed.isNotEmpty ? recentlyPlayed : tracks,
+                                queueIndex: i,
+                              ),
                             ),
                             onRemoveHistory: () => controller.removeFromHistory(t.id),
                             onContextMenu: (pos) => showTrackContextMenu(
@@ -210,7 +214,7 @@ class _DesktopHomeScreenState extends ConsumerState<DesktopHomeScreen> {
                     onTap: () => _recentSel.handleDesktopTap(
                       tracks,
                       track,
-                      () => controller.playTrack(track, queue: tracks),
+                      () => controller.playTrack(track, queue: tracks, queueIndex: index),
                     ),
                     onFavorite: () => controller.toggleFavorite(track),
                     onDownload: () => controller.downloadTrack(track),

@@ -6,10 +6,11 @@ import 'package:sona/core/audio/sona_audio_engine.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
-import 'package:sona/core/utils/ru_plurals.dart';
 import 'package:sona/shared/widgets/eq_panel.dart';
 import 'package:sona/shared/widgets/lyrics_view.dart';
+import 'package:sona/shared/widgets/queue_mode_controls.dart';
 import 'package:sona/shared/widgets/sona_artwork.dart';
+import 'package:sona/shared/widgets/sona_queue_panel.dart';
 import 'package:sona/shared/widgets/studio_badges.dart';
 import 'package:sona/shared/widgets/waveform_scrubber.dart';
 
@@ -155,6 +156,7 @@ class MobilePlayerScreen extends ConsumerWidget {
                       ValueListenableBuilder<bool>(
                         valueListenable: audio.shuffle,
                         builder: (_, sh, _) => IconButton(
+                          tooltip: sh ? 'Случайная очередь: вкл' : 'Случайная очередь: выкл',
                           onPressed: audio.toggleShuffle,
                           icon: Icon(Icons.shuffle, color: sh ? p.accent : p.textSecondary),
                         ),
@@ -188,6 +190,7 @@ class MobilePlayerScreen extends ConsumerWidget {
                       ValueListenableBuilder<SonaRepeatMode>(
                         valueListenable: audio.repeatMode,
                         builder: (_, rep, _) => IconButton(
+                          tooltip: repeatModeTooltip(rep),
                           onPressed: audio.cycleRepeatMode,
                           icon: Icon(
                             rep == SonaRepeatMode.one ? Icons.repeat_one : Icons.repeat,
@@ -262,7 +265,9 @@ class _MobileLyricsQueueScreenState extends ConsumerState<MobileLyricsQueueScree
 
   @override
   Widget build(BuildContext context) {
-    final state = ref.watch(sonaControllerProvider);
+    final (lyrics, isLoadingLyrics) = ref.watch(
+      sonaControllerProvider.select((s) => (s.lyrics, s.isLoadingLyrics)),
+    );
     final audio = ref.read(sonaServicesProvider).audio;
     final p = context.palette;
 
@@ -312,80 +317,12 @@ class _MobileLyricsQueueScreenState extends ConsumerState<MobileLyricsQueueScree
           Expanded(
             child: _segment == 0
                 ? SyncedLyricsView(
-                    lyrics: state.lyrics,
-                    isLoading: state.isLoadingLyrics,
+                    lyrics: lyrics,
+                    isLoading: isLoadingLyrics,
                     progressListenable: audio.progress,
                     onSeek: audio.seek,
                   )
-                : Column(
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                        child: Row(
-                          children: [
-                            TextButton.icon(
-                              onPressed: audio.clearQueue,
-                              icon: const Icon(Icons.clear_all, size: 16),
-                              label: const Text('Очистить', style: TextStyle(fontSize: 12)),
-                            ),
-                            const Spacer(),
-                            TextButton.icon(
-                              onPressed: () {
-                                ref
-                                    .read(sonaControllerProvider.notifier)
-                                    .saveQueueAsPlaylist(formatQueuePlaylistName(DateTime.now()));
-                              },
-                              icon: const Icon(Icons.playlist_add_check, size: 16),
-                              label: const Text('Сохранить', style: TextStyle(fontSize: 12)),
-                            ),
-                          ],
-                        ),
-                      ),
-                      Divider(color: p.border, height: 1),
-                      Expanded(
-                        child: ValueListenableBuilder<SonaTrack?>(
-                          valueListenable: audio.currentTrack,
-                          builder: (_, curTrack, _) => ValueListenableBuilder<List<SonaTrack>>(
-                            valueListenable: audio.queue,
-                            builder: (_, q, _) {
-                              if (q.isEmpty) {
-                                return Center(
-                                  child: Text('Очередь пуста',
-                                      style: TextStyle(fontSize: 12, color: p.textSecondary)),
-                                );
-                              }
-                              return ReorderableListView.builder(
-                                itemCount: q.length,
-                                onReorder: audio.reorderQueue,
-                                itemBuilder: (ctx, i) {
-                                  final t = q[i];
-                                  final isCur = curTrack?.id == t.id;
-                                  return ListTile(
-                                    key: ValueKey('mq_${t.id}_$i'),
-                                    onTap: () => audio.playTrack(t, queueIndex: i),
-                                    leading: SonaArtwork(url: t.effectiveArtworkUrl, size: 36, borderRadius: 4),
-                                    title: Text(
-                                      t.title,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontWeight: isCur ? FontWeight.w600 : FontWeight.w400,
-                                        color: isCur ? p.accent : p.textPrimary,
-                                      ),
-                                    ),
-                                    subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
-                                    trailing: isCur
-                                        ? Icon(Icons.equalizer, size: 16, color: p.accent)
-                                        : null,
-                                  );
-                                },
-                              );
-                            },
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
+                : const SonaQueuePanel(isMobile: true),
           ),
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),

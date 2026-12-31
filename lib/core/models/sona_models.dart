@@ -5,6 +5,116 @@ enum TrackSourceType { online, local }
 
 enum SonaRepeatMode { off, all, one }
 
+/// Unified high-level playback queue mode shown in player bars and queue header.
+enum SonaQueueMode {
+  normalLoop,
+  shuffleLoop,
+  repeatOne,
+  repeatOff;
+
+  String get label => switch (this) {
+        SonaQueueMode.normalLoop => 'По порядку (повтор)',
+        SonaQueueMode.shuffleLoop => 'Случайная',
+        SonaQueueMode.repeatOne => 'Повтор трека',
+        SonaQueueMode.repeatOff => 'Без повтора',
+      };
+
+  String get shortLabel => switch (this) {
+        SonaQueueMode.normalLoop => 'По порядку',
+        SonaQueueMode.shuffleLoop => 'Случайная',
+        SonaQueueMode.repeatOne => 'Повтор трека',
+        SonaQueueMode.repeatOff => 'Без повтора',
+      };
+
+  String get tooltip => switch (this) {
+        SonaQueueMode.normalLoop => 'Обычная очередь с автоповтором круга',
+        SonaQueueMode.shuffleLoop => 'Случайная очередь с автоперемешиванием',
+        SonaQueueMode.repeatOne => 'Повтор текущего трека',
+        SonaQueueMode.repeatOff => 'Остановить в конце очереди',
+      };
+
+  static SonaQueueMode fromFlags(SonaRepeatMode repeat, bool shuffle) {
+    if (repeat == SonaRepeatMode.one) return SonaQueueMode.repeatOne;
+    if (repeat == SonaRepeatMode.off) return SonaQueueMode.repeatOff;
+    return shuffle ? SonaQueueMode.shuffleLoop : SonaQueueMode.normalLoop;
+  }
+}
+
+/// Unique wrapper around a [SonaTrack] inside the playback queue so duplicate
+/// tracks have stable, collision-free keys and independent positions.
+class QueueItem {
+  const QueueItem({
+    required this.queueItemId,
+    required this.track,
+    this.isManualPriority = false,
+  });
+
+  final String queueItemId;
+  final SonaTrack track;
+  final bool isManualPriority;
+
+  QueueItem copyWith({
+    String? queueItemId,
+    SonaTrack? track,
+    bool? isManualPriority,
+  }) {
+    return QueueItem(
+      queueItemId: queueItemId ?? this.queueItemId,
+      track: track ?? this.track,
+      isManualPriority: isManualPriority ?? this.isManualPriority,
+    );
+  }
+}
+
+/// Immutable queue snapshot decoupled from playback position ticks so queue UI
+/// never rebuilds while the track progress advances.
+class QueueState {
+  const QueueState({
+    this.items = const [],
+    this.currentIndex = -1,
+    this.currentItemId,
+    this.mode = SonaQueueMode.normalLoop,
+    this.shuffle = false,
+    this.repeatMode = SonaRepeatMode.all,
+    this.totalDurationMs = 0,
+  });
+
+  final List<QueueItem> items;
+  final int currentIndex;
+  final String? currentItemId;
+  final SonaQueueMode mode;
+  final bool shuffle;
+  final SonaRepeatMode repeatMode;
+  final int totalDurationMs;
+
+  int get length => items.length;
+  bool get isEmpty => items.isEmpty;
+
+  QueueItem? get currentItem =>
+      (currentIndex >= 0 && currentIndex < items.length) ? items[currentIndex] : null;
+}
+
+/// Snapshot captured before destructive queue edits to allow instant Undo.
+class QueueRemovalSnapshot {
+  const QueueRemovalSnapshot({
+    required this.items,
+    required this.originalItems,
+    required this.currentIndex,
+    required this.currentItemId,
+    required this.currentTrack,
+    required this.wasPlaying,
+    required this.position,
+  });
+
+  final List<QueueItem> items;
+  final List<QueueItem> originalItems;
+  final int currentIndex;
+  final String? currentItemId;
+  final SonaTrack? currentTrack;
+  final bool wasPlaying;
+  final Duration position;
+}
+
 enum StreamingQuality { flac, kbps320, kbps192 }
 
 enum SourceFilter { all, online, offline, local }
@@ -101,12 +211,36 @@ class SonaTrack {
     return null;
   }
 
+  static const int _maxLocalExistsCache = 2000;
+  static final Map<String, bool> _localFileExistsCache = {};
+
+  /// Clears cached `File.existsSync()` lookups (call after deleting/moving covers).
+  static void invalidateLocalFileCache([String? path]) {
+    if (path == null) {
+      _localFileExistsCache.clear();
+    } else {
+      _localFileExistsCache.remove(path);
+    }
+  }
+
+  static bool _localFileExistsCached(String path) {
+    final cached = _localFileExistsCache[path];
+    if (cached != null) return cached;
+    final exists = File(path).existsSync();
+    if (_localFileExistsCache.length >= _maxLocalExistsCache) {
+      final firstKey = _localFileExistsCache.keys.first;
+      _localFileExistsCache.remove(firstKey);
+    }
+    _localFileExistsCache[path] = exists;
+    return exists;
+  }
+
   String? get effectiveArtworkUrl {
     final art = artworkUrl;
     if (isRemoteArtworkUrl(art)) return art;
     if (art != null && art.isNotEmpty && isLocalDiskPath(art)) {
       final path = art.startsWith('file://') ? art.replaceFirst('file://', '') : art;
-      if (File(path).existsSync()) return art;
+      if (_localFileExistsCached(path)) return art;
     }
     if (isRemoteArtworkUrl(cloudArtworkUrl)) return cloudArtworkUrl;
     return null;

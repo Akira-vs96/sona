@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:isolate';
 
 import 'package:dio/dio.dart';
+import 'package:sona/core/rust/sona_rust_bridge.dart';
 
 class LrcLine {
   const LrcLine({
@@ -87,6 +88,18 @@ class LrclibLyricsService {
 
   final Dio _dio;
 
+  Future<List<LrcLine>> _parseLrcFast(String rawLrc) async {
+    if (SonaRustBridge.isNativeAvailable && rawLrc.length >= 256) {
+      final native = await SonaRustBridge.parseLrc(rawLrc);
+      if (native != null) {
+        return native
+            .map((l) => LrcLine(timestamp: Duration(milliseconds: l.timestampMs), text: l.text))
+            .toList(growable: false);
+      }
+    }
+    return Isolate.run(() => parseLrcString(rawLrc));
+  }
+
   Future<LyricsResult> fetchLyrics({
     required String title,
     required String artist,
@@ -110,7 +123,7 @@ class LrclibLyricsService {
         final rawLrc = data['syncedLyrics'] as String?;
         final plain = data['plainLyrics'] as String?;
         if (rawLrc != null && rawLrc.trim().isNotEmpty) {
-          final parsed = await Isolate.run(() => parseLrcString(rawLrc));
+          final parsed = await _parseLrcFast(rawLrc);
           return LyricsResult(syncedLines: parsed, rawLrc: rawLrc, plainLyrics: plain);
         }
         if (plain != null && plain.trim().isNotEmpty) {
@@ -132,7 +145,7 @@ class LrclibLyricsService {
         final rawLrc = item['syncedLyrics'] as String?;
         final plain = item['plainLyrics'] as String?;
         if (rawLrc != null && rawLrc.trim().isNotEmpty) {
-          final parsed = await Isolate.run(() => parseLrcString(rawLrc));
+          final parsed = await _parseLrcFast(rawLrc);
           return LyricsResult(syncedLines: parsed, rawLrc: rawLrc, plainLyrics: plain);
         }
         if (plain != null && plain.trim().isNotEmpty) {

@@ -124,9 +124,7 @@ class DesktopAlbumScreen extends ConsumerWidget {
                             onPressed: tracks.isEmpty
                                 ? null
                                 : () {
-                                    for (final t in tracks) {
-                                      audio.addToQueue(t);
-                                    }
+                                    audio.addToEnd(tracks);
                                     controller.showToast('Альбом добавлен в очередь (${tracks.length})');
                                   },
                             icon: const Icon(Icons.queue_music, size: 16),
@@ -164,7 +162,7 @@ class DesktopAlbumScreen extends ConsumerWidget {
                   return GestureDetector(
                     onSecondaryTapDown: (d) => showTrackContextMenu(ctx, ref, d.globalPosition, t),
                     child: InkWell(
-                      onTap: () => controller.playTrack(t, queue: tracks),
+                      onTap: () => controller.playTrack(t, queue: tracks, queueIndex: i),
                       child: Container(
                         padding: const EdgeInsets.symmetric(horizontal: 10),
                         decoration: BoxDecoration(

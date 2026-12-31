@@ -299,7 +299,7 @@ class _DesktopFavoritesScreenState extends ConsumerState<DesktopFavoritesScreen>
                           onTap: () => _selection.handleDesktopTap(
                             displayed,
                             t,
-                            () => controller.playTrack(t, queue: displayed),
+                            () => controller.playTrack(t, queue: displayed, queueIndex: i),
                           ),
                           child: Container(
                             padding: const EdgeInsets.symmetric(horizontal: 10),

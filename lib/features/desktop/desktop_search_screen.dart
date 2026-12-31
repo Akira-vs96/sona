@@ -190,7 +190,7 @@ class _DesktopSearchScreenState extends ConsumerState<DesktopSearchScreen> {
                         children: [
                           FilledButton.icon(
                             style: FilledButton.styleFrom(backgroundColor: p.accent),
-                            onPressed: () => controller.playTrack(topTrack, queue: tracks),
+                            onPressed: () => controller.playTrack(topTrack, queue: tracks, queueIndex: 0),
                             icon: const Icon(Icons.play_arrow, size: 16),
                             label: const Text('Играть'),
                           ),
@@ -213,47 +213,51 @@ class _DesktopSearchScreenState extends ConsumerState<DesktopSearchScreen> {
                 child: StudioCard(
                   padding: const EdgeInsets.all(8),
                   child: Column(
-                    children: tracks.take(6).map((t) {
-                      return GestureDetector(
-                        onSecondaryTapDown: (d) =>
-                            showTrackContextMenu(context, ref, d.globalPosition, t),
-                        child: ListTile(
-                          dense: true,
-                          onTap: () => controller.playTrack(t, queue: tracks),
-                          leading: SonaArtwork(url: t.artworkUrl, size: 36, borderRadius: 4),
-                          title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-                          subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
-                          trailing: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              FormatBadge(label: t.sourceTag),
-                              const SizedBox(width: 4),
-                              FormatBadge(label: t.formatBadge),
-                              const SizedBox(width: 4),
-                              IconButton(
-                                icon: Icon(
-                                  t.isOfflineAvailable ? Icons.check_circle : Icons.download_outlined,
-                                  size: 16,
-                                  color: t.isOfflineAvailable ? p.statusGreen : p.textSecondary,
-                                ),
-                                onPressed: () => controller.downloadTrack(t),
-                                visualDensity: VisualDensity.compact,
+                    children: [
+                      for (var i = 0; i < tracks.length && i < 6; i++)
+                        Builder(builder: (_) {
+                          final t = tracks[i];
+                          return GestureDetector(
+                            onSecondaryTapDown: (d) =>
+                                showTrackContextMenu(context, ref, d.globalPosition, t),
+                            child: ListTile(
+                              dense: true,
+                              onTap: () => controller.playTrack(t, queue: tracks, queueIndex: i),
+                              leading: SonaArtwork(url: t.artworkUrl, size: 36, borderRadius: 4),
+                              title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                              subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
+                              trailing: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  FormatBadge(label: t.sourceTag),
+                                  const SizedBox(width: 4),
+                                  FormatBadge(label: t.formatBadge),
+                                  const SizedBox(width: 4),
+                                  IconButton(
+                                    icon: Icon(
+                                      t.isOfflineAvailable ? Icons.check_circle : Icons.download_outlined,
+                                      size: 16,
+                                      color: t.isOfflineAvailable ? p.statusGreen : p.textSecondary,
+                                    ),
+                                    onPressed: () => controller.downloadTrack(t),
+                                    visualDensity: VisualDensity.compact,
+                                  ),
+                                  IconButton(
+                                    icon: Icon(
+                                      t.isFavorite ? Icons.favorite : Icons.favorite_border,
+                                      size: 16,
+                                      color: t.isFavorite ? p.accent : p.textSecondary,
+                                    ),
+                                    onPressed: () => controller.toggleFavorite(t),
+                                    visualDensity: VisualDensity.compact,
+                                  ),
+                                  TrackMoreButton(track: t),
+                                ],
                               ),
-                              IconButton(
-                                icon: Icon(
-                                  t.isFavorite ? Icons.favorite : Icons.favorite_border,
-                                  size: 16,
-                                  color: t.isFavorite ? p.accent : p.textSecondary,
-                                ),
-                                onPressed: () => controller.toggleFavorite(t),
-                                visualDensity: VisualDensity.compact,
-                              ),
-                              TrackMoreButton(track: t),
-                            ],
-                          ),
-                        ),
-                      );
-                    }).toList(),
+                            ),
+                          );
+                        }),
+                    ],
                   ),
                 ),
               ),
@@ -310,7 +314,7 @@ class _DesktopSearchScreenState extends ConsumerState<DesktopSearchScreen> {
           onSecondaryTapDown: (d) => showTrackContextMenu(ctx, ref, d.globalPosition, t),
           child: ListTile(
             dense: true,
-            onTap: () => controller.playTrack(t, queue: tracks),
+            onTap: () => controller.playTrack(t, queue: tracks, queueIndex: i),
             leading: SonaArtwork(url: t.artworkUrl, size: 36, borderRadius: 4),
             title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
             subtitle: Text('${t.artist} • ${t.album}', maxLines: 1, overflow: TextOverflow.ellipsis),

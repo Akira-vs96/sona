@@ -267,7 +267,7 @@ class _DesktopPlaylistScreenState extends ConsumerState<DesktopPlaylistScreen> {
                           onTap: () => _selection.handleDesktopTap(
                             tracks,
                             t,
-                            () => controller.playTrack(t, queue: tracks),
+                            () => controller.playTrack(t, queue: tracks, queueIndex: i),
                           ),
                           child: Container(
                             padding: const EdgeInsets.symmetric(horizontal: 10),

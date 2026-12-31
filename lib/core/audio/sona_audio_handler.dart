@@ -20,6 +20,7 @@ class SonaAudioHandler extends BaseAudioHandler with SeekHandler {
     engine.isPlaying.addListener(_broadcastPlaybackState);
     engine.isBuffering.addListener(_broadcastPlaybackState);
     engine.seekRevision.addListener(_broadcastPlaybackState);
+    engine.queueState.addListener(_broadcastPlaybackState);
     _onTrackChanged();
     unawaited(_configureAudioSession());
   }
@@ -134,6 +135,14 @@ class SonaAudioHandler extends BaseAudioHandler with SeekHandler {
     final processingState = engine.isBuffering.value
         ? AudioProcessingState.buffering
         : (hasTrack ? AudioProcessingState.ready : AudioProcessingState.idle);
+    final qState = engine.queueState.value;
+    final repMode = switch (qState.repeatMode) {
+      SonaRepeatMode.off => AudioServiceRepeatMode.none,
+      SonaRepeatMode.all => AudioServiceRepeatMode.all,
+      SonaRepeatMode.one => AudioServiceRepeatMode.one,
+    };
+    final shufMode =
+        qState.shuffle ? AudioServiceShuffleMode.all : AudioServiceShuffleMode.none;
     playbackState.add(PlaybackState(
       controls: [
         MediaControl.skipToPrevious,
@@ -144,14 +153,38 @@ class SonaAudioHandler extends BaseAudioHandler with SeekHandler {
         MediaAction.seek,
         MediaAction.seekForward,
         MediaAction.seekBackward,
+        MediaAction.setRepeatMode,
+        MediaAction.setShuffleMode,
+        MediaAction.skipToQueueItem,
       },
       androidCompactActionIndices: const [0, 1, 2],
       processingState: processingState,
       playing: playing,
       updatePosition: engine.currentPosition,
       speed: playing ? 1.0 : 0.0,
+      repeatMode: repMode,
+      shuffleMode: shufMode,
+      queueIndex: qState.currentIndex >= 0 ? qState.currentIndex : null,
     ));
   }
+
+  @override
+  Future<void> setRepeatMode(AudioServiceRepeatMode repeatMode) async {
+    final mapped = switch (repeatMode) {
+      AudioServiceRepeatMode.none => SonaRepeatMode.off,
+      AudioServiceRepeatMode.one => SonaRepeatMode.one,
+      AudioServiceRepeatMode.all || AudioServiceRepeatMode.group => SonaRepeatMode.all,
+    };
+    engine.setRepeatMode(mapped);
+  }
+
+  @override
+  Future<void> setShuffleMode(AudioServiceShuffleMode shuffleMode) async {
+    engine.setShuffle(shuffleMode != AudioServiceShuffleMode.none);
+  }
+
+  @override
+  Future<void> skipToQueueItem(int index) => engine.jumpToIndex(index);
 
   @override
   Future<void> play() {

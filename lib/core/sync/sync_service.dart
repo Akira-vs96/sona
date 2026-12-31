@@ -135,6 +135,7 @@ class SyncService {
     if (key == _kDeviceIdKey) return false;
     if (key == 'audio_device') return false;
     if (key.startsWith('audio_queue_')) return false;
+    if (key.startsWith('audio_original_queue_')) return false;
     if (key == 'audio_position_ms') return false;
     if (key == 'audio_volume') return false;
     if (key == 'remote_playback_state') return false;
@@ -142,10 +143,14 @@ class SyncService {
   }
 
   /// Keys whose changes are discrete enough to trigger a debounced background sync.
-  /// Slider drags (EQ gains, preamp, volume) and progress ticks never trigger network requests.
+  /// Slider drags (EQ gains, preamp, volume), progress ticks, and queue mode toggles
+  /// never trigger Cloudflare D1/R2 network requests.
   static bool shouldTriggerAutoSyncForKey(String key) {
     if (!isSyncableSettingKey(key)) return false;
     if (key == 'audio_eq_gains' || key == 'audio_eq_preamp') return false;
+    if (key == 'audio_repeat_mode' || key == 'audio_shuffle' || key == 'audio_queue_mode') {
+      return false;
+    }
     return true;
   }
 

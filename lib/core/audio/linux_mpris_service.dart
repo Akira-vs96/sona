@@ -106,6 +106,8 @@ class _SonaMprisObject extends DBusObject {
         'Volume': DBusDouble(engine.volume.value),
         'Shuffle': DBusBoolean(engine.shuffle.value),
         'LoopStatus': DBusString(_loopStatus()),
+        'CanGoNext': DBusBoolean(engine.canGoNext),
+        'CanGoPrevious': DBusBoolean(engine.canGoPrevious),
       },
     ));
   }
@@ -252,7 +254,9 @@ class _SonaMprisObject extends DBusObject {
         case 'Position':
           return DBusGetPropertyResponse(DBusInt64(engine.progress.value.position.inMicroseconds));
         case 'CanGoNext':
+          return DBusGetPropertyResponse(DBusBoolean(engine.canGoNext));
         case 'CanGoPrevious':
+          return DBusGetPropertyResponse(DBusBoolean(engine.canGoPrevious));
         case 'CanPlay':
         case 'CanPause':
         case 'CanSeek':
@@ -289,6 +293,15 @@ class _SonaMprisObject extends DBusObject {
       }
       if (name == 'Shuffle' && value is DBusBoolean) {
         engine.setShuffle(value.value);
+        return DBusMethodSuccessResponse();
+      }
+      if (name == 'LoopStatus' && value is DBusString) {
+        final mode = switch (value.value) {
+          'None' => SonaRepeatMode.off,
+          'Track' => SonaRepeatMode.one,
+          _ => SonaRepeatMode.all,
+        };
+        engine.setRepeatMode(mode);
         return DBusMethodSuccessResponse();
       }
     }
