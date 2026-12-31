@@ -7,8 +7,9 @@ import 'package:sona/core/utils/ru_plurals.dart';
 import 'package:sona/features/mobile/mobile_screens.dart';
 
 enum _TrackMenuAction {
-  addToPlaylist,
+  playNext,
   addToQueue,
+  addToPlaylist,
   downloadOrRemoveCache,
   uploadToCloud,
   deleteFromCloud,
@@ -227,12 +228,12 @@ List<PopupMenuEntry<_TrackMenuAction>> _buildTrackMenuItems(
   final canCacheLocally = !track.hasLocalFile && (track.sourceType == TrackSourceType.online || track.cloudSynced);
   return [
     const PopupMenuItem(
-      value: _TrackMenuAction.addToPlaylist,
+      value: _TrackMenuAction.playNext,
       child: Row(
         children: [
-          Icon(Icons.playlist_add, size: 17),
+          Icon(Icons.playlist_play_rounded, size: 18),
           SizedBox(width: 10),
-          Text('Добавить в плейлист…'),
+          Text('Играть следующим'),
         ],
       ),
     ),
@@ -242,7 +243,17 @@ List<PopupMenuEntry<_TrackMenuAction>> _buildTrackMenuItems(
         children: [
           Icon(Icons.queue_music, size: 17),
           SizedBox(width: 10),
-          Text('В очередь'),
+          Text('В конец очереди'),
+        ],
+      ),
+    ),
+    const PopupMenuItem(
+      value: _TrackMenuAction.addToPlaylist,
+      child: Row(
+        children: [
+          Icon(Icons.playlist_add, size: 17),
+          SizedBox(width: 10),
+          Text('Добавить в плейлист…'),
         ],
       ),
     ),
@@ -345,12 +356,16 @@ Future<void> _handleTrackMenuAction(
   final audio = ref.read(sonaServicesProvider).audio;
 
   switch (action) {
-    case _TrackMenuAction.addToPlaylist:
-      await showAddToPlaylistDialog(context, ref, [track]);
+    case _TrackMenuAction.playNext:
+      audio.addNext([track]);
+      controller.showToast('Сыграет следующим: ${track.title}');
       break;
     case _TrackMenuAction.addToQueue:
-      audio.addToQueue(track);
+      audio.addToEnd([track]);
       controller.showToast('Добавлено в очередь: ${track.title}');
+      break;
+    case _TrackMenuAction.addToPlaylist:
+      await showAddToPlaylistDialog(context, ref, [track]);
       break;
     case _TrackMenuAction.downloadOrRemoveCache:
       if (track.isOfflineAvailable) {

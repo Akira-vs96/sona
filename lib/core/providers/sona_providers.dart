@@ -331,6 +331,12 @@ class SonaServices {
       enableNativePlayer: enableNativePlayer,
     );
     audio.onPersistSettings = db.setSettingsBatch;
+    audio.onPersistQueueTracks = (tracks) async {
+      // Batch-upsert online/search tracks placed in the queue so they survive restarts.
+      // Cap batch size to avoid heavy SQLite writes on huge queues.
+      final toSave = tracks.length > 500 ? tracks.take(500).toList(growable: false) : tracks;
+      await db.upsertTracksBatch(toSave);
+    };
     final downloads = DownloadManager(db: db, musicSource: source);
     final sync = SyncService(db: db);
     final cloud = CloudMusicService(db: db, sync: sync);
@@ -837,8 +843,12 @@ class SonaController extends StateNotifier<SonaAppState> {
     }
   }
 
-  Future<void> playTrack(SonaTrack track, {List<SonaTrack>? queue}) async {
-    await services.audio.playTrack(track, replaceQueue: queue);
+  Future<void> playTrack(
+    SonaTrack track, {
+    List<SonaTrack>? queue,
+    int? queueIndex,
+  }) async {
+    await services.audio.playTrack(track, replaceQueue: queue, queueIndex: queueIndex);
   }
 
   Future<void> toggleFavorite(SonaTrack track) async {
@@ -1550,7 +1560,13 @@ class SonaController extends StateNotifier<SonaAppState> {
   }
 
   Future<void> saveQueueAsPlaylist(String name) async {
-    await createPlaylist(name, tracks: services.audio.queue.value);
+    final items = services.audio.queueItems.value;
+    if (items.isEmpty) {
+      showToast('Очередь пуста — нечего сохранять', isError: true);
+      return;
+    }
+    final tracks = items.map((e) => e.track).toList(growable: false);
+    await createPlaylist(name, tracks: tracks);
   }
 
   /// Saves imported tracks into a new or existing playlist, optionally queues

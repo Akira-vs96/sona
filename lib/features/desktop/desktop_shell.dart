@@ -19,6 +19,7 @@ import 'package:sona/shared/widgets/desktop_title_bar.dart';
 import 'package:sona/shared/widgets/eq_panel.dart';
 import 'package:sona/shared/widgets/lifecycle_ticker_gate.dart';
 import 'package:sona/shared/widgets/playlist_import_dialog.dart';
+import 'package:sona/shared/widgets/queue_mode_controls.dart';
 import 'package:sona/shared/widgets/sona_artwork.dart';
 import 'package:sona/shared/widgets/sona_logo.dart';
 import 'package:sona/shared/widgets/sona_toast.dart';
@@ -152,24 +153,56 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
       services.audio.toggleMute();
       return KeyEventResult.handled;
     }
+    if (key == LogicalKeyboardKey.keyS && !isCtrl && !isAlt) {
+      services.audio.toggleShuffle();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.keyR && !isCtrl && !isAlt) {
+      services.audio.cycleRepeatMode();
+      return KeyEventResult.handled;
+    }
     return KeyEventResult.ignored;
   }
 
   @override
   Widget build(BuildContext context) {
-    final state = ref.watch(sonaControllerProvider);
+    final (
+      desktopRoute,
+      searchQuery,
+      favoriteCount,
+      playlists,
+      selectedPlaylistId,
+      displayName,
+      isAuthenticated,
+      offlineMode,
+      canGoBack,
+      canGoForward,
+    ) = ref.watch(
+      sonaControllerProvider.select((s) => (
+            s.desktopRoute,
+            s.searchQuery,
+            s.favoriteTracks.length,
+            s.playlists,
+            s.selectedPlaylistId,
+            s.sync.displayName,
+            s.sync.isAuthenticated,
+            s.offlineMode,
+            s.canGoBack,
+            s.canGoForward,
+          )),
+    );
     final controller = ref.read(sonaControllerProvider.notifier);
     final services = ref.read(sonaServicesProvider);
     final p = context.palette;
 
-    if (state.searchQuery != _lastSyncedQuery) {
-      _lastSyncedQuery = state.searchQuery;
-      if (!_searchFocus.hasFocus && _searchCtrl.text != state.searchQuery) {
-        _searchCtrl.text = state.searchQuery;
+    if (searchQuery != _lastSyncedQuery) {
+      _lastSyncedQuery = searchQuery;
+      if (!_searchFocus.hasFocus && _searchCtrl.text != searchQuery) {
+        _searchCtrl.text = searchQuery;
       }
     }
 
-    final body = switch (state.desktopRoute) {
+    final body = switch (desktopRoute) {
       DesktopRoute.home => const DesktopHomeScreen(),
       DesktopRoute.search => DesktopSearchScreen(searchController: _searchCtrl),
       DesktopRoute.library => const DesktopLibraryScreen(initialTab: 0),
@@ -194,7 +227,7 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
                 Expanded(
                   child: Stack(
                     children: [
-                      state.desktopRoute == DesktopRoute.nowPlaying
+                      desktopRoute == DesktopRoute.nowPlaying
                           ? body
                           : Column(
                     children: [
@@ -242,28 +275,28 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
                                   _NavItem(
                                     icon: Icons.home_outlined,
                                     label: 'Главная',
-                                    active: state.desktopRoute == DesktopRoute.home,
+                                    active: desktopRoute == DesktopRoute.home,
                                     onTap: () => controller.navigateDesktop(DesktopRoute.home),
                                   ),
                                   _NavItem(
                                     icon: Icons.search,
                                     label: 'Поиск',
-                                    active: state.desktopRoute == DesktopRoute.search,
+                                    active: desktopRoute == DesktopRoute.search,
                                     onTap: () => controller.navigateDesktop(DesktopRoute.search),
                                   ),
                                   _NavItem(
                                     icon: Icons.library_music_outlined,
                                     label: 'Медиатека',
-                                    active: state.desktopRoute == DesktopRoute.library,
+                                    active: desktopRoute == DesktopRoute.library,
                                     onTap: () => controller.navigateDesktop(DesktopRoute.library),
                                   ),
                                   _NavItem(
-                                    icon: state.desktopRoute == DesktopRoute.favorites
+                                    icon: desktopRoute == DesktopRoute.favorites
                                         ? Icons.favorite
                                         : Icons.favorite_border,
                                     label: 'Избранное',
-                                    active: state.desktopRoute == DesktopRoute.favorites,
-                                    trailingCount: state.favoriteTracks.length,
+                                    active: desktopRoute == DesktopRoute.favorites,
+                                    trailingCount: favoriteCount,
                                     onTap: () => controller.navigateDesktop(DesktopRoute.favorites),
                                   ),
                                   Padding(
@@ -307,12 +340,12 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
                                   ),
                                   Expanded(
                                     child: ListView.builder(
-                                      itemCount: state.playlists.length,
+                                      itemCount: playlists.length,
                                       padding: const EdgeInsets.symmetric(vertical: 4),
                                       itemBuilder: (ctx, i) {
-                                        final pl = state.playlists[i];
-                                        final active = state.desktopRoute == DesktopRoute.playlist &&
-                                            state.selectedPlaylistId == pl.id;
+                                        final pl = playlists[i];
+                                        final active = desktopRoute == DesktopRoute.playlist &&
+                                            selectedPlaylistId == pl.id;
                                         return Padding(
                                           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 1),
                                           child: InkWell(
@@ -357,7 +390,7 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
                                   _NavItem(
                                     icon: Icons.settings_outlined,
                                     label: 'Настройки',
-                                    active: state.desktopRoute == DesktopRoute.settings,
+                                    active: desktopRoute == DesktopRoute.settings,
                                     onTap: () => controller.navigateDesktop(DesktopRoute.settings),
                                   ),
                                   InkWell(
@@ -370,8 +403,8 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
                                             radius: 13,
                                             backgroundColor: p.surfaceHover,
                                             child: Text(
-                                              (state.sync.displayName?.isNotEmpty == true
-                                                      ? state.sync.displayName![0]
+                                              (displayName?.isNotEmpty == true
+                                                      ? displayName![0]
                                                       : 'S')
                                                   .toUpperCase(),
                                               style: TextStyle(
@@ -387,7 +420,7 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
                                               crossAxisAlignment: CrossAxisAlignment.start,
                                               children: [
                                                 Text(
-                                                  state.sync.displayName ?? 'Локальный профиль',
+                                                  displayName ?? 'Локальный профиль',
                                                   maxLines: 1,
                                                   overflow: TextOverflow.ellipsis,
                                                   style: TextStyle(
@@ -398,10 +431,10 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
                                                 ),
                                                 const SizedBox(height: 1),
                                                 StatusDotBadge(
-                                                  label: state.sync.isAuthenticated
+                                                  label: isAuthenticated
                                                       ? 'Синхронизировано'
                                                       : 'Оффлайн-профиль',
-                                                  isActive: state.sync.isAuthenticated && !state.offlineMode,
+                                                  isActive: isAuthenticated && !offlineMode,
                                                 ),
                                               ],
                                             ),
@@ -427,13 +460,13 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
                                     child: Row(
                                       children: [
                                         IconButton(
-                                          onPressed: state.canGoBack ? controller.goBackDesktop : null,
+                                          onPressed: canGoBack ? controller.goBackDesktop : null,
                                           icon: const Icon(Icons.chevron_left, size: 20),
                                           visualDensity: VisualDensity.compact,
                                           tooltip: 'Назад',
                                         ),
                                         IconButton(
-                                          onPressed: state.canGoForward ? controller.goForwardDesktop : null,
+                                          onPressed: canGoForward ? controller.goForwardDesktop : null,
                                           icon: const Icon(Icons.chevron_right, size: 20),
                                           visualDensity: VisualDensity.compact,
                                           tooltip: 'Вперёд',
@@ -511,7 +544,7 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
                                               Transform.scale(
                                                 scale: 0.78,
                                                 child: Switch(
-                                                  value: state.offlineMode,
+                                                  value: offlineMode,
                                                   onChanged: controller.setOfflineMode,
                                                   materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                                                 ),
@@ -529,7 +562,7 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
                                       switchInCurve: Curves.easeOut,
                                       switchOutCurve: Curves.easeIn,
                                       child: KeyedSubtree(
-                                        key: ValueKey(state.desktopRoute),
+                                        key: ValueKey(desktopRoute),
                                         child: body,
                                       ),
                                     ),
@@ -724,12 +757,14 @@ class _DesktopPlayerBar extends ConsumerWidget {
                     ValueListenableBuilder<bool>(
                       valueListenable: audio.shuffle,
                       builder: (_, sh, _) => IconButton(
+                        tooltip: sh ? 'Случайная очередь: вкл (S)' : 'Случайная очередь: выкл (S)',
                         onPressed: audio.toggleShuffle,
                         icon: Icon(Icons.shuffle, size: 16, color: sh ? p.accent : p.textSecondary),
                         visualDensity: VisualDensity.compact,
                       ),
                     ),
                     IconButton(
+                      tooltip: 'Предыдущий трек (Ctrl+←)',
                       onPressed: audio.previous,
                       icon: Icon(Icons.skip_previous, size: 20, color: p.textPrimary),
                       visualDensity: VisualDensity.compact,
@@ -769,6 +804,7 @@ class _DesktopPlayerBar extends ConsumerWidget {
                       ),
                     ),
                     IconButton(
+                      tooltip: 'Следующий трек (Ctrl+→)',
                       onPressed: audio.next,
                       icon: Icon(Icons.skip_next, size: 20, color: p.textPrimary),
                       visualDensity: VisualDensity.compact,
@@ -776,6 +812,7 @@ class _DesktopPlayerBar extends ConsumerWidget {
                     ValueListenableBuilder<SonaRepeatMode>(
                       valueListenable: audio.repeatMode,
                       builder: (_, rep, _) => IconButton(
+                        tooltip: '${repeatModeTooltip(rep)} (R)',
                         onPressed: audio.cycleRepeatMode,
                         icon: Icon(
                           rep == SonaRepeatMode.one ? Icons.repeat_one : Icons.repeat,

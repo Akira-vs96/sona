@@ -6,6 +6,7 @@ import 'dart:isolate';
 import 'package:dio/dio.dart';
 import 'package:path/path.dart' as p;
 import 'package:sona/core/models/sona_models.dart';
+import 'package:sona/core/rust/sona_rust_bridge.dart';
 import 'package:sona/core/sources/composite_music_source.dart';
 import 'package:sona/core/sources/innertube_music_source.dart';
 import 'package:sona/core/sources/soundcloud_music_source.dart';
@@ -311,7 +312,13 @@ class PlaylistImportService {
     final baseDir = p.dirname(filePath);
 
     if (ext == '.m3u' || ext == '.m3u8') {
-      final parsed = await Isolate.run(() => parseM3uContent(content, baseDir: baseDir));
+      ParsedImportList parsed;
+      final nativeM3u = content.length >= 2048 ? await SonaRustBridge.parseM3u(content) : null;
+      if (nativeM3u != null) {
+        parsed = _buildImportListFromNativeM3u(nativeM3u, baseDir: baseDir);
+      } else {
+        parsed = await Isolate.run(() => parseM3uContent(content, baseDir: baseDir));
+      }
       return matchSeeds(
         parsed.seeds,
         directTracks: parsed.directTracks,
@@ -323,7 +330,23 @@ class PlaylistImportService {
     }
 
     if (ext == '.csv') {
-      final parsed = await Isolate.run(() => parseCsvContent(content));
+      ParsedImportList parsed;
+      final nativeCsv = content.length >= 2048 ? await SonaRustBridge.parseCsv(content) : null;
+      if (nativeCsv != null) {
+        parsed = ParsedImportList(
+          seeds: nativeCsv
+              .map((s) => ImportTrackSeed(
+                    title: s.title,
+                    artist: s.artist,
+                    album: s.album,
+                    durationMs: s.durationMs,
+                    rawLine: s.rawLine,
+                  ))
+              .toList(growable: false),
+        );
+      } else {
+        parsed = await Isolate.run(() => parseCsvContent(content));
+      }
       return matchSeeds(
         parsed.seeds,
         suggestedTitle: parsed.title ?? fallbackTitle,
@@ -534,6 +557,61 @@ ParsedImportList parseSpotifyEmbedHtml(String html) {
   } catch (_) {}
 
   return ParsedImportList(title: title, artworkUrl: artworkUrl, seeds: seeds);
+}
+
+ParsedImportList _buildImportListFromNativeM3u(
+  NativeM3uResult native, {
+  String? baseDir,
+}) {
+  final directTracks = <SonaTrack>[];
+  final seeds = <ImportTrackSeed>[];
+  for (final e in native.entries) {
+    final line = e.path.trim();
+    if (line.isEmpty) continue;
+    final isRemote = line.startsWith('http://') || line.startsWith('https://');
+    if (!isRemote) {
+      final candidatePath = line.startsWith('file://')
+          ? Uri.parse(line).toFilePath()
+          : (p.isAbsolute(line) || baseDir == null ? line : p.normalize(p.join(baseDir, line)));
+      if (File(candidatePath).existsSync()) {
+        final fallbackName = p.basenameWithoutExtension(candidatePath);
+        final (fArtist, fTitle) = _splitSeedArtistTitle(fallbackName);
+        final tTitle = e.title.isNotEmpty ? e.title : fTitle;
+        final tArtist = e.artist.isNotEmpty ? e.artist : fArtist;
+        final ext = p.extension(candidatePath).replaceFirst('.', '').toUpperCase();
+        directTracks.add(SonaTrack(
+          id: localTrackIdForPath(candidatePath),
+          sourceType: TrackSourceType.local,
+          title: tTitle.isNotEmpty ? tTitle : fallbackName,
+          artist: tArtist.isNotEmpty ? tArtist : 'Unknown Artist',
+          album: native.title ?? 'Local Playlist',
+          durationMs: e.durationMs,
+          format: ext.isNotEmpty ? ext : 'AUDIO',
+          localPath: candidatePath,
+          isDownloaded: true,
+          addedAt: DateTime.now(),
+        ));
+        continue;
+      }
+    }
+    final fallbackLabel = isRemote ? e.title : p.basenameWithoutExtension(line);
+    final (fArtist, fTitle) = _splitSeedArtistTitle(fallbackLabel);
+    final title = e.title.isNotEmpty ? e.title : fTitle;
+    final artist = e.artist.isNotEmpty ? e.artist : fArtist;
+    if (title.isNotEmpty) {
+      seeds.add(ImportTrackSeed(
+        title: title,
+        artist: artist,
+        durationMs: e.durationMs,
+        rawLine: artist.isNotEmpty ? '$artist - $title' : title,
+      ));
+    }
+  }
+  return ParsedImportList(
+    title: native.title,
+    directTracks: directTracks,
+    seeds: seeds,
+  );
 }
 
 /// Pure top-level parser for `.m3u` / `.m3u8` playlists.

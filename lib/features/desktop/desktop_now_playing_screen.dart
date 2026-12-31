@@ -3,9 +3,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
-import 'package:sona/core/utils/ru_plurals.dart';
 import 'package:sona/shared/widgets/lyrics_view.dart';
+import 'package:sona/shared/widgets/queue_mode_controls.dart';
 import 'package:sona/shared/widgets/sona_artwork.dart';
+import 'package:sona/shared/widgets/sona_queue_panel.dart';
 import 'package:sona/shared/widgets/studio_badges.dart';
 import 'package:sona/shared/widgets/waveform_scrubber.dart';
 
@@ -214,11 +215,13 @@ class _DesktopNowPlayingScreenState extends ConsumerState<DesktopNowPlayingScree
                               ValueListenableBuilder<bool>(
                                 valueListenable: audio.shuffle,
                                 builder: (_, sh, _) => IconButton(
+                                  tooltip: sh ? 'Случайная очередь: вкл' : 'Случайная очередь: выкл',
                                   onPressed: audio.toggleShuffle,
                                   icon: Icon(Icons.shuffle, color: sh ? p.accent : p.textSecondary),
                                 ),
                               ),
                               IconButton(
+                                tooltip: 'Предыдущий трек',
                                 onPressed: audio.previous,
                                 icon: Icon(Icons.skip_previous, size: 28, color: p.textPrimary),
                               ),
@@ -242,12 +245,14 @@ class _DesktopNowPlayingScreenState extends ConsumerState<DesktopNowPlayingScree
                               ),
                               const SizedBox(width: 8),
                               IconButton(
+                                tooltip: 'Следующий трек',
                                 onPressed: audio.next,
                                 icon: Icon(Icons.skip_next, size: 28, color: p.textPrimary),
                               ),
                               ValueListenableBuilder<SonaRepeatMode>(
                                 valueListenable: audio.repeatMode,
                                 builder: (_, rep, _) => IconButton(
+                                  tooltip: repeatModeTooltip(rep),
                                   onPressed: audio.cycleRepeatMode,
                                   icon: Icon(
                                     rep == SonaRepeatMode.one ? Icons.repeat_one : Icons.repeat,
@@ -303,70 +308,9 @@ class _DesktopNowPlayingScreenState extends ConsumerState<DesktopNowPlayingScree
               // Right column: Collapsible drag-and-drop queue
               if (queueExpanded) ...[
                 VerticalDivider(color: p.border, width: 1),
-                SizedBox(
-                  width: 300,
-                  child: Column(
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 14, 12, 10),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Text('Очередь', style: Theme.of(context).textTheme.titleMedium),
-                            ),
-                            TextButton(
-                              onPressed: audio.clearQueue,
-                              child: const Text('Очистить', style: TextStyle(fontSize: 12)),
-                            ),
-                            IconButton(
-                              onPressed: () => controller.saveQueueAsPlaylist(formatQueuePlaylistName(DateTime.now())),
-                              icon: Icon(Icons.playlist_add_check, size: 18, color: p.textSecondary),
-                              tooltip: 'Сохранить как плейлист',
-                              visualDensity: VisualDensity.compact,
-                            ),
-                          ],
-                        ),
-                      ),
-                      Divider(color: p.border, height: 1),
-                      Expanded(
-                        child: ValueListenableBuilder<List<SonaTrack>>(
-                          valueListenable: audio.queue,
-                          builder: (_, q, _) {
-                            if (q.isEmpty) {
-                              return Center(
-                                child: Text('Очередь пуста', style: TextStyle(fontSize: 12, color: p.textSecondary)),
-                              );
-                            }
-                            return ReorderableListView.builder(
-                              itemCount: q.length,
-                              onReorder: audio.reorderQueue,
-                              itemBuilder: (ctx, i) {
-                                final t = q[i];
-                                final isCur = audio.currentTrack.value?.id == t.id;
-                                return ListTile(
-                                  key: ValueKey('${t.id}_$i'),
-                                  dense: true,
-                                  onTap: () => audio.playTrack(t, queueIndex: i),
-                                  leading: SonaArtwork(url: t.effectiveArtworkUrl, size: 34, borderRadius: 4),
-                                  title: Text(
-                                    t.title,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      fontWeight: isCur ? FontWeight.w600 : FontWeight.w400,
-                                      color: isCur ? p.accent : p.textPrimary,
-                                    ),
-                                  ),
-                                  subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: p.textSecondary)),
-                                );
-                              },
-                            );
-                          },
-                        ),
-                      ),
-                    ],
-                  ),
+                const SizedBox(
+                  width: 320,
+                  child: SonaQueuePanel(isMobile: false),
                 ),
               ],
             ],

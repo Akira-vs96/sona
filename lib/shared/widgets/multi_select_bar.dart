@@ -240,9 +240,17 @@ class MultiSelectActionBar extends ConsumerWidget {
               TextButton.icon(
                 style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
                 onPressed: () {
-                  for (final t in selected) {
-                    services.audio.addToQueue(t);
-                  }
+                  services.audio.addNext(selected);
+                  controller.showToast('Сыграет следующими: ${selected.length}');
+                  selection.clear();
+                },
+                icon: const Icon(Icons.playlist_play_rounded, size: 16),
+                label: const Text('Играть следующими', style: TextStyle(fontSize: 12)),
+              ),
+              TextButton.icon(
+                style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                onPressed: () {
+                  services.audio.addToEnd(selected);
                   controller.showToast('Добавлено в очередь: ${selected.length}');
                   selection.clear();
                 },

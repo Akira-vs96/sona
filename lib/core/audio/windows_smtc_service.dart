@@ -79,11 +79,11 @@ class WindowsSmtcService {
         ));
         final durMs = track.durationMs > 0
             ? track.durationMs
-            : engine.progress.value.duration.inMilliseconds;
+            : engine.currentDuration.value.inMilliseconds;
         smtc.updateTimeline(PlaybackTimeline(
           startTimeMs: 0,
           endTimeMs: durMs,
-          positionMs: engine.progress.value.position.inMilliseconds.clamp(0, durMs > 0 ? durMs : 0),
+          positionMs: engine.currentPosition.inMilliseconds.clamp(0, durMs > 0 ? durMs : 0),
           minSeekTimeMs: 0,
           maxSeekTimeMs: durMs,
         ));

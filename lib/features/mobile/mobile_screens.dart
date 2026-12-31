@@ -174,7 +174,11 @@ class _MobileHomeScreenState extends ConsumerState<MobileHomeScreen> {
                 return InkWell(
                   onTap: () => _historySel.isActive
                       ? _historySel.toggle(t.id)
-                      : controller.playTrack(t, queue: gridTracks),
+                      : controller.playTrack(
+                          t,
+                          queue: recentlyPlayed.isNotEmpty ? recentlyPlayed : tracks,
+                          queueIndex: i,
+                        ),
                   onLongPress: () => _historySel.enterSelection(t.id),
                   borderRadius: BorderRadius.circular(8),
                   child: Column(
@@ -482,9 +486,12 @@ class _MobileSearchScreenState extends ConsumerState<MobileSearchScreen> {
                               if (state.searchResults.tracks.isNotEmpty) ...[
                                 Text('Треки', style: Theme.of(context).textTheme.titleSmall),
                                 const SizedBox(height: 4),
-                                ...state.searchResults.tracks.map((t) => ListTile(
+                                for (var i = 0; i < state.searchResults.tracks.length; i++)
+                                  Builder(builder: (_) {
+                                    final t = state.searchResults.tracks[i];
+                                    return ListTile(
                                       contentPadding: EdgeInsets.zero,
-                                      onTap: () => controller.playTrack(t, queue: state.searchResults.tracks),
+                                      onTap: () => controller.playTrack(t, queue: state.searchResults.tracks, queueIndex: i),
                                       leading: SonaArtwork(url: t.effectiveArtworkUrl, size: 42, borderRadius: 6),
                                       title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
                                       subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
@@ -511,7 +518,8 @@ class _MobileSearchScreenState extends ConsumerState<MobileSearchScreen> {
                                           TrackMoreButton(track: t),
                                         ],
                                       ),
-                                    )),
+                                    );
+                                  }),
                               ],
                               if (state.searchResults.playlists.isNotEmpty) ...[
                                 const SizedBox(height: 14),
@@ -696,7 +704,7 @@ class _MobileLibraryScreenState extends ConsumerState<MobileLibraryScreen> {
                             selected: selected,
                             onTap: () => _selection.isActive
                                 ? _selection.toggle(t.id)
-                                : controller.playTrack(t, queue: state.tracks),
+                                : controller.playTrack(t, queue: state.tracks, queueIndex: i),
                             onLongPress: () => _selection.enterSelection(t.id),
                             leading: _selection.isActive
                                 ? Checkbox(
@@ -769,7 +777,7 @@ class _MobileLibraryScreenState extends ConsumerState<MobileLibraryScreen> {
                                     selected: selected,
                                     onTap: () => _selection.isActive
                                         ? _selection.toggle(t.id)
-                                        : controller.playTrack(t, queue: state.favoriteTracks),
+                                        : controller.playTrack(t, queue: state.favoriteTracks, queueIndex: i),
                                     onLongPress: () => _selection.enterSelection(t.id),
                                     leading: _selection.isActive
                                         ? Checkbox(
@@ -1476,9 +1484,7 @@ class MobileAlbumDetailScreen extends ConsumerWidget {
                                     OutlinedButton.icon(
                                       onPressed: () {
                                         final audio = ref.read(sonaServicesProvider).audio;
-                                        for (final t in tracks) {
-                                          audio.addToQueue(t);
-                                        }
+                                        audio.addToEnd(tracks);
                                         controller.showToast('Добавлено в очередь (${tracks.length})');
                                       },
                                       icon: const Icon(Icons.queue_music, size: 16),
