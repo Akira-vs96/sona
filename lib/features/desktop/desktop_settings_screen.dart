@@ -264,16 +264,19 @@ class _DesktopSettingsScreenState extends ConsumerState<DesktopSettingsScreen> {
                             valueListenable: audio.audioDevices,
                             builder: (_, devices, _) => ValueListenableBuilder<String>(
                               valueListenable: audio.selectedDevice,
-                              builder: (_, sel, _) => DropdownButtonFormField<String>(
-                                value: devices.contains(sel) ? sel : devices.first,
-                                decoration: const InputDecoration(labelText: 'Устройство вывода'),
-                                items: devices
-                                    .map((d) => DropdownMenuItem(value: d, child: Text(d, overflow: TextOverflow.ellipsis)))
-                                    .toList(),
-                                onChanged: (v) {
-                                  if (v != null) audio.setAudioDevice(v);
-                                },
-                              ),
+                              builder: (_, sel, _) {
+                                final opts = devices.isNotEmpty ? devices : const ['Auto (Default)'];
+                                return DropdownButtonFormField<String>(
+                                  initialValue: opts.contains(sel) ? sel : opts.first,
+                                  decoration: const InputDecoration(labelText: 'Устройство вывода'),
+                                  items: opts
+                                      .map((d) => DropdownMenuItem(value: d, child: Text(d, overflow: TextOverflow.ellipsis)))
+                                      .toList(),
+                                  onChanged: (v) {
+                                    if (v != null) audio.setAudioDevice(v);
+                                  },
+                                );
+                              },
                             ),
                           ),
                           const SizedBox(height: 10),
@@ -404,7 +407,7 @@ class _DesktopSettingsScreenState extends ConsumerState<DesktopSettingsScreen> {
                                 child: Slider(
                                   min: 0.5,
                                   max: 32.0,
-                                  value: state.cacheLimitGb,
+                                  value: state.cacheLimitGb.clamp(0.5, 32.0),
                                   onChanged: controller.setCacheLimitGb,
                                 ),
                               ),

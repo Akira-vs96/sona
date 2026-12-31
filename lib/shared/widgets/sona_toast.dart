@@ -112,10 +112,10 @@ class _SonaToastOverlayState extends ConsumerState<SonaToastOverlay> {
             const SizedBox(width: 6),
             InkWell(
               onTap: () => ref.read(sonaControllerProvider.notifier).dismissToast(),
-              borderRadius: BorderRadius.circular(4),
+              borderRadius: BorderRadius.circular(6),
               child: Padding(
-                padding: const EdgeInsets.all(2),
-                child: Icon(Icons.close, size: 14, color: p.textSecondary),
+                padding: const EdgeInsets.all(6),
+                child: Icon(Icons.close, size: 15, color: p.textSecondary),
               ),
             ),
           ],
@@ -125,10 +125,17 @@ class _SonaToastOverlayState extends ConsumerState<SonaToastOverlay> {
 
     if (widget.isMobile) {
       return Positioned(
-        left: 16,
-        right: 16,
-        bottom: 12,
-        child: Center(child: card),
+        left: 14,
+        right: 14,
+        bottom: 16,
+        child: Center(
+          child: Dismissible(
+            key: ValueKey('sona_toast_${toast.id}'),
+            direction: DismissDirection.horizontal,
+            onDismissed: (_) => ref.read(sonaControllerProvider.notifier).dismissToast(),
+            child: card,
+          ),
+        ),
       );
     }
 

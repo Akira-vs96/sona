@@ -1302,7 +1302,7 @@ class SonaController extends StateNotifier<SonaAppState> {
   }
 
   Future<void> setCacheLimitGb(double gb) async {
-    final clamped = gb.clamp(0.5, 64.0);
+    final clamped = gb.clamp(0.5, 32.0);
     await services.db.setSetting('cache_limit_gb', clamped.toStringAsFixed(1));
     state = state.copyWith(cacheLimitGb: clamped);
     _scheduleAutoSync();
