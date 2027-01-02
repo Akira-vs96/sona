@@ -166,11 +166,22 @@ function createMockEnv() {
             const list = [...devices.values()].filter((d) => d.user_id === args[0]);
             return { results: list };
           }
+          if (norm.includes("FROM library_tracks WHERE user_id = ? AND (updated_at > ? OR (updated_at = ? AND track_id > ?))")) {
+            const list = [...libraryTracks.values()]
+              .filter(
+                (r) =>
+                  r.user_id === args[0] &&
+                  (r.updated_at > args[1] || (r.updated_at === args[2] && r.track_id > args[3])),
+              )
+              .sort((a, b) => a.updated_at.localeCompare(b.updated_at) || a.track_id.localeCompare(b.track_id))
+              .slice(0, 501);
+            return { results: list };
+          }
           if (norm.includes("FROM library_tracks WHERE user_id = ? AND updated_at > ?")) {
             const list = [...libraryTracks.values()]
               .filter((r) => r.user_id === args[0] && r.updated_at > args[1])
-              .sort((a, b) => a.updated_at.localeCompare(b.updated_at))
-              .slice(0, 500);
+              .sort((a, b) => a.updated_at.localeCompare(b.updated_at) || a.track_id.localeCompare(b.track_id))
+              .slice(0, 501);
             return { results: list };
           }
           if (norm.includes("FROM cloud_tracks WHERE user_id = ? AND updated_at > ?")) {
@@ -837,4 +848,114 @@ test("Stage 3: /auth/me and DELETE /devices/:id reject tokens without did and re
   const sig = createHmac("sha256", mock.env.JWT_SECRET).update(`${hdr}.${pay}`).digest("base64url");
   const noDidToken = `${hdr}.${pay}.${sig}`;
   assert.equal((await req(mock.env, "GET", "/api/v1/auth/me", { token: noDidToken })).status, 401);
+});
+
+test("Stage 5: stream-token scoping (cloud_read rejected on /auth/me & /sync/delta) and cursor pagination >500", async () => {
+  const { createHash } = await import("node:crypto");
+  const mock = createMockEnv();
+  const regRes = await req(mock.env, "POST", "/api/v1/auth/register", {
+    headers: { "Content-Type": "application/json", "CF-Connecting-IP": "10.11.0.1" },
+    body: JSON.stringify({
+      email: "v2@example.com",
+      display_name: "V2",
+      password: "Password123!",
+      device_id: "dev_v2",
+      platform: "Linux",
+      device_name: "V2 Box",
+    }),
+  });
+  const { token } = await regRes.json();
+
+  // Issue short-lived scoped stream token
+  const stRes = await req(mock.env, "POST", "/api/v1/cloud/stream-token", {
+    token,
+    headers: { "Content-Type": "application/json", "CF-Connecting-IP": "10.11.0.2" },
+    body: JSON.stringify({ track_id: "st_track_1" }),
+  });
+  assert.equal(stRes.status, 200);
+  const { token: streamTok, expires_at } = await stRes.json();
+  assert.ok(streamTok);
+  assert.ok(expires_at);
+
+  // Scoped stream token MUST be rejected on non-stream endpoints
+  assert.equal((await req(mock.env, "GET", "/api/v1/auth/me", { token: streamTok })).status, 403);
+  assert.equal(
+    (
+      await req(mock.env, "POST", "/api/v1/sync/delta", {
+        token: streamTok,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      })
+    ).status,
+    403,
+  );
+
+  // Upload track and verify stream token works via ?t=
+  const audio = new Uint8Array(512).fill(5);
+  const sha = createHash("sha256").update(audio).digest("hex");
+  assert.equal(
+    (
+      await req(mock.env, "PUT", "/api/v1/cloud/tracks/st_track_1", {
+        token,
+        headers: {
+          "Content-Type": "audio/opus",
+          "Content-Length": String(audio.byteLength),
+          "X-Sona-Sha256": sha,
+          "X-Sona-Meta": encodeURIComponent(JSON.stringify({ title: "ST", artist: "A", format: "OPUS" })),
+        },
+        body: audio,
+      })
+    ).status,
+    200,
+  );
+  assert.equal(
+    (await req(mock.env, "GET", `/api/v1/cloud/tracks/st_track_1/stream?t=${encodeURIComponent(streamTok)}`)).status,
+    200,
+  );
+
+  // Seed 520 library tracks in 3 batches (200 + 200 + 120)
+  for (let b = 0; b < 3; b++) {
+    const start = b * 200;
+    const end = Math.min(start + 200, 520);
+    const batch = [];
+    for (let i = start; i < end; i++) {
+      const ts = new Date(Date.parse("2026-12-01T00:00:00.000Z") + i * 1000).toISOString();
+      batch.push({
+        track_id: `lt_${String(i).padStart(4, "0")}`,
+        source_type: "online",
+        title: `Song ${i}`,
+        artist: `Artist ${i}`,
+        updated_at: ts,
+      });
+    }
+    const pr = await req(mock.env, "POST", "/api/v1/sync/delta", {
+      token,
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "10.11.0.3" },
+      body: JSON.stringify({ library_tracks: batch }),
+    });
+    assert.equal(pr.status, 200);
+  }
+
+  // Pull page 1 -> 500 tracks + has_more: true + next_cursor
+  const p1 = await (
+    await req(mock.env, "POST", "/api/v1/sync/delta", {
+      token,
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "10.11.0.4" },
+      body: JSON.stringify({ since: null }),
+    })
+  ).json();
+  assert.equal(p1.library_tracks.length, 500);
+  assert.equal(p1.has_more, true);
+  assert.ok(p1.next_cursor?.track_id);
+
+  // Pull page 2 -> remaining 20 tracks + has_more: false
+  const p2 = await (
+    await req(mock.env, "POST", "/api/v1/sync/delta", {
+      token,
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "10.11.0.4" },
+      body: JSON.stringify({ since: null, library_tracks_cursor: p1.next_cursor }),
+    })
+  ).json();
+  assert.equal(p2.library_tracks.length, 20);
+  assert.equal(p2.has_more, false);
 });

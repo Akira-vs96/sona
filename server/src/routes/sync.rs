@@ -12,8 +12,8 @@ use uuid::Uuid;
 use crate::{
     auth::extract_bearer_claims,
     models::{
-        DeltaSyncRequest, DeltaSyncResponse, SyncFavorite, SyncLibraryTrack, SyncPlayHistory,
-        SyncPlaybackState, SyncPlaylist, SyncPlaylistTrack, SyncSetting,
+        DeltaSyncRequest, DeltaSyncResponse, SyncCursor, SyncFavorite, SyncLibraryTrack,
+        SyncPlayHistory, SyncPlaybackState, SyncPlaylist, SyncPlaylistTrack, SyncSetting,
     },
     routes::auth::fetch_devices,
     AppState,
@@ -421,14 +421,26 @@ pub async fn delta_sync(
     })
     .collect();
 
-    let library_tracks = sqlx::query(
-        "SELECT track_id, source_type, title, artist, album, duration_ms, artwork_url, format, added_at, updated_at, deleted_at FROM library_tracks WHERE user_id = $1 AND updated_at > $2 ORDER BY updated_at ASC LIMIT 500",
-    )
-    .bind(user_id)
-    .bind(since)
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default()
+    let mut library_tracks: Vec<SyncLibraryTrack> = if let Some(ref cur) = req.library_tracks_cursor {
+        sqlx::query(
+            "SELECT track_id, source_type, title, artist, album, duration_ms, artwork_url, format, added_at, updated_at, deleted_at FROM library_tracks WHERE user_id = $1 AND (updated_at > $2 OR (updated_at = $2 AND track_id > $3)) ORDER BY updated_at ASC, track_id ASC LIMIT 501",
+        )
+        .bind(user_id)
+        .bind(cur.updated_at)
+        .bind(&cur.track_id)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default()
+    } else {
+        sqlx::query(
+            "SELECT track_id, source_type, title, artist, album, duration_ms, artwork_url, format, added_at, updated_at, deleted_at FROM library_tracks WHERE user_id = $1 AND updated_at > $2 ORDER BY updated_at ASC, track_id ASC LIMIT 501",
+        )
+        .bind(user_id)
+        .bind(since)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default()
+    }
     .into_iter()
     .map(|r| SyncLibraryTrack {
         track_id: r.get("track_id"),
@@ -444,6 +456,18 @@ pub async fn delta_sync(
         deleted_at: r.get("deleted_at"),
     })
     .collect();
+    let has_more = library_tracks.len() > 500;
+    if has_more {
+        library_tracks.truncate(500);
+    }
+    let next_cursor = if has_more {
+        library_tracks.last().map(|t| SyncCursor {
+            updated_at: t.updated_at,
+            track_id: t.track_id.clone(),
+        })
+    } else {
+        None
+    };
 
     let playback_state = sqlx::query(
         "SELECT track_id, position_ms, queue_json, updated_at FROM playback_state WHERE user_id = $1 AND updated_at > $2",
@@ -486,6 +510,8 @@ pub async fn delta_sync(
         playlist_tracks,
         play_history,
         library_tracks,
+        has_more,
+        next_cursor,
         playback_state,
         settings,
         devices,

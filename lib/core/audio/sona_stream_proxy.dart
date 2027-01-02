@@ -38,6 +38,7 @@ class _ProxyStreamSession {
   final Future<ResolvedStream?> Function(Set<String> excludeRoutes) onFallbackResolve;
   final int? expectedDurationMs;
   final Set<String> excludedRoutes = {};
+  Future<bool>? failoverInFlight;
   int? totalBytes;
   String? contentType;
 }
@@ -141,12 +142,27 @@ class SonaStreamProxy {
     }
   }
 
-  (int, int?) _parseRangeHeader(String? header) {
+  /// Parses an HTTP `Range` header. Supports `bytes=start-end`, `bytes=start-`,
+  /// and suffix ranges `bytes=-N` (using [totalBytes] when known).
+  @visibleForTesting
+  static (int start, int? end) parseRangeHeader(String? header, {int? totalBytes}) {
     if (header == null || header.isEmpty) return (0, null);
     final match = RegExp(r'bytes=(\d*)-(\d*)', caseSensitive: false).firstMatch(header);
     if (match == null) return (0, null);
-    final start = int.tryParse(match.group(1) ?? '') ?? 0;
-    final end = int.tryParse(match.group(2) ?? '');
+    final startStr = match.group(1) ?? '';
+    final endStr = match.group(2) ?? '';
+    if (startStr.isEmpty && endStr.isNotEmpty) {
+      final suffixLen = int.tryParse(endStr) ?? 0;
+      if (suffixLen <= 0) return (0, null);
+      if (totalBytes != null && totalBytes > 0) {
+        final start = (totalBytes - suffixLen).clamp(0, totalBytes - 1);
+        return (start, totalBytes - 1);
+      }
+      // Sentinel indicating suffix range of length `suffixLen`
+      return (-suffixLen, null);
+    }
+    final start = int.tryParse(startStr) ?? 0;
+    final end = int.tryParse(endStr);
     return (start, end);
   }
 
@@ -156,27 +172,39 @@ class SonaStreamProxy {
     return totalBytes < 300 * 1024;
   }
 
-  Future<bool> _failoverSession(_ProxyStreamSession session, String reason) async {
-    final failedRoute = session.currentStream.routeName ?? 'unknown_${session.excludedRoutes.length}';
-    session.excludedRoutes.add(failedRoute);
-    _diagnostics.record(
-      event: 'proxy_failover',
-      track: session.trackTitle,
-      route: failedRoute,
-      detail: reason,
-    );
-    final next = await session.onFallbackResolve(Set<String>.from(session.excludedRoutes));
-    if (next == null || next.url.isEmpty) return false;
-    session.currentStream = next;
-    session.totalBytes = null;
-    session.contentType = null;
-    _diagnostics.record(
-      event: 'proxy_switched',
-      track: session.trackTitle,
-      route: next.routeName ?? 'fallback',
-      detail: next.codec,
-    );
-    return true;
+  Future<bool> _failoverSession(_ProxyStreamSession session, String reason) {
+    final existing = session.failoverInFlight;
+    if (existing != null) return existing;
+    final future = _runFailoverSession(session, reason);
+    session.failoverInFlight = future;
+    return future;
+  }
+
+  Future<bool> _runFailoverSession(_ProxyStreamSession session, String reason) async {
+    try {
+      final failedRoute = session.currentStream.routeName ?? 'unknown_${session.excludedRoutes.length}';
+      session.excludedRoutes.add(failedRoute);
+      _diagnostics.record(
+        event: 'proxy_failover',
+        track: session.trackTitle,
+        route: failedRoute,
+        detail: reason,
+      );
+      final next = await session.onFallbackResolve(Set<String>.from(session.excludedRoutes));
+      if (next == null || next.url.isEmpty) return false;
+      session.currentStream = next;
+      session.totalBytes = null;
+      session.contentType = null;
+      _diagnostics.record(
+        event: 'proxy_switched',
+        track: session.trackTitle,
+        route: next.routeName ?? 'fallback',
+        detail: next.codec,
+      );
+      return true;
+    } finally {
+      session.failoverInFlight = null;
+    }
   }
 
   Future<void> _handleProgressiveStream(HttpRequest req, String sessionId) async {
@@ -188,7 +216,11 @@ class SonaStreamProxy {
     }
 
     final rangeHeader = req.headers.value(HttpHeaders.rangeHeader);
-    final (reqStart, reqEndOpt) = _parseRangeHeader(rangeHeader);
+    var (reqStart, reqEndOpt) = parseRangeHeader(rangeHeader, totalBytes: session.totalBytes);
+    if (reqStart < 0) {
+      reqStart = 0;
+      reqEndOpt = null;
+    }
     final firstChunkEnd = reqEndOpt != null
         ? (reqEndOpt < reqStart + chunkSizeBytes - 1 ? reqEndOpt : reqStart + chunkSizeBytes - 1)
         : (reqStart + chunkSizeBytes - 1);
@@ -390,24 +422,48 @@ class SonaStreamProxy {
       return;
     }
     final targetUrl = utf8.decode(base64Url.decode(encoded));
-    final resp = await _rangeFetcher(
-      targetUrl,
-      session.currentStream.headers,
-      startByte: 0,
-      endByte: 2 * 1024 * 1024 - 1,
-      timeout: chunkTimeout,
-    );
-    if (resp == null || (resp.statusCode != 200 && resp.statusCode != 206) || resp.bytes.isEmpty) {
+    const segChunk = 1024 * 1024; // 1 MiB chunked loop with NO 2 MiB truncation cap
+    var offset = 0;
+    int? total;
+    String contentType = '';
+    var wroteHeader = false;
+    var ok = false;
+
+    while (true) {
+      final resp = await _rangeFetcher(
+        targetUrl,
+        session.currentStream.headers,
+        startByte: offset,
+        endByte: offset + segChunk - 1,
+        timeout: chunkTimeout,
+      );
+      if (resp == null || (resp.statusCode != 200 && resp.statusCode != 206) || resp.bytes.isEmpty) {
+        if (!wroteHeader) break;
+        break;
+      }
+      if (!wroteHeader) {
+        total = resp.totalBytes;
+        contentType = resp.contentType;
+        req.response.statusCode = HttpStatus.ok;
+        if (contentType.isNotEmpty) {
+          req.response.headers.set(HttpHeaders.contentTypeHeader, contentType);
+        }
+        if (total != null && total > 0) {
+          req.response.headers.set(HttpHeaders.contentLengthHeader, total.toString());
+        }
+        wroteHeader = true;
+        ok = true;
+      }
+      req.response.add(resp.bytes);
+      offset += resp.bytes.length;
+      if (resp.statusCode == 200) break;
+      if (total != null && offset >= total) break;
+      if (resp.bytes.length < segChunk && total == null) break;
+    }
+
+    if (!ok) {
       req.response.statusCode = HttpStatus.badGateway;
-      await req.response.close();
-      return;
     }
-    req.response.statusCode = HttpStatus.ok;
-    if (resp.contentType.isNotEmpty) {
-      req.response.headers.set(HttpHeaders.contentTypeHeader, resp.contentType);
-    }
-    req.response.headers.set(HttpHeaders.contentLengthHeader, resp.bytes.length.toString());
-    req.response.add(resp.bytes);
     await req.response.close();
   }
 

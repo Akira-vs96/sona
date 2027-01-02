@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
@@ -139,9 +140,79 @@ class DownloadManager {
   Future<SonaTrack?> Function(SonaTrack track)? onAutoMatchLocalTrack;
 
   static const int _maxFailoverAttempts = 8;
+  static const int maxConcurrent = 3;
 
   final ValueNotifier<Map<String, DownloadTaskState>> tasks = ValueNotifier(const {});
+  final List<_QueuedDownload> _pendingQueue = [];
+  final Set<String> _activeTrackIds = {};
+  final Set<String> _cancelledTrackIds = {};
+  final Map<String, CancelToken> _cancelTokens = {};
   String? _cacheDirPath;
+
+  /// Detects the best container extension for an HLS stream (`m4a`/`mp4` for fMP4/AAC, `ts` otherwise).
+  static String detectHlsExtension({
+    required String url,
+    String? mimeType,
+    bool hasExtXMap = false,
+    List<int>? firstBytes,
+  }) {
+    final lowerUrl = url.toLowerCase();
+    final lowerMime = (mimeType ?? '').toLowerCase();
+    if (hasExtXMap ||
+        lowerUrl.contains('.m4s') ||
+        lowerUrl.contains('.m4a') ||
+        lowerMime.contains('mp4')) {
+      return 'm4a';
+    }
+    if (lowerUrl.contains('.aac') || lowerMime.contains('aac')) {
+      return 'm4a';
+    }
+    if (firstBytes != null && firstBytes.length >= 8) {
+      final box = String.fromCharCodes(firstBytes.sublist(4, 8));
+      if (box == 'ftyp' || box == 'moof' || box == 'styp') {
+        return 'm4a';
+      }
+    }
+    return 'ts';
+  }
+
+  /// Cancels a queued or active download, cleaning up any `.part` temp files.
+  Future<void> cancelDownload(String trackId) async {
+    _cancelledTrackIds.add(trackId);
+    final removed = _pendingQueue.where((q) => q.track.id == trackId).toList();
+    _pendingQueue.removeWhere((q) => q.track.id == trackId);
+    for (final q in removed) {
+      if (!q.completer.isCompleted) q.completer.complete();
+    }
+    final token = _cancelTokens.remove(trackId);
+    if (token != null && !token.isCancelled) {
+      token.cancel('Cancelled by user');
+    }
+    final next = Map<String, DownloadTaskState>.from(tasks.value);
+    next.remove(trackId);
+    tasks.value = next;
+    try {
+      final dir = Directory(await getCacheDirectory());
+      if (await dir.exists()) {
+        final safeId = SonaOfflineStorage.sanitizeId(trackId);
+        await for (final entity in dir.list()) {
+          if (entity is File &&
+              entity.path.endsWith('.part') &&
+              p.basename(entity.path).contains('[$safeId]')) {
+            try {
+              await entity.delete();
+            } catch (_) {}
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  void _checkCancelled(String trackId) {
+    if (_cancelledTrackIds.contains(trackId)) {
+      throw const _DownloadCancelledException();
+    }
+  }
 
   void setCacheDirForTest(String? path) {
     _cacheDirPath = path;
@@ -193,7 +264,58 @@ class DownloadManager {
     if (current != null && (current.status == 'downloading' || current.status == 'queued')) {
       return;
     }
+    _cancelledTrackIds.remove(track.id);
 
+    final completer = Completer<void>();
+    _pendingQueue.add(_QueuedDownload(
+      track: track,
+      quality: quality,
+      maxCacheBytes: maxCacheBytes,
+      completer: completer,
+    ));
+    if (_activeTrackIds.length >= maxConcurrent) {
+      _updateTask(DownloadTaskState(
+        trackId: track.id,
+        title: track.title,
+        artist: track.artist,
+        status: 'queued',
+        progress: 0.0,
+      ));
+    }
+    _pumpQueue();
+    return completer.future;
+  }
+
+  void _pumpQueue() {
+    while (_activeTrackIds.length < maxConcurrent && _pendingQueue.isNotEmpty) {
+      final job = _pendingQueue.removeAt(0);
+      if (_cancelledTrackIds.contains(job.track.id)) {
+        job.completer.complete();
+        continue;
+      }
+      _activeTrackIds.add(job.track.id);
+      unawaited(
+        _executeDownload(
+          job.track,
+          quality: job.quality,
+          maxCacheBytes: job.maxCacheBytes,
+        ).whenComplete(() {
+          _activeTrackIds.remove(job.track.id);
+          _cancelTokens.remove(job.track.id);
+          _cancelledTrackIds.remove(job.track.id);
+          if (!job.completer.isCompleted) job.completer.complete();
+          _pumpQueue();
+        }),
+      );
+    }
+  }
+
+  Future<void> _executeDownload(
+    SonaTrack track, {
+    required StreamingQuality quality,
+    required int maxCacheBytes,
+  }) async {
+    _cancelTokens[track.id] = CancelToken();
     _updateTask(DownloadTaskState(
       trackId: track.id,
       title: track.title,
@@ -266,7 +388,7 @@ class DownloadManager {
 
         final isHls = resolved.isHls || resolved.url.toLowerCase().contains('.m3u8');
         final ext = isHls
-            ? 'ts'
+            ? detectHlsExtension(url: resolved.url, mimeType: resolved.mimeType)
             : switch (resolved.codec.toUpperCase()) {
                 'FLAC' => 'flac',
                 'OPUS' => 'opus',
@@ -381,7 +503,10 @@ class DownloadManager {
         downloadedBytes: savedSize,
         totalBytes: savedSize,
       ));
+    } on _DownloadCancelledException {
+      return;
     } catch (e) {
+      if (_cancelledTrackIds.contains(track.id)) return;
       _diagnostics.record(
         event: 'download_failed',
         track: track.title,
@@ -414,6 +539,7 @@ class DownloadManager {
 
     try {
       while (true) {
+        _checkCancelled(track.id);
         final endByte = totalBytes != null
             ? ((cursor + chunkSizeBytes - 1) < totalBytes ? cursor + chunkSizeBytes - 1 : totalBytes - 1)
             : (cursor + chunkSizeBytes - 1);
@@ -537,32 +663,47 @@ class DownloadManager {
 
     try {
       for (var i = 0; i < segments.length; i += batchSize) {
+        _checkCancelled(track.id);
         final batch = segments.sublist(i, (i + batchSize).clamp(0, segments.length));
         final buffers = await Future.wait(
           batch.map((segUrl) async {
-            var seg = await _rangeFetcher(
-              segUrl,
-              resolved.headers,
-              startByte: 0,
-              endByte: 2 * 1024 * 1024 - 1,
-              timeout: chunkTimeout,
-            );
-            if (seg == null || (seg.statusCode != 200 && seg.statusCode != 206) || seg.bytes.isEmpty) {
-              seg = await _rangeFetcher(
+            const segChunk = 1024 * 1024; // 1 MiB loop, NO 2 MiB truncation cap
+            final builder = BytesBuilder(copy: false);
+            var offset = 0;
+            int? segTotal;
+            while (true) {
+              _checkCancelled(track.id);
+              var seg = await _rangeFetcher(
                 segUrl,
                 resolved.headers,
-                startByte: 0,
-                endByte: 2 * 1024 * 1024 - 1,
+                startByte: offset,
+                endByte: offset + segChunk - 1,
                 timeout: chunkTimeout,
               );
+              if (seg == null || (seg.statusCode != 200 && seg.statusCode != 206) || seg.bytes.isEmpty) {
+                seg = await _rangeFetcher(
+                  segUrl,
+                  resolved.headers,
+                  startByte: offset,
+                  endByte: offset + segChunk - 1,
+                  timeout: chunkTimeout,
+                );
+              }
+              if (seg == null || (seg.statusCode != 200 && seg.statusCode != 206)) {
+                throw _DownloadHttpException(
+                  'HTTP ${seg?.statusCode ?? 0} fetching HLS segment',
+                  statusCode: seg?.statusCode,
+                );
+              }
+              if (seg.bytes.isEmpty) break;
+              segTotal ??= seg.totalBytes;
+              builder.add(seg.bytes);
+              offset += seg.bytes.length;
+              if (seg.statusCode == 200) break;
+              if (segTotal != null && offset >= segTotal) break;
+              if (seg.bytes.length < segChunk && segTotal == null) break;
             }
-            if (seg == null || (seg.statusCode != 200 && seg.statusCode != 206)) {
-              throw _DownloadHttpException(
-                'HTTP ${seg?.statusCode ?? 0} fetching HLS segment',
-                statusCode: seg?.statusCode,
-              );
-            }
-            return seg.bytes;
+            return builder.takeBytes();
           }),
         );
         for (final buf in buffers) {
@@ -729,4 +870,22 @@ class DownloadManager {
   void dispose() {
     tasks.dispose();
   }
+}
+
+class _QueuedDownload {
+  _QueuedDownload({
+    required this.track,
+    required this.quality,
+    required this.maxCacheBytes,
+    required this.completer,
+  });
+
+  final SonaTrack track;
+  final StreamingQuality quality;
+  final int maxCacheBytes;
+  final Completer<void> completer;
+}
+
+class _DownloadCancelledException implements Exception {
+  const _DownloadCancelledException();
 }

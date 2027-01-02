@@ -196,11 +196,11 @@ async function verifyPassword(password, stored) {
   return diff === 0;
 }
 
-async function signJwt(payload, secret) {
+async function signJwt(payload, secret, ttlSec = 60 * 60 * 24 * 30) {
   const enc = new TextEncoder();
   const header = toBase64Url(enc.encode(JSON.stringify({ alg: "HS256", typ: "JWT" })));
   const now = Math.floor(Date.now() / 1000);
-  const full = { ...payload, iat: now, exp: now + 60 * 60 * 24 * 30 };
+  const full = { ...payload, iat: now, exp: now + ttlSec };
   const body = toBase64Url(enc.encode(JSON.stringify(full)));
   const data = `${header}.${body}`;
   const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
@@ -406,6 +406,9 @@ async function requireActiveAuth(request, env, { allowQueryToken = false, trackI
   if (claims.tid && trackId !== null && String(claims.tid) !== String(trackId)) {
     return { error: errResponse("Forbidden", 403) };
   }
+  if (claims.scope === "cloud_read" && !allowQueryToken) {
+    return { error: errResponse("Forbidden: stream token cannot access this endpoint", 403) };
+  }
   const deviceId = String(claims.did || "").trim();
   if (!deviceId) {
     return { error: errResponse("Unauthorized: missing device claim", 401) };
@@ -523,6 +526,24 @@ function publicQuota(q) {
     limit_bytes: q.limit_bytes,
     track_count: q.track_count,
   };
+}
+
+async function handleCloudStreamToken(request, env) {
+  const auth = await requireActiveAuth(request, env);
+  if (auth.error) return auth.error;
+  const secret = requireJwtSecret(env);
+  const body = await request.json().catch(() => ({}));
+  const trackId = body?.track_id ? String(body.track_id).trim() : "";
+  const ttlSec = 45 * 60; // 45 minutes
+  const expiresAt = new Date(Date.now() + ttlSec * 1000).toISOString();
+  const payload = {
+    sub: auth.userId,
+    did: auth.deviceId,
+    scope: "cloud_read",
+    ...(trackId ? { tid: trackId } : {}),
+  };
+  const token = await signJwt(payload, secret, ttlSec);
+  return jsonResponse({ token, expires_at: expiresAt });
 }
 
 async function handleCloudQuota(request, env) {
@@ -921,18 +942,15 @@ async function handleCloudDeleteTrack(request, env, trackId) {
 }
 
 async function handleDeltaSync(request, env) {
-  const auth = await getAuthClaims(request, env);
-  if (!auth) return errResponse("Unauthorized", 401);
+  const auth = await requireActiveAuth(request, env);
+  if (auth.error) return auth.error;
   const userId = auth.userId;
 
   const body = await request.json().catch(() => ({}));
-  const deviceId = auth.deviceId || body.device_id || null;
-  let activeDevice = null;
-  if (deviceId) {
-    activeDevice = await getActiveDevice(env.DB, userId, deviceId);
-    if (!activeDevice) {
-      return errResponse("Device revoked", 401);
-    }
+  const deviceId = auth.deviceId;
+  const activeDevice = await getActiveDevice(env.DB, userId, deviceId);
+  if (!activeDevice) {
+    return errResponse("Device revoked", 401);
   }
   const favoritesIn = Array.isArray(body.favorites) ? body.favorites : [];
   const playlistsIn = Array.isArray(body.playlists) ? body.playlists : [];
@@ -1187,7 +1205,21 @@ function isBenchmarkTrack(item) {
     await env.DB.batch(stmts);
   }
 
-  const [favorites, playlists, playlistTracks, playHistory, libraryTracks, playbackState, settings, cloudTracks, devices] = await Promise.all([
+  const ltCursor = body.library_tracks_cursor && typeof body.library_tracks_cursor === "object"
+    ? body.library_tracks_cursor
+    : null;
+  const ltCursorTs = ltCursor?.updated_at ? String(ltCursor.updated_at) : null;
+  const ltCursorId = ltCursor?.track_id ? String(ltCursor.track_id) : "";
+
+  const libraryTracksQuery = ltCursorTs
+    ? env.DB.prepare(
+        "SELECT track_id, source_type, title, artist, album, duration_ms, artwork_url, format, added_at, updated_at, deleted_at FROM library_tracks WHERE user_id = ? AND (updated_at > ? OR (updated_at = ? AND track_id > ?)) ORDER BY updated_at ASC, track_id ASC LIMIT 501",
+      ).bind(userId, ltCursorTs, ltCursorTs, ltCursorId)
+    : env.DB.prepare(
+        "SELECT track_id, source_type, title, artist, album, duration_ms, artwork_url, format, added_at, updated_at, deleted_at FROM library_tracks WHERE user_id = ? AND updated_at > ? ORDER BY updated_at ASC, track_id ASC LIMIT 501",
+      ).bind(userId, since);
+
+  const [favorites, playlists, playlistTracks, playHistory, libraryTracksRaw, playbackState, settings, cloudTracks, devices] = await Promise.all([
     env.DB.prepare("SELECT track_id, title, artist, album, duration_ms, format, artwork_url, updated_at, deleted_at FROM favorites WHERE user_id = ? AND updated_at > ?")
       .bind(userId, since)
       .all(),
@@ -1200,10 +1232,7 @@ function isBenchmarkTrack(item) {
     env.DB.prepare("SELECT id, track_id, played_at, position_ms, title, artist, album, duration_ms, artwork_url, source_type, format, updated_at, deleted_at FROM play_history WHERE user_id = ? AND updated_at > ? ORDER BY played_at DESC LIMIT 200")
       .bind(userId, since)
       .all(),
-    env.DB.prepare("SELECT track_id, source_type, title, artist, album, duration_ms, artwork_url, format, added_at, updated_at, deleted_at FROM library_tracks WHERE user_id = ? AND updated_at > ? ORDER BY updated_at ASC LIMIT 500")
-      .bind(userId, since)
-      .all()
-      .catch(() => ({ results: [] })),
+    libraryTracksQuery.all().catch(() => ({ results: [] })),
     env.DB.prepare("SELECT track_id, position_ms, queue_json, updated_at FROM playback_state WHERE user_id = ? AND updated_at > ?")
       .bind(userId, since)
       .first(),
@@ -1217,13 +1246,22 @@ function isBenchmarkTrack(item) {
     fetchDevices(env.DB, userId),
   ]);
 
+  const rawLt = libraryTracksRaw.results || [];
+  const hasMore = rawLt.length > 500;
+  const pageLt = hasMore ? rawLt.slice(0, 500) : rawLt;
+  const nextCursor = hasMore && pageLt.length > 0
+    ? { updated_at: pageLt[pageLt.length - 1].updated_at, track_id: pageLt[pageLt.length - 1].track_id }
+    : null;
+
   return jsonResponse({
     server_time: now,
     favorites: favorites.results || [],
     playlists: playlists.results || [],
     playlist_tracks: playlistTracks.results || [],
     play_history: playHistory.results || [],
-    library_tracks: libraryTracks.results || [],
+    library_tracks: pageLt,
+    has_more: hasMore,
+    next_cursor: nextCursor,
     playback_state: playbackState || null,
     settings: settings.results || [],
     cloud_tracks: cloudTracks.results || [],
@@ -1290,6 +1328,7 @@ export default {
       if (request.method === "POST" && path === "/api/v1/auth/refresh") return await handleRefresh(request, env);
       if (request.method === "GET" && path === "/api/v1/auth/me") return await handleMe(request, env);
       if (request.method === "POST" && path === "/api/v1/sync/delta") return await handleDeltaSync(request, env);
+      if (request.method === "POST" && path === "/api/v1/cloud/stream-token") return await handleCloudStreamToken(request, env);
       if (request.method === "GET" && path === "/api/v1/cloud/quota") return await handleCloudQuota(request, env);
       const streamMatch = path.match(/^\/api\/v1\/cloud\/tracks\/([^/]+)\/stream$/);
       if ((request.method === "GET" || request.method === "HEAD") && streamMatch) {

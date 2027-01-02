@@ -85,8 +85,46 @@ class SyncService {
   static const _kDeviceIdKey = 'sona_device_id';
   static const _kServerUrlKey = 'sync_server_url';
   static const _kLastSyncKey = 'sync_last_at';
+  static const _kLastServerTimeMsKey = 'last_server_time_ms';
   static const _kEmailKey = 'sync_user_email';
   static const _kNameKey = 'sync_user_name';
+  String? _cachedStreamToken;
+  DateTime? _cachedStreamTokenExpiry;
+  String? _cachedStreamTokenServer;
+
+  /// Requests a short-lived (45m) scoped `cloud_read` token for `?t=` query URLs
+  /// instead of exposing the 30-day master session JWT.
+  Future<String?> fetchStreamToken(String serverUrl, {String? trackId}) async {
+    final cleanUrl = validateSyncServerUrl(serverUrl);
+    final now = DateTime.now().toUtc();
+    if (trackId == null &&
+        _cachedStreamToken != null &&
+        _cachedStreamTokenServer == cleanUrl &&
+        _cachedStreamTokenExpiry != null &&
+        _cachedStreamTokenExpiry!.difference(now) > const Duration(minutes: 2)) {
+      return _cachedStreamToken;
+    }
+    try {
+      final resp = await _withAuthRefresh(cleanUrl, (activeToken) {
+        return _dio.post<Map<String, dynamic>>(
+          '$cleanUrl/api/v1/cloud/stream-token',
+          data: trackId != null ? {'track_id': trackId} : const <String, dynamic>{},
+          options: Options(headers: {'Authorization': 'Bearer $activeToken'}),
+        );
+      });
+      final tok = resp.data?['token'] as String?;
+      final exp = DateTime.tryParse(resp.data?['expires_at'] as String? ?? '')?.toUtc();
+      if (tok != null && tok.isNotEmpty) {
+        if (trackId == null) {
+          _cachedStreamToken = tok;
+          _cachedStreamTokenServer = cleanUrl;
+          _cachedStreamTokenExpiry = exp ?? now.add(const Duration(minutes: 40));
+        }
+        return tok;
+      }
+    } catch (_) {}
+    return null;
+  }
 
   String _currentPlatform() {
     if (Platform.isWindows) return 'Windows';
@@ -621,7 +659,58 @@ class SyncService {
     });
 
     final serverTime = DateTime.tryParse(data['server_time'] as String? ?? '') ?? DateTime.now();
+
+    // Cursor pagination loop for >500 library_tracks without dropping records
+    var hasMore = data['has_more'] == true;
+    var nextCursor = data['next_cursor'];
+    var pages = 0;
+    while (hasMore && nextCursor is Map && pages < 50) {
+      pages++;
+      final pageResp = await _withAuthRefresh(current.serverUrl, (activeToken) {
+        return _dio.post<Map<String, dynamic>>(
+          '${current.serverUrl}/api/v1/sync/delta',
+          data: {
+            'since': current.lastSyncedAt?.toUtc().toIso8601String(),
+            'device_id': deviceId,
+            'library_tracks_cursor': nextCursor,
+          },
+          options: Options(headers: {'Authorization': 'Bearer $activeToken'}),
+        );
+      });
+      final pageData = pageResp.data ?? const {};
+      final pageTracks = (pageData['library_tracks'] as List? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .toList(growable: false);
+      if (pageTracks.isNotEmpty) {
+        await db.runInTransaction(() async {
+          for (final lt in pageTracks) {
+            final trackId = lt['track_id'] as String?;
+            if (trackId == null || trackId.isEmpty) continue;
+            final updatedAtMs = _parseIsoMs(lt['updated_at']) ?? DateTime.now().millisecondsSinceEpoch;
+            final addedAtMs = _parseIsoMs(lt['added_at']) ?? updatedAtMs;
+            final deletedAtMs = _parseIsoMs(lt['deleted_at']);
+            await db.applyRemoteLibraryTrack(
+              trackId: trackId,
+              sourceType: (lt['source_type'] as String?) ?? 'online',
+              title: (lt['title'] as String?) ?? '',
+              artist: (lt['artist'] as String?) ?? '',
+              album: (lt['album'] as String?) ?? '',
+              durationMs: (lt['duration_ms'] as num?)?.toInt() ?? 0,
+              artworkUrl: lt['artwork_url'] as String?,
+              format: (lt['format'] as String?) ?? 'OPUS',
+              addedAtMs: addedAtMs,
+              updatedAtMs: updatedAtMs,
+              deletedAtMs: deletedAtMs,
+            );
+          }
+        });
+      }
+      hasMore = pageData['has_more'] == true;
+      nextCursor = pageData['next_cursor'];
+    }
+
     await db.setSetting(_kLastSyncKey, serverTime.toUtc().toIso8601String());
+    await db.setSetting(_kLastServerTimeMsKey, serverTime.millisecondsSinceEpoch.toString());
 
     return current.copyWith(
       isAuthenticated: true,

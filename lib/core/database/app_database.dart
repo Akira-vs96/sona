@@ -188,6 +188,16 @@ class SonaDatabase {
   /// Runs [action] inside a single SQLite transaction for batched sync/bulk writes.
   Future<T> runInTransaction<T>(Future<T> Function() action) => _db.transaction(action);
 
+  /// Returns a monotonic local sync timestamp safe against backward clock skew:
+  /// `max(DateTime.now().millisecondsSinceEpoch, lastServerTimeMs + 1)`.
+  Future<int> nextSyncTimestampMs() async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final raw = await getSetting('last_server_time_ms');
+    final lastServer = int.tryParse(raw ?? '') ?? 0;
+    final next = now > lastServer ? now : lastServer + 1;
+    return next;
+  }
+
   SonaTrack _rowToTrack(QueryRow r) {
     final sourceStr = r.read<String>('source_type');
     return SonaTrack(
