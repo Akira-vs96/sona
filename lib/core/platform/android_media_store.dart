@@ -135,4 +135,123 @@ class AndroidMediaStore {
       return const [];
     }
   }
+
+  static Future<({String? contentUri, String? path})?> saveOfflineTrack({
+    required String tempPath,
+    required String filename,
+    required String mimeType,
+    required String title,
+    required String artist,
+    required String album,
+  }) async {
+    if (!Platform.isAndroid) return null;
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>('saveOfflineTrack', {
+        'tempPath': tempPath,
+        'filename': filename,
+        'mimeType': mimeType,
+        'title': title,
+        'artist': artist,
+        'album': album,
+      });
+      if (raw == null) return null;
+      return (
+        contentUri: raw['contentUri']?.toString(),
+        path: raw['path']?.toString(),
+      );
+    } on MissingPluginException {
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<List<AndroidOfflineTrackItem>> listOfflineTracks() async {
+    if (!Platform.isAndroid) return const [];
+    try {
+      final raw = await _channel.invokeMethod<List<dynamic>>('listOfflineTracks');
+      if (raw == null || raw.isEmpty) return const [];
+      return raw
+          .whereType<Map<dynamic, dynamic>>()
+          .map((m) => AndroidOfflineTrackItem(
+                contentUri: m['contentUri']?.toString(),
+                filename: (m['filename'] ?? '').toString(),
+                title: (m['title'] ?? '').toString(),
+                artist: (m['artist'] ?? '').toString(),
+                album: (m['album'] ?? '').toString(),
+                durationMs: (m['durationMs'] as num?)?.toInt() ?? 0,
+                sizeBytes: (m['sizeBytes'] as num?)?.toInt() ?? 0,
+                path: m['path']?.toString(),
+              ))
+          .where((item) => item.filename.isNotEmpty)
+          .toList(growable: false);
+    } on MissingPluginException {
+      return const [];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  static Future<bool> deleteOfflineTrack({
+    required String filename,
+    String? contentUri,
+  }) async {
+    if (!Platform.isAndroid) return false;
+    try {
+      final ok = await _channel.invokeMethod<bool>('deleteOfflineTrack', {
+        'filename': filename,
+        if (contentUri != null) 'contentUri': contentUri,
+      });
+      return ok == true;
+    } on MissingPluginException {
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<String?> readOfflineIndex() async {
+    if (!Platform.isAndroid) return null;
+    try {
+      return await _channel.invokeMethod<String>('readOfflineIndex');
+    } on MissingPluginException {
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<bool> writeOfflineIndex(String json) async {
+    if (!Platform.isAndroid) return false;
+    try {
+      final ok = await _channel.invokeMethod<bool>('writeOfflineIndex', {'json': json});
+      return ok == true;
+    } on MissingPluginException {
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+}
+
+class AndroidOfflineTrackItem {
+  const AndroidOfflineTrackItem({
+    required this.filename,
+    required this.title,
+    required this.artist,
+    required this.album,
+    required this.durationMs,
+    required this.sizeBytes,
+    this.contentUri,
+    this.path,
+  });
+
+  final String filename;
+  final String title;
+  final String artist;
+  final String album;
+  final int durationMs;
+  final int sizeBytes;
+  final String? contentUri;
+  final String? path;
 }

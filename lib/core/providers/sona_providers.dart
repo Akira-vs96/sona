@@ -725,7 +725,17 @@ class SonaController extends StateNotifier<SonaAppState> {
       remotePlaybackOffer: _parseRemotePlaybackOffer(settings, syncState.currentDeviceId),
     );
 
-    // 2. Non-blocking background sync after first frame if authenticated & online
+    // 2. Non-blocking offline folder migration/reconciliation & background sync after first frame
+    if (services.enableBackgroundChecks) {
+      unawaited(() async {
+        try {
+          final changed = await services.downloads.reconcileOfflineFolder();
+          if (changed > 0 && mounted) {
+            await refreshLibrary();
+          }
+        } catch (_) {}
+      }());
+    }
     await _refreshCachedCloudAuth();
     if (!offlineMode && syncState.isAuthenticated) {
       if (purgedBench > 0 || repairedArtists > 0) {
@@ -1998,6 +2008,9 @@ class SonaController extends StateNotifier<SonaAppState> {
       unawaited(WindowThemeBridge.applyThemeMode(themeMode));
 
       await _refreshCachedCloudAuth();
+      try {
+        await services.downloads.reconcileOfflineFolder();
+      } catch (_) {}
       await refreshLibrary();
       if (!mounted || epoch != _authEpoch) return;
       state = state.copyWith(

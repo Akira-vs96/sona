@@ -4,7 +4,6 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
 import 'package:sona/core/audio/sona_stream_proxy.dart';
 import 'package:sona/core/audio/stream_diagnostics_log.dart';
 import 'package:sona/core/database/app_database.dart';
@@ -12,6 +11,7 @@ import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/sources/artwork_cache.dart';
 import 'package:sona/core/sources/music_source.dart';
 import 'package:sona/core/sources/native_http_post.dart';
+import 'package:sona/core/sources/offline_storage.dart';
 
 /// Parsed HLS `.m3u8` playlist (either master variants or ordered media segments).
 class HlsPlaylist {
@@ -116,14 +116,17 @@ class DownloadManager {
     this.chunkSizeBytes = 512 * 1024,
     this.chunkTimeout = const Duration(seconds: 8),
     StreamDiagnosticsLog? diagnostics,
+    SonaOfflineStorage? offlineStorage,
   })  : _dio = dio ?? Dio(),
         _rangeFetcher = rangeFetcher ?? nativeFetchRange,
         _textFetcher = textFetcher ?? nativeGetText,
         _useNativeTransport = useNativeTransport ?? (dio == null || rangeFetcher != null),
-        _diagnostics = diagnostics ?? StreamDiagnosticsLog.instance;
+        _diagnostics = diagnostics ?? StreamDiagnosticsLog.instance,
+        offlineStorage = offlineStorage ?? SonaOfflineStorage();
 
   final SonaDatabase db;
   final MusicSource musicSource;
+  final SonaOfflineStorage offlineStorage;
   final Dio _dio;
   final ProxyRangeFetcher _rangeFetcher;
   final ProxyTextFetcher _textFetcher;
@@ -142,15 +145,20 @@ class DownloadManager {
 
   void setCacheDirForTest(String? path) {
     _cacheDirPath = path;
+    offlineStorage.setRootDirForTest(path);
   }
 
   Future<String> getCacheDirectory() async {
     if (_cacheDirPath != null) return _cacheDirPath!;
-    final base = await getApplicationSupportDirectory();
-    final dir = Directory(p.join(base.path, 'offline_cache'));
-    await dir.create(recursive: true);
-    _cacheDirPath = dir.path;
-    return dir.path;
+    final dirPath = await offlineStorage.getOfflineDirectory();
+    _cacheDirPath = dirPath;
+    return dirPath;
+  }
+
+  Future<int> reconcileOfflineFolder() async {
+    final migrated = await offlineStorage.migrateLegacyCache(db);
+    final restored = await offlineStorage.reconcilePersistentOfflineFolder(db);
+    return migrated + restored;
   }
 
   String _friendlyFailureReason(Object e) {
@@ -223,7 +231,6 @@ class DownloadManager {
       }
 
       final cacheDir = await getCacheDirectory();
-      final safeId = track.id.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
       final excludedRoutes = <String>{};
       Object? lastError;
       String? savedPath;
@@ -270,7 +277,8 @@ class DownloadManager {
                 'WAV' => 'wav',
                 _ => 'webm',
               };
-        final outPath = p.join(cacheDir, '$safeId.$ext');
+        final stagingName = SonaOfflineStorage.buildSafeFilename(track, ext);
+        final outPath = p.join(cacheDir, stagingName);
         final tmpPath = '$outPath.part';
 
         try {
@@ -301,8 +309,6 @@ class DownloadManager {
               );
             }
           }
-          await tmpFile.rename(outPath);
-
           // Persist honest resolved codec/bitrate metadata only after a valid download.
           final updatedTrack = track.copyWith(
             format: resolved.codec,
@@ -310,7 +316,15 @@ class DownloadManager {
             sampleRate: resolved.sampleRate ?? track.sampleRate,
           );
           await db.upsertTrack(updatedTrack);
-          savedPath = outPath;
+          final savedEntry = await offlineStorage.saveCompletedDownload(
+            track: updatedTrack,
+            tempPath: tmpPath,
+            ext: ext,
+            fileSizeBytes: size,
+          );
+          savedPath = (savedEntry.contentUri != null && savedEntry.contentUri!.isNotEmpty)
+              ? savedEntry.contentUri!
+              : outPath;
           savedSize = size;
           break;
         } catch (e) {
@@ -679,17 +693,7 @@ class DownloadManager {
   }
 
   Future<void> clearCache() async {
-    final cacheDir = await getCacheDirectory();
-    final dir = Directory(cacheDir);
-    if (await dir.exists()) {
-      await for (final entity in dir.list()) {
-        if (entity is File) {
-          try {
-            await entity.delete();
-          } catch (_) {}
-        }
-      }
-    }
+    await offlineStorage.clearManagedOfflineFiles();
     await ArtworkCache.clear();
     final tracks = await db.getDownloadedTracks();
     for (final t in tracks) {

@@ -128,7 +128,10 @@ void main() {
     expect(task?.downloadedBytes, fullBytes.length);
     expect(source.invalidated, contains('ios'));
 
-    final outFile = File('${tempDir.path}/yt_high_enough.opus');
+    final savedTrack = (await db.getDownloadedTracks()).firstWhere((t) => t.id == track.id);
+    expect(savedTrack.cachedPath, isNotNull);
+    expect(savedTrack.cachedPath!.endsWith('[yt_high_enough].opus'), isTrue);
+    final outFile = File(savedTrack.cachedPath!);
     expect(await outFile.exists(), isTrue);
     expect(await outFile.readAsBytes(), equals(fullBytes));
 
