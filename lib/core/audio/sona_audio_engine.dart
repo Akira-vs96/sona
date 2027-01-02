@@ -103,27 +103,38 @@ class SonaAudioEngine {
   static String? _cachedAndroidCaBundlePath;
 
   static String? _ensureAndroidCaBundle() {
-    if (_cachedAndroidCaBundlePath != null && File(_cachedAndroidCaBundlePath!).existsSync()) {
-      return _cachedAndroidCaBundlePath;
+    if (_cachedAndroidCaBundlePath != null) {
+      final cached = File(_cachedAndroidCaBundlePath!);
+      if (cached.existsSync() && cached.lengthSync() > 0) {
+        return _cachedAndroidCaBundlePath;
+      }
     }
     try {
-      final caDir = Directory('/system/etc/security/cacerts');
-      if (!caDir.existsSync()) return null;
-      final bundle = File('${Directory.systemTemp.path}/sona_android_ca_bundle.pem');
+      const caDirPaths = [
+        '/apex/com.android.conscrypt/cacerts',
+        '/system/etc/security/cacerts',
+      ];
       final buf = StringBuffer();
-      for (final entity in caDir.listSync()) {
-        if (entity is! File) continue;
-        try {
-          final text = entity.readAsStringSync();
-          final begin = text.indexOf('-----BEGIN CERTIFICATE-----');
-          final end = text.indexOf('-----END CERTIFICATE-----');
-          if (begin >= 0 && end > begin) {
-            buf.writeln(text.substring(begin, end + '-----END CERTIFICATE-----'.length));
-          }
-        } catch (_) {}
+      for (final dirPath in caDirPaths) {
+        final caDir = Directory(dirPath);
+        if (!caDir.existsSync()) continue;
+        for (final entity in caDir.listSync()) {
+          if (entity is! File) continue;
+          try {
+            final text = entity.readAsStringSync(encoding: latin1);
+            final begin = text.indexOf('-----BEGIN CERTIFICATE-----');
+            final end = text.indexOf('-----END CERTIFICATE-----');
+            if (begin >= 0 && end > begin) {
+              buf.writeln(text.substring(begin, end + '-----END CERTIFICATE-----'.length));
+            }
+          } catch (_) {}
+        }
+        if (buf.isNotEmpty) break;
       }
       if (buf.isEmpty) return null;
+      final bundle = File('${Directory.systemTemp.path}/sona_android_ca_bundle.pem');
       bundle.writeAsStringSync(buf.toString(), flush: true);
+      if (!bundle.existsSync() || bundle.lengthSync() == 0) return null;
       _cachedAndroidCaBundlePath = bundle.path;
       return bundle.path;
     } catch (_) {

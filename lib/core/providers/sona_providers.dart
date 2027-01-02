@@ -1904,6 +1904,9 @@ class SonaController extends StateNotifier<SonaAppState> {
     services.cloud.cancelUpload(trackId);
   }
 
+  Future<void> cancelDownload(String trackId) =>
+      services.downloads.cancelDownload(trackId);
+
   Future<void> login({
     required String serverUrl,
     required String email,

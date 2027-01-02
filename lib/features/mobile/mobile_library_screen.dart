@@ -591,6 +591,13 @@ class _MobileLibraryScreenState extends ConsumerState<MobileLibraryScreen> {
                                           color: t.status == 'completed' ? p.statusGreen : p.textSecondary,
                                         ),
                                       ),
+                                      if (t.status == 'queued' || t.status == 'downloading')
+                                        IconButton(
+                                          tooltip: 'Отменить загрузку',
+                                          icon: Icon(Icons.close, size: 15, color: p.textSecondary),
+                                          visualDensity: VisualDensity.compact,
+                                          onPressed: () => controller.cancelDownload(t.trackId),
+                                        ),
                                     ],
                                   ),
                                   const SizedBox(height: 8),
