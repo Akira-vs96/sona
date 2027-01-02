@@ -63,7 +63,6 @@ class SonaAudioEngine {
   final List<StreamSubscription<dynamic>> _subs = [];
   Timer? _progressTimer;
   Timer? _sleepTimer;
-  Timer? _crossfadeTimer;
   Timer? _persistDebounceTimer;
   Timer? _preResolveTimer;
   Timer? _eqApplyDebounceTimer;
@@ -100,6 +99,48 @@ class SonaAudioEngine {
       'Не удалось загрузить этот трек. Попробуйте позже или выберите другую версию';
   static const String kAllQueueTracksUnavailableMessage =
       'Не удалось воспроизвести очередь — все треки недоступны';
+
+  static String? _cachedAndroidCaBundlePath;
+
+  static String? _ensureAndroidCaBundle() {
+    if (_cachedAndroidCaBundlePath != null) {
+      final cached = File(_cachedAndroidCaBundlePath!);
+      if (cached.existsSync() && cached.lengthSync() > 0) {
+        return _cachedAndroidCaBundlePath;
+      }
+    }
+    try {
+      const caDirPaths = [
+        '/apex/com.android.conscrypt/cacerts',
+        '/system/etc/security/cacerts',
+      ];
+      final buf = StringBuffer();
+      for (final dirPath in caDirPaths) {
+        final caDir = Directory(dirPath);
+        if (!caDir.existsSync()) continue;
+        for (final entity in caDir.listSync()) {
+          if (entity is! File) continue;
+          try {
+            final text = entity.readAsStringSync(encoding: latin1);
+            final begin = text.indexOf('-----BEGIN CERTIFICATE-----');
+            final end = text.indexOf('-----END CERTIFICATE-----');
+            if (begin >= 0 && end > begin) {
+              buf.writeln(text.substring(begin, end + '-----END CERTIFICATE-----'.length));
+            }
+          } catch (_) {}
+        }
+        if (buf.isNotEmpty) break;
+      }
+      if (buf.isEmpty) return null;
+      final bundle = File('${Directory.systemTemp.path}/sona_android_ca_bundle.pem');
+      bundle.writeAsStringSync(buf.toString(), flush: true);
+      if (!bundle.existsSync() || bundle.lengthSync() == 0) return null;
+      _cachedAndroidCaBundlePath = bundle.path;
+      return bundle.path;
+    } catch (_) {
+      return null;
+    }
+  }
 
   /// Converts user volume (`0.0..1.0`) and preamp gain (`-12.0..+12.0 dB`) into
   /// libmpv's cubic softvol percent (`0.0..200.0`, where `dB = 60 * log10(vol/100)`).
@@ -469,7 +510,10 @@ class SonaAudioEngine {
 
       final sh = settings['audio_shuffle'];
       if (sh != null) {
-        shuffle.value = sh == '1';
+        final nextShuffle = sh == '1';
+        if (shuffle.value != nextShuffle) {
+          _applyShuffleOrder(nextShuffle);
+        }
       }
       queueMode.value = SonaQueueMode.fromFlags(repeatMode.value, shuffle.value);
 
@@ -477,6 +521,7 @@ class SonaAudioEngine {
     } finally {
       _isRestoring = false;
     }
+    _clearPreResolvedStream();
     _emitQueueState(persist: false, updatePreResolve: false);
     _notifyMetadataChanged();
   }
@@ -760,7 +805,17 @@ class SonaAudioEngine {
         unawaited(platform.setProperty('network-timeout', '8'));
         unawaited(platform.setProperty('hls-bitrate', 'max'));
         if (Platform.isAndroid) {
-          unawaited(platform.setProperty('tls-verify', 'no'));
+          // Verify TLS certificates using a combined PEM bundle built from Android
+          // system trust store (`/system/etc/security/cacerts`). Fall back to disabling
+          // verification only if system certs are unreadable (logged explicitly).
+          final caFile = _ensureAndroidCaBundle();
+          if (caFile != null) {
+            unawaited(platform.setProperty('tls-ca-file', caFile));
+            unawaited(platform.setProperty('tls-verify', 'yes'));
+          } else {
+            debugPrint('SonaAudioEngine: Android CA bundle unavailable; TLS verify disabled');
+            unawaited(platform.setProperty('tls-verify', 'no'));
+          }
         }
         unawaited(platform.setProperty(
           'demuxer-lavf-o',
@@ -1086,7 +1141,24 @@ class SonaAudioEngine {
     if (localUri != null && localUri.isNotEmpty && File(localUri).existsSync()) {
       return;
     }
-    if (candidate.sourceType == TrackSourceType.local && !candidate.cloudSynced) {
+    final SonaTrack resolveTarget = (candidate.sourceType == TrackSourceType.local &&
+            !candidate.cloudSynced &&
+            candidate.matchedOnlineId != null &&
+            candidate.matchedOnlineId!.isNotEmpty)
+        ? SonaTrack(
+            id: candidate.matchedOnlineId!,
+            sourceType: TrackSourceType.online,
+            title: candidate.title,
+            artist: candidate.artist,
+            album: candidate.album,
+            durationMs: candidate.durationMs,
+            format: candidate.format,
+            artworkUrl: candidate.artworkUrl,
+          )
+        : candidate;
+    if (candidate.sourceType == TrackSourceType.local &&
+        !candidate.cloudSynced &&
+        resolveTarget.sourceType == TrackSourceType.local) {
       return;
     }
     final q = streamingQuality.value;
@@ -1102,7 +1174,7 @@ class SonaAudioEngine {
       if (candidate.cloudSynced && onResolveCloudStream != null) {
         resolved = await onResolveCloudStream!(candidate);
       } else {
-        resolved = await musicSource.resolveStream(candidate, q);
+        resolved = await musicSource.resolveStream(resolveTarget, q);
       }
       if (resolved != null && resolved.url.isNotEmpty && peekNextTrack()?.id == candidate.id) {
         _preResolvedTrackId = candidate.id;
@@ -1177,9 +1249,23 @@ class SonaAudioEngine {
         if (track.cloudSynced && onResolveCloudStream != null) {
           resolved = await onResolveCloudStream!(track);
         } else {
-          musicSource.invalidateStreamCache(track, failedRoute: failedRoute);
+          final resolveTarget = (track.sourceType == TrackSourceType.local &&
+                  track.matchedOnlineId != null &&
+                  track.matchedOnlineId!.isNotEmpty)
+              ? SonaTrack(
+                  id: track.matchedOnlineId!,
+                  sourceType: TrackSourceType.online,
+                  title: track.title,
+                  artist: track.artist,
+                  album: track.album,
+                  durationMs: track.durationMs,
+                  format: track.format,
+                  artworkUrl: track.artworkUrl,
+                )
+              : track;
+          musicSource.invalidateStreamCache(resolveTarget, failedRoute: failedRoute);
           resolved = await musicSource.resolveStream(
-            track,
+            resolveTarget,
             streamingQuality.value,
             excludeRoutes: Set<String>.from(_failedStreamRoutes),
           );
@@ -1336,12 +1422,22 @@ class SonaAudioEngine {
     }
 
     if (replaceQueue != null) {
-      final builtItems = replaceQueue.map((t) => _newQueueItem(t)).toList(growable: false);
-      _originalQueueItems = List<QueueItem>.unmodifiable(builtItems);
-      final targetOrigIdx = (queueIndex != null && queueIndex >= 0 && queueIndex < builtItems.length)
+      final rawItems = replaceQueue.map((t) => _newQueueItem(t)).toList(growable: true);
+      final foundIdx = (queueIndex != null && queueIndex >= 0 && queueIndex < rawItems.length)
           ? queueIndex
-          : builtItems.indexWhere((e) => e.track.id == track.id);
-      final targetItem = targetOrigIdx >= 0 ? builtItems[targetOrigIdx] : _newQueueItem(track);
+          : rawItems.indexWhere((e) => e.track.id == track.id);
+      final QueueItem targetItem;
+      final int targetOrigIdx;
+      if (foundIdx >= 0) {
+        targetItem = rawItems[foundIdx];
+        targetOrigIdx = foundIdx;
+      } else {
+        targetItem = _newQueueItem(track);
+        rawItems.insert(0, targetItem);
+        targetOrigIdx = 0;
+      }
+      final builtItems = List<QueueItem>.unmodifiable(rawItems);
+      _originalQueueItems = builtItems;
       if (shuffle.value && builtItems.length > 1) {
         final shuffled = _fisherYatesShuffleItems(
           builtItems,
@@ -1350,8 +1446,8 @@ class SonaAudioEngine {
         queueItems.value = List<QueueItem>.unmodifiable(shuffled);
         currentIndex.value = 0;
       } else {
-        queueItems.value = List<QueueItem>.unmodifiable(builtItems);
-        currentIndex.value = targetOrigIdx >= 0 ? targetOrigIdx : 0;
+        queueItems.value = builtItems;
+        currentIndex.value = targetOrigIdx;
       }
       _emitQueueState(persist: false, updatePreResolve: false, markTracksDirty: true);
     } else if (queueItems.value.isEmpty) {
@@ -1556,7 +1652,22 @@ class SonaAudioEngine {
     }
 
     if (resolvedOnline != null && _enableNativePlayer) {
-      targetUri = await _prepareProxyUriIfOnline(track, resolvedOnline);
+      final proxyTrack = (track.sourceType == TrackSourceType.local &&
+              !track.cloudSynced &&
+              effectiveTrack.matchedOnlineId != null &&
+              effectiveTrack.matchedOnlineId!.isNotEmpty)
+          ? SonaTrack(
+              id: effectiveTrack.matchedOnlineId!,
+              sourceType: TrackSourceType.online,
+              title: effectiveTrack.title,
+              artist: effectiveTrack.artist,
+              album: effectiveTrack.album,
+              durationMs: effectiveTrack.durationMs,
+              format: effectiveTrack.format,
+              artworkUrl: effectiveTrack.artworkUrl,
+            )
+          : track;
+      targetUri = await _prepareProxyUriIfOnline(proxyTrack, resolvedOnline);
       if (reqSeq != _playRequestSeq) return;
       if (targetUri.startsWith('http://127.0.0.1:')) {
         streamHeaders = const {};
@@ -1683,7 +1794,6 @@ class SonaAudioEngine {
     int reqSeq, {
     Map<String, String> headers = const {},
   }) async {
-    _crossfadeTimer?.cancel();
     final targetVol = _effectiveVolumePercent;
     final fadeMs = (crossfadeSeconds.value * 400).round().clamp(150, 1600);
     const steps = 6;
@@ -1876,6 +1986,13 @@ class SonaAudioEngine {
 
   void setShuffle(bool enabled) {
     if (shuffle.value == enabled) return;
+    _applyShuffleOrder(enabled);
+    _clearPreResolvedStream();
+    _emitQueueState(persist: true, updatePreResolve: true);
+    _notifyMetadataChanged();
+  }
+
+  void _applyShuffleOrder(bool enabled) {
     shuffle.value = enabled;
     final items = queueItems.value;
     final activeItemId = _currentQueueItemId;
@@ -1910,9 +2027,6 @@ class SonaAudioEngine {
                 : (queueItems.value.isNotEmpty ? 0 : -1));
       }
     }
-    _clearPreResolvedStream();
-    _emitQueueState(persist: true, updatePreResolve: true);
-    _notifyMetadataChanged();
   }
 
   void setRepeatMode(SonaRepeatMode mode) {
@@ -2283,19 +2397,16 @@ class SonaAudioEngine {
         duration: _lastKnownDuration,
       );
     }
+    _hasOpenedCurrentInPlayer = false;
     _clearPreResolvedStream();
     _emitQueueState(persist: true, updatePreResolve: true);
     _notifyMetadataChanged();
     if (snapshot.wasPlaying && snapshot.currentTrack != null) {
-      if (!_hasOpenedCurrentInPlayer) {
-        await playTrack(
-          snapshot.currentTrack!,
-          queueIndex: snapshot.currentIndex >= 0 ? snapshot.currentIndex : null,
-          initialPosition: snapshot.position,
-        );
-      } else {
-        await resume();
-      }
+      await playTrack(
+        snapshot.currentTrack!,
+        queueIndex: snapshot.currentIndex >= 0 ? snapshot.currentIndex : null,
+        initialPosition: snapshot.position,
+      );
     }
   }
 
@@ -2476,7 +2587,6 @@ class SonaAudioEngine {
     lifecycle.isUiActive.removeListener(_onUiActiveChanged);
     _progressTimer?.cancel();
     _sleepTimer?.cancel();
-    _crossfadeTimer?.cancel();
     _persistDebounceTimer?.cancel();
     _preResolveTimer?.cancel();
     _eqApplyDebounceTimer?.cancel();

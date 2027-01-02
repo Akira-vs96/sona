@@ -60,6 +60,7 @@ class SonaAppState {
   const SonaAppState({
     this.isInitialized = false,
     this.themeMode = SonaThemeMode.dark,
+    this.localeCode = 'system',
     this.offlineMode = false,
     this.autoCachePlayed = false,
     this.autoCleanupCloudAfterDownload = false,
@@ -103,6 +104,7 @@ class SonaAppState {
 
   final bool isInitialized;
   final SonaThemeMode themeMode;
+  final String localeCode; // 'system' | 'ru' | 'en'
   final bool offlineMode;
   final bool autoCachePlayed;
   final bool autoCleanupCloudAfterDownload;
@@ -174,6 +176,7 @@ class SonaAppState {
   SonaAppState copyWith({
     bool? isInitialized,
     SonaThemeMode? themeMode,
+    String? localeCode,
     bool? offlineMode,
     bool? autoCachePlayed,
     bool? autoCleanupCloudAfterDownload,
@@ -223,6 +226,7 @@ class SonaAppState {
     return SonaAppState(
       isInitialized: isInitialized ?? this.isInitialized,
       themeMode: themeMode ?? this.themeMode,
+      localeCode: localeCode ?? this.localeCode,
       offlineMode: offlineMode ?? this.offlineMode,
       autoCachePlayed: autoCachePlayed ?? this.autoCachePlayed,
       autoCleanupCloudAfterDownload:
@@ -430,6 +434,9 @@ class SonaController extends StateNotifier<SonaAppState> {
   final SonaServices services;
   String? _lastLyricsTrackId;
   int _toastSeq = 0;
+  int _authEpoch = 0;
+  int _searchSeq = 0;
+  int _albumSeq = 0;
   Timer? _autoSyncTimer;
   bool _isSyncRunning = false;
   bool _syncPending = false;
@@ -689,6 +696,8 @@ class SonaController extends StateNotifier<SonaAppState> {
       (m) => m.name == themeStr,
       orElse: () => SonaThemeMode.dark,
     );
+    final rawLocale = settings['app_locale'] ?? 'system';
+    final localeCode = (rawLocale == 'ru' || rawLocale == 'en') ? rawLocale : 'system';
     final offlineMode = settings['offline_mode'] == '1';
     final autoCache = settings['auto_cache'] == '1';
     final autoCleanupCloud = settings['cloud_auto_cleanup_after_download'] == '1';
@@ -706,6 +715,7 @@ class SonaController extends StateNotifier<SonaAppState> {
     state = state.copyWith(
       isInitialized: true,
       themeMode: themeMode,
+      localeCode: localeCode,
       offlineMode: offlineMode,
       autoCachePlayed: autoCache,
       autoCleanupCloudAfterDownload: autoCleanupCloud,
@@ -722,7 +732,17 @@ class SonaController extends StateNotifier<SonaAppState> {
       remotePlaybackOffer: _parseRemotePlaybackOffer(settings, syncState.currentDeviceId),
     );
 
-    // 2. Non-blocking background sync after first frame if authenticated & online
+    // 2. Non-blocking offline folder migration/reconciliation & background sync after first frame
+    if (services.enableBackgroundChecks) {
+      unawaited(() async {
+        try {
+          final changed = await services.downloads.reconcileOfflineFolder();
+          if (changed > 0 && mounted) {
+            await refreshLibrary();
+          }
+        } catch (_) {}
+      }());
+    }
     await _refreshCachedCloudAuth();
     if (!offlineMode && syncState.isAuthenticated) {
       if (purgedBench > 0 || repairedArtists > 0) {
@@ -733,6 +753,7 @@ class SonaController extends StateNotifier<SonaAppState> {
     }
     if (!offlineMode && services.enableBackgroundChecks) {
       Future<void>.delayed(const Duration(seconds: 2), () {
+        if (!mounted) return;
         if (!state.offlineMode) {
           unawaited(checkForUpdates(manual: false));
         }
@@ -741,9 +762,10 @@ class SonaController extends StateNotifier<SonaAppState> {
   }
 
   Future<void> checkForUpdates({bool manual = false}) async {
-    if (state.isCheckingUpdate) return;
+    if (!mounted || state.isCheckingUpdate) return;
     state = state.copyWith(isCheckingUpdate: true, clearUpdateError: true);
     final res = await services.updater.checkForUpdate();
+    if (!mounted) return;
     if (res.errorMessage != null) {
       state = state.copyWith(isCheckingUpdate: false, updateError: res.errorMessage);
       if (manual) {
@@ -1177,10 +1199,12 @@ class SonaController extends StateNotifier<SonaAppState> {
   }
 
   Future<void> search(String query) async {
+    final seq = ++_searchSeq;
     final trimmed = query.trim();
     state = state.copyWith(searchQuery: trimmed, isSearching: true);
 
     final localTracks = await services.db.searchLocalTracks(trimmed, filter: state.sourceFilter);
+    if (!mounted || seq != _searchSeq) return;
     final localPlaylists = trimmed.isEmpty
         ? const <SonaRemotePlaylist>[]
         : state.playlists
@@ -1258,6 +1282,7 @@ class SonaController extends StateNotifier<SonaAppState> {
       }
     }
 
+    if (!mounted || seq != _searchSeq) return;
     state = state.copyWith(
       isSearching: false,
       searchResults: SearchResults(
@@ -1288,6 +1313,13 @@ class SonaController extends StateNotifier<SonaAppState> {
     if (state.searchQuery.isNotEmpty) {
       unawaited(search(state.searchQuery));
     }
+  }
+
+  Future<void> setLocaleCode(String code) async {
+    final normalized = (code == 'ru' || code == 'en') ? code : 'system';
+    await services.db.setSetting('app_locale', normalized);
+    state = state.copyWith(localeCode: normalized);
+    _scheduleAutoSync();
   }
 
   Future<void> setOfflineMode(bool enabled) async {
@@ -1452,6 +1484,7 @@ class SonaController extends StateNotifier<SonaAppState> {
   }
 
   Future<void> openAlbum(SonaAlbum album, {bool navigateDesktopRoute = true}) async {
+    final seq = ++_albumSeq;
     final localMatches = state.tracks
         .where((t) => t.album.toLowerCase() == album.title.toLowerCase())
         .toList();
@@ -1474,6 +1507,7 @@ class SonaController extends StateNotifier<SonaAppState> {
             album.id.startsWith('RDCLAK'))) {
       try {
         final remote = await services.musicSource.getAlbumTracks(album.id);
+        if (!mounted || seq != _albumSeq) return;
         final seen = <String>{};
         final merged = <SonaTrack>[];
         for (final t in [...localMatches, ...remote]) {
@@ -1484,6 +1518,7 @@ class SonaController extends StateNotifier<SonaAppState> {
           isLoadingAlbum: false,
         );
       } catch (_) {
+        if (!mounted || seq != _albumSeq) return;
         state = state.copyWith(isLoadingAlbum: false);
         showToast('Не удалось загрузить треки альбома', isError: true);
       }
@@ -1632,12 +1667,6 @@ class SonaController extends StateNotifier<SonaAppState> {
           await File(targetPath).writeAsString(content, encoding: utf8);
         }
         showToast('Плейлист экспортирован ($fileName)', isSuccess: true);
-      } else if (isMobile) {
-        // Fallback if mobile picker returns null after cancel or unsupported save dialog
-        final dir = await getApplicationDocumentsDirectory();
-        final fallback = File(p.join(dir.path, fileName));
-        await fallback.writeAsString(content, encoding: utf8);
-        showToast('Сохранено в документы: $fileName', isSuccess: true);
       }
     } catch (e) {
       showToast('Ошибка экспорта: $e', isError: true);
@@ -1875,6 +1904,9 @@ class SonaController extends StateNotifier<SonaAppState> {
     services.cloud.cancelUpload(trackId);
   }
 
+  Future<void> cancelDownload(String trackId) =>
+      services.downloads.cancelDownload(trackId);
+
   Future<void> login({
     required String serverUrl,
     required String email,
@@ -1889,6 +1921,7 @@ class SonaController extends StateNotifier<SonaAppState> {
         password: password,
         register: register,
       );
+      _authEpoch++;
       state = state.copyWith(sync: next);
       await _refreshCachedCloudAuth();
       await syncNow();
@@ -1902,6 +1935,7 @@ class SonaController extends StateNotifier<SonaAppState> {
   }
 
   Future<void> logout() async {
+    _authEpoch++;
     _autoSyncTimer?.cancel();
     _autoSyncTimer = null;
     await services.sync.logout();
@@ -1921,6 +1955,7 @@ class SonaController extends StateNotifier<SonaAppState> {
       return;
     }
     _isSyncRunning = true;
+    final epoch = _authEpoch;
     state = state.copyWith(sync: state.sync.copyWith(isSyncing: true, error: null));
     try {
       final curTrack = services.audio.currentTrack.value;
@@ -1971,12 +2006,14 @@ class SonaController extends StateNotifier<SonaAppState> {
       }
 
       final next = await services.sync.syncDelta(state.sync, localPlaybackState: localPs);
+      if (!mounted || epoch != _authEpoch) return;
       if (localPs != null) {
         _lastPlaybackStatePushedAt = DateTime.now();
         _playbackStateDirty = false;
       }
 
       final settings = await services.db.getAllSettings();
+      if (!mounted || epoch != _authEpoch) return;
       final themeStr = settings['theme_mode'] ?? state.themeMode.name;
       final themeMode = SonaThemeMode.values.firstWhere(
         (m) => m.name == themeStr,
@@ -1988,7 +2025,11 @@ class SonaController extends StateNotifier<SonaAppState> {
       unawaited(WindowThemeBridge.applyThemeMode(themeMode));
 
       await _refreshCachedCloudAuth();
+      try {
+        await services.downloads.reconcileOfflineFolder();
+      } catch (_) {}
       await refreshLibrary();
+      if (!mounted || epoch != _authEpoch) return;
       state = state.copyWith(
         sync: next,
         themeMode: themeMode,
@@ -2002,6 +2043,7 @@ class SonaController extends StateNotifier<SonaAppState> {
         showToast('Синхронизация завершена', isSuccess: true);
       }
     } on SyncUnauthorizedException catch (e) {
+      if (!mounted || epoch != _authEpoch) return;
       _autoSyncTimer?.cancel();
       _autoSyncTimer = null;
       _cachedCloudJwt = null;

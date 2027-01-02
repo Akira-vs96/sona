@@ -142,7 +142,9 @@ class _DesktopLibraryScreenState extends ConsumerState<DesktopLibraryScreen> {
                     SizedBox(
                       width: 170,
                       child: LinearProgressIndicator(
-                        value: (cacheUsedGb / cacheLimitGb).clamp(0.0, 1.0),
+                        value: cacheLimitGb <= 0
+                            ? 0.0
+                            : (cacheUsedGb / cacheLimitGb).clamp(0.0, 1.0),
                         backgroundColor: p.border,
                         color: p.accent,
                         minHeight: 3,
@@ -575,6 +577,13 @@ class _DesktopLibraryScreenState extends ConsumerState<DesktopLibraryScreen> {
                               color: t.status == 'completed' ? p.statusGreen : p.textSecondary,
                             ),
                           ),
+                          if (t.status == 'queued' || t.status == 'downloading')
+                            IconButton(
+                              tooltip: 'Отменить загрузку',
+                              icon: Icon(Icons.close, size: 15, color: p.textSecondary),
+                              visualDensity: VisualDensity.compact,
+                              onPressed: () => controller.cancelDownload(t.trackId),
+                            ),
                         ],
                       ),
                       const SizedBox(height: 8),

@@ -8,24 +8,71 @@ struct _MyApplication {
   GtkApplication parent_instance;
   char** dart_entrypoint_arguments;
   FlMethodChannel* theme_channel;
+  GtkCssProvider* css_provider;
+  FlView* fl_view;
 };
+
+static const gchar* kDarkCss =
+    "window, headerbar, .titlebar {"
+    "  background-color: #141418;"
+    "  background-image: none;"
+    "  color: #F4F4F6;"
+    "  border-color: #25252B;"
+    "}";
+
+static const gchar* kLightCss =
+    "window, headerbar, .titlebar {"
+    "  background-color: #F5F5F7;"
+    "  background-image: none;"
+    "  color: #141418;"
+    "  border-color: #D9D9E0;"
+    "}";
+
+static void apply_window_theme(MyApplication* self, const gchar* mode) {
+  GtkSettings* settings = gtk_settings_get_default();
+  GdkScreen* screen = gdk_screen_get_default();
+  bool is_light = strcmp(mode, "light") == 0;
+  bool is_system = strcmp(mode, "system") == 0;
+
+  if (settings != nullptr) {
+    if (is_light) {
+      g_object_set(settings, "gtk-application-prefer-dark-theme", FALSE, nullptr);
+    } else if (is_system) {
+      gtk_settings_reset_property(settings, "gtk-application-prefer-dark-theme");
+    } else {
+      g_object_set(settings, "gtk-application-prefer-dark-theme", TRUE, nullptr);
+    }
+  }
+
+  if (self->css_provider != nullptr && screen != nullptr) {
+    if (is_system) {
+      gtk_style_context_remove_provider_for_screen(
+          screen, GTK_STYLE_PROVIDER(self->css_provider));
+    } else {
+      gtk_css_provider_load_from_data(
+          self->css_provider, is_light ? kLightCss : kDarkCss, -1, nullptr);
+      gtk_style_context_add_provider_for_screen(
+          screen, GTK_STYLE_PROVIDER(self->css_provider),
+          GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
+  }
+
+  if (self->fl_view != nullptr) {
+    GdkRGBA bg;
+    gdk_rgba_parse(&bg, is_light ? "#F5F5F7" : "#0F0F12");
+    fl_view_set_background_color(self->fl_view, &bg);
+  }
+}
 
 static void theme_method_call_cb(FlMethodChannel* channel,
                                  FlMethodCall* method_call,
                                  gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
   const gchar* method = fl_method_call_get_name(method_call);
   if (strcmp(method, "setThemeMode") == 0) {
     FlValue* args = fl_method_call_get_args(method_call);
-    GtkSettings* settings = gtk_settings_get_default();
-    if (settings != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_STRING) {
-      const gchar* mode = fl_value_get_string(args);
-      if (strcmp(mode, "light") == 0) {
-        g_object_set(settings, "gtk-application-prefer-dark-theme", FALSE, nullptr);
-      } else if (strcmp(mode, "system") == 0) {
-        gtk_settings_reset_property(settings, "gtk-application-prefer-dark-theme");
-      } else {
-        g_object_set(settings, "gtk-application-prefer-dark-theme", TRUE, nullptr);
-      }
+    if (fl_value_get_type(args) == FL_VALUE_TYPE_STRING) {
+      apply_window_theme(self, fl_value_get_string(args));
     }
     g_autoptr(FlMethodResponse) response =
         FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
@@ -53,19 +100,11 @@ static void my_application_activate(GApplication* application) {
     g_object_set(gtk_settings, "gtk-application-prefer-dark-theme", TRUE, nullptr);
   }
 
-  GtkCssProvider* css_provider = gtk_css_provider_new();
-  const gchar* dark_css =
-      "window, headerbar, .titlebar {"
-      "  background-color: #141418;"
-      "  background-image: none;"
-      "  color: #F4F4F6;"
-      "  border-color: #25252B;"
-      "}";
-  gtk_css_provider_load_from_data(css_provider, dark_css, -1, nullptr);
+  self->css_provider = gtk_css_provider_new();
+  gtk_css_provider_load_from_data(self->css_provider, kDarkCss, -1, nullptr);
   gtk_style_context_add_provider_for_screen(
-      gdk_screen_get_default(), GTK_STYLE_PROVIDER(css_provider),
+      gdk_screen_get_default(), GTK_STYLE_PROVIDER(self->css_provider),
       GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-  g_object_unref(css_provider);
 
   GtkWindow* window =
       GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
@@ -77,6 +116,7 @@ static void my_application_activate(GApplication* application) {
       project, self->dart_entrypoint_arguments);
 
   FlView* view = fl_view_new(project);
+  self->fl_view = view;
   GdkRGBA background_color;
   gdk_rgba_parse(&background_color, "#0F0F12");
   fl_view_set_background_color(view, &background_color);
@@ -145,6 +185,7 @@ static void my_application_shutdown(GApplication* application) {
 static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
   g_clear_object(&self->theme_channel);
+  g_clear_object(&self->css_provider);
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
 }

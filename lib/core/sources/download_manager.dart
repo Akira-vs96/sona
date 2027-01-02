@@ -1,10 +1,10 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
 import 'package:sona/core/audio/sona_stream_proxy.dart';
 import 'package:sona/core/audio/stream_diagnostics_log.dart';
 import 'package:sona/core/database/app_database.dart';
@@ -12,6 +12,7 @@ import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/sources/artwork_cache.dart';
 import 'package:sona/core/sources/music_source.dart';
 import 'package:sona/core/sources/native_http_post.dart';
+import 'package:sona/core/sources/offline_storage.dart';
 
 /// Parsed HLS `.m3u8` playlist (either master variants or ordered media segments).
 class HlsPlaylist {
@@ -116,14 +117,17 @@ class DownloadManager {
     this.chunkSizeBytes = 512 * 1024,
     this.chunkTimeout = const Duration(seconds: 8),
     StreamDiagnosticsLog? diagnostics,
+    SonaOfflineStorage? offlineStorage,
   })  : _dio = dio ?? Dio(),
         _rangeFetcher = rangeFetcher ?? nativeFetchRange,
         _textFetcher = textFetcher ?? nativeGetText,
         _useNativeTransport = useNativeTransport ?? (dio == null || rangeFetcher != null),
-        _diagnostics = diagnostics ?? StreamDiagnosticsLog.instance;
+        _diagnostics = diagnostics ?? StreamDiagnosticsLog.instance,
+        offlineStorage = offlineStorage ?? SonaOfflineStorage();
 
   final SonaDatabase db;
   final MusicSource musicSource;
+  final SonaOfflineStorage offlineStorage;
   final Dio _dio;
   final ProxyRangeFetcher _rangeFetcher;
   final ProxyTextFetcher _textFetcher;
@@ -136,21 +140,96 @@ class DownloadManager {
   Future<SonaTrack?> Function(SonaTrack track)? onAutoMatchLocalTrack;
 
   static const int _maxFailoverAttempts = 8;
+  static const int maxConcurrent = 3;
 
   final ValueNotifier<Map<String, DownloadTaskState>> tasks = ValueNotifier(const {});
+  final List<_QueuedDownload> _pendingQueue = [];
+  final Set<String> _activeTrackIds = {};
+  final Set<String> _cancelledTrackIds = {};
+  final Map<String, CancelToken> _cancelTokens = {};
   String? _cacheDirPath;
+
+  /// Detects the best container extension for an HLS stream (`m4a`/`mp4` for fMP4/AAC, `ts` otherwise).
+  static String detectHlsExtension({
+    required String url,
+    String? mimeType,
+    bool hasExtXMap = false,
+    List<int>? firstBytes,
+  }) {
+    final lowerUrl = url.toLowerCase();
+    final lowerMime = (mimeType ?? '').toLowerCase();
+    if (hasExtXMap ||
+        lowerUrl.contains('.m4s') ||
+        lowerUrl.contains('.m4a') ||
+        lowerMime.contains('mp4')) {
+      return 'm4a';
+    }
+    if (lowerUrl.contains('.aac') || lowerMime.contains('aac')) {
+      return 'm4a';
+    }
+    if (firstBytes != null && firstBytes.length >= 8) {
+      final box = String.fromCharCodes(firstBytes.sublist(4, 8));
+      if (box == 'ftyp' || box == 'moof' || box == 'styp') {
+        return 'm4a';
+      }
+    }
+    return 'ts';
+  }
+
+  /// Cancels a queued or active download, cleaning up any `.part` temp files.
+  Future<void> cancelDownload(String trackId) async {
+    _cancelledTrackIds.add(trackId);
+    final removed = _pendingQueue.where((q) => q.track.id == trackId).toList();
+    _pendingQueue.removeWhere((q) => q.track.id == trackId);
+    for (final q in removed) {
+      if (!q.completer.isCompleted) q.completer.complete();
+    }
+    final token = _cancelTokens.remove(trackId);
+    if (token != null && !token.isCancelled) {
+      token.cancel('Cancelled by user');
+    }
+    final next = Map<String, DownloadTaskState>.from(tasks.value);
+    next.remove(trackId);
+    tasks.value = next;
+    try {
+      final dir = Directory(await getCacheDirectory());
+      if (await dir.exists()) {
+        final safeId = SonaOfflineStorage.sanitizeId(trackId);
+        await for (final entity in dir.list()) {
+          if (entity is File &&
+              entity.path.endsWith('.part') &&
+              p.basename(entity.path).contains('[$safeId]')) {
+            try {
+              await entity.delete();
+            } catch (_) {}
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  void _checkCancelled(String trackId) {
+    if (_cancelledTrackIds.contains(trackId)) {
+      throw const _DownloadCancelledException();
+    }
+  }
 
   void setCacheDirForTest(String? path) {
     _cacheDirPath = path;
+    offlineStorage.setRootDirForTest(path);
   }
 
   Future<String> getCacheDirectory() async {
     if (_cacheDirPath != null) return _cacheDirPath!;
-    final base = await getApplicationSupportDirectory();
-    final dir = Directory(p.join(base.path, 'offline_cache'));
-    await dir.create(recursive: true);
-    _cacheDirPath = dir.path;
-    return dir.path;
+    final dirPath = await offlineStorage.getOfflineDirectory();
+    _cacheDirPath = dirPath;
+    return dirPath;
+  }
+
+  Future<int> reconcileOfflineFolder() async {
+    final migrated = await offlineStorage.migrateLegacyCache(db);
+    final restored = await offlineStorage.reconcilePersistentOfflineFolder(db);
+    return migrated + restored;
   }
 
   String _friendlyFailureReason(Object e) {
@@ -185,7 +264,58 @@ class DownloadManager {
     if (current != null && (current.status == 'downloading' || current.status == 'queued')) {
       return;
     }
+    _cancelledTrackIds.remove(track.id);
 
+    final completer = Completer<void>();
+    _pendingQueue.add(_QueuedDownload(
+      track: track,
+      quality: quality,
+      maxCacheBytes: maxCacheBytes,
+      completer: completer,
+    ));
+    if (_activeTrackIds.length >= maxConcurrent) {
+      _updateTask(DownloadTaskState(
+        trackId: track.id,
+        title: track.title,
+        artist: track.artist,
+        status: 'queued',
+        progress: 0.0,
+      ));
+    }
+    _pumpQueue();
+    return completer.future;
+  }
+
+  void _pumpQueue() {
+    while (_activeTrackIds.length < maxConcurrent && _pendingQueue.isNotEmpty) {
+      final job = _pendingQueue.removeAt(0);
+      if (_cancelledTrackIds.contains(job.track.id)) {
+        job.completer.complete();
+        continue;
+      }
+      _activeTrackIds.add(job.track.id);
+      unawaited(
+        _executeDownload(
+          job.track,
+          quality: job.quality,
+          maxCacheBytes: job.maxCacheBytes,
+        ).whenComplete(() {
+          _activeTrackIds.remove(job.track.id);
+          _cancelTokens.remove(job.track.id);
+          _cancelledTrackIds.remove(job.track.id);
+          if (!job.completer.isCompleted) job.completer.complete();
+          _pumpQueue();
+        }),
+      );
+    }
+  }
+
+  Future<void> _executeDownload(
+    SonaTrack track, {
+    required StreamingQuality quality,
+    required int maxCacheBytes,
+  }) async {
+    _cancelTokens[track.id] = CancelToken();
     _updateTask(DownloadTaskState(
       trackId: track.id,
       title: track.title,
@@ -223,7 +353,6 @@ class DownloadManager {
       }
 
       final cacheDir = await getCacheDirectory();
-      final safeId = track.id.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
       final excludedRoutes = <String>{};
       Object? lastError;
       String? savedPath;
@@ -259,7 +388,7 @@ class DownloadManager {
 
         final isHls = resolved.isHls || resolved.url.toLowerCase().contains('.m3u8');
         final ext = isHls
-            ? 'ts'
+            ? detectHlsExtension(url: resolved.url, mimeType: resolved.mimeType)
             : switch (resolved.codec.toUpperCase()) {
                 'FLAC' => 'flac',
                 'OPUS' => 'opus',
@@ -270,7 +399,8 @@ class DownloadManager {
                 'WAV' => 'wav',
                 _ => 'webm',
               };
-        final outPath = p.join(cacheDir, '$safeId.$ext');
+        final stagingName = SonaOfflineStorage.buildSafeFilename(track, ext);
+        final outPath = p.join(cacheDir, stagingName);
         final tmpPath = '$outPath.part';
 
         try {
@@ -301,8 +431,6 @@ class DownloadManager {
               );
             }
           }
-          await tmpFile.rename(outPath);
-
           // Persist honest resolved codec/bitrate metadata only after a valid download.
           final updatedTrack = track.copyWith(
             format: resolved.codec,
@@ -310,7 +438,15 @@ class DownloadManager {
             sampleRate: resolved.sampleRate ?? track.sampleRate,
           );
           await db.upsertTrack(updatedTrack);
-          savedPath = outPath;
+          final savedEntry = await offlineStorage.saveCompletedDownload(
+            track: updatedTrack,
+            tempPath: tmpPath,
+            ext: ext,
+            fileSizeBytes: size,
+          );
+          savedPath = (savedEntry.contentUri != null && savedEntry.contentUri!.isNotEmpty)
+              ? savedEntry.contentUri!
+              : outPath;
           savedSize = size;
           break;
         } catch (e) {
@@ -327,7 +463,6 @@ class DownloadManager {
             route: routeName,
             detail: e.toString(),
           );
-          if (isCloudTrack) break;
           excludedRoutes.add(routeName);
           musicSource.invalidateStreamCache(resolveTarget, failedRoute: routeName);
         }
@@ -368,7 +503,10 @@ class DownloadManager {
         downloadedBytes: savedSize,
         totalBytes: savedSize,
       ));
+    } on _DownloadCancelledException {
+      return;
     } catch (e) {
+      if (_cancelledTrackIds.contains(track.id)) return;
       _diagnostics.record(
         event: 'download_failed',
         track: track.title,
@@ -401,6 +539,7 @@ class DownloadManager {
 
     try {
       while (true) {
+        _checkCancelled(track.id);
         final endByte = totalBytes != null
             ? ((cursor + chunkSizeBytes - 1) < totalBytes ? cursor + chunkSizeBytes - 1 : totalBytes - 1)
             : (cursor + chunkSizeBytes - 1);
@@ -524,32 +663,47 @@ class DownloadManager {
 
     try {
       for (var i = 0; i < segments.length; i += batchSize) {
+        _checkCancelled(track.id);
         final batch = segments.sublist(i, (i + batchSize).clamp(0, segments.length));
         final buffers = await Future.wait(
           batch.map((segUrl) async {
-            var seg = await _rangeFetcher(
-              segUrl,
-              resolved.headers,
-              startByte: 0,
-              endByte: 2 * 1024 * 1024 - 1,
-              timeout: chunkTimeout,
-            );
-            if (seg == null || (seg.statusCode != 200 && seg.statusCode != 206) || seg.bytes.isEmpty) {
-              seg = await _rangeFetcher(
+            const segChunk = 1024 * 1024; // 1 MiB loop, NO 2 MiB truncation cap
+            final builder = BytesBuilder(copy: false);
+            var offset = 0;
+            int? segTotal;
+            while (true) {
+              _checkCancelled(track.id);
+              var seg = await _rangeFetcher(
                 segUrl,
                 resolved.headers,
-                startByte: 0,
-                endByte: 2 * 1024 * 1024 - 1,
+                startByte: offset,
+                endByte: offset + segChunk - 1,
                 timeout: chunkTimeout,
               );
+              if (seg == null || (seg.statusCode != 200 && seg.statusCode != 206) || seg.bytes.isEmpty) {
+                seg = await _rangeFetcher(
+                  segUrl,
+                  resolved.headers,
+                  startByte: offset,
+                  endByte: offset + segChunk - 1,
+                  timeout: chunkTimeout,
+                );
+              }
+              if (seg == null || (seg.statusCode != 200 && seg.statusCode != 206)) {
+                throw _DownloadHttpException(
+                  'HTTP ${seg?.statusCode ?? 0} fetching HLS segment',
+                  statusCode: seg?.statusCode,
+                );
+              }
+              if (seg.bytes.isEmpty) break;
+              segTotal ??= seg.totalBytes;
+              builder.add(seg.bytes);
+              offset += seg.bytes.length;
+              if (seg.statusCode == 200) break;
+              if (segTotal != null && offset >= segTotal) break;
+              if (seg.bytes.length < segChunk && segTotal == null) break;
             }
-            if (seg == null || (seg.statusCode != 200 && seg.statusCode != 206)) {
-              throw _DownloadHttpException(
-                'HTTP ${seg?.statusCode ?? 0} fetching HLS segment',
-                statusCode: seg?.statusCode,
-              );
-            }
-            return seg.bytes;
+            return builder.takeBytes();
           }),
         );
         for (final buf in buffers) {
@@ -680,23 +834,11 @@ class DownloadManager {
   }
 
   Future<void> clearCache() async {
-    final cacheDir = await getCacheDirectory();
-    final dir = Directory(cacheDir);
-    if (await dir.exists()) {
-      await for (final entity in dir.list()) {
-        if (entity is File) {
-          try {
-            await entity.delete();
-          } catch (_) {}
-        }
-      }
-    }
+    await offlineStorage.clearManagedOfflineFiles();
     await ArtworkCache.clear();
     final tracks = await db.getDownloadedTracks();
     for (final t in tracks) {
-      if (t.sourceType == TrackSourceType.online) {
-        await db.clearCachedTrack(t.id);
-      }
+      await db.clearCachedTrack(t.id);
     }
     tasks.value = const {};
   }
@@ -708,7 +850,7 @@ class DownloadManager {
     var remaining = total;
     for (final t in downloaded.reversed) {
       if (remaining <= maxBytes) break;
-      if (t.sourceType != TrackSourceType.online || t.cachedPath == null) continue;
+      if (t.cachedPath == null) continue;
       final file = File(t.cachedPath!);
       if (await file.exists()) {
         final len = await file.length();
@@ -728,4 +870,22 @@ class DownloadManager {
   void dispose() {
     tasks.dispose();
   }
+}
+
+class _QueuedDownload {
+  _QueuedDownload({
+    required this.track,
+    required this.quality,
+    required this.maxCacheBytes,
+    required this.completer,
+  });
+
+  final SonaTrack track;
+  final StreamingQuality quality;
+  final int maxCacheBytes;
+  final Completer<void> completer;
+}
+
+class _DownloadCancelledException implements Exception {
+  const _DownloadCancelledException();
 }

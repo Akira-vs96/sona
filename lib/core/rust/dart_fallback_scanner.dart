@@ -74,13 +74,13 @@ SonaTrack _readTrackBasic(File file, String ext) {
         final blockType = header[4] & 0x7F;
         if (blockType == 0) {
           final sr = (header[18] << 12) | (header[19] << 4) | (header[20] >> 4);
-          final bps = ((header[21] & 0x01) << 4) | (header[22] >> 4);
+          final bps = ((header[20] & 0x01) << 4) | (header[21] >> 4);
           final totalSamples =
-              ((header[22] & 0x0F) << 32) |
-              (header[23] << 24) |
-              (header[24] << 16) |
-              (header[25] << 8) |
-              header[26];
+              ((header[21] & 0x0F) << 32) |
+              (header[22] << 24) |
+              (header[23] << 16) |
+              (header[24] << 8) |
+              header[25];
           if (sr > 0) {
             sampleRate = sr;
             bitDepth = bps + 1;

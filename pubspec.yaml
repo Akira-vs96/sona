@@ -1,7 +1,7 @@
 name: sona
 description: Minimalist, studio-grade cross-platform music player for Windows, Linux, Android, and iOS.
 publish_to: "none"
-version: 0.7.0+17
+version: 0.8.0+18
 
 environment:
   sdk: ">=3.7.0 <4.0.0"
@@ -9,6 +9,9 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  intl: any
   flutter_riverpod: ^2.6.1
   drift: ^2.24.0
   sqlite3: ^2.7.5
@@ -36,6 +39,7 @@ dev_dependencies:
   flutter_lints: ^5.0.0
 
 flutter:
+  generate: true
   uses-material-design: true
   assets:
     - assets/icons/

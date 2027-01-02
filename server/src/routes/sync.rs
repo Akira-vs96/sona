@@ -12,8 +12,8 @@ use uuid::Uuid;
 use crate::{
     auth::extract_bearer_claims,
     models::{
-        DeltaSyncRequest, DeltaSyncResponse, SyncFavorite, SyncLibraryTrack, SyncPlayHistory,
-        SyncPlaybackState, SyncPlaylist, SyncPlaylistTrack, SyncSetting,
+        DeltaSyncRequest, DeltaSyncResponse, SyncCursor, SyncFavorite, SyncLibraryTrack,
+        SyncPlayHistory, SyncPlaybackState, SyncPlaylist, SyncPlaylistTrack, SyncSetting,
     },
     routes::auth::fetch_devices,
     AppState,
@@ -78,7 +78,7 @@ pub async fn delta_sync(
                     .device_name
                     .clone()
                     .unwrap_or_else(|| format!("Sona {platform}"));
-                let _ = sqlx::query(
+                sqlx::query(
                     "UPDATE devices SET platform = $3, device_name = $4, last_seen_at = now() WHERE id = $1 AND user_id = $2",
                 )
                 .bind(device_id)
@@ -86,14 +86,15 @@ pub async fn delta_sync(
                 .bind(platform)
                 .bind(name)
                 .execute(&mut *tx)
-                .await;
+                .await
+                .map_err(|_| err_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to update device heartbeat"))?;
             }
         }
     }
 
     // Apply client favorites (last-write-wins by updated_at)
     for fav in &req.favorites {
-        let _ = sqlx::query(
+        sqlx::query(
             r#"
             INSERT INTO favorites (user_id, track_id, title, artist, album, duration_ms, format, artwork_url, updated_at, deleted_at)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
@@ -120,12 +121,13 @@ pub async fn delta_sync(
         .bind(fav.updated_at)
         .bind(fav.deleted_at)
         .execute(&mut *tx)
-        .await;
+        .await
+        .map_err(|_| err_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to sync favorites"))?;
     }
 
     // Apply playlists
     for pl in &req.playlists {
-        let _ = sqlx::query(
+        sqlx::query(
             r#"
             INSERT INTO playlists (id, user_id, name, updated_at, deleted_at)
             VALUES ($1, $2, $3, $4, $5)
@@ -142,12 +144,13 @@ pub async fn delta_sync(
         .bind(pl.updated_at)
         .bind(pl.deleted_at)
         .execute(&mut *tx)
-        .await;
+        .await
+        .map_err(|_| err_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to sync playlists"))?;
     }
 
     // Apply playlist tracks (with track metadata)
     for pt in &req.playlist_tracks {
-        let _ = sqlx::query(
+        sqlx::query(
             r#"
             INSERT INTO playlist_tracks (
                 playlist_id, track_id, user_id, position,
@@ -183,12 +186,13 @@ pub async fn delta_sync(
         .bind(pt.updated_at)
         .bind(pt.deleted_at)
         .execute(&mut *tx)
-        .await;
+        .await
+        .map_err(|_| err_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to sync playlist tracks"))?;
     }
 
     // Apply play history (with track metadata)
     for h in &req.play_history {
-        let _ = sqlx::query(
+        sqlx::query(
             r#"
             INSERT INTO play_history (
                 id, user_id, track_id, played_at, position_ms,
@@ -226,7 +230,8 @@ pub async fn delta_sync(
         .bind(h.updated_at)
         .bind(h.deleted_at)
         .execute(&mut *tx)
-        .await;
+        .await
+        .map_err(|_| err_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to sync play history"))?;
     }
 
     // Apply library tracks (metadata-only, LWW by updated_at)
@@ -239,7 +244,7 @@ pub async fn delta_sync(
         {
             continue;
         }
-        let _ = sqlx::query(
+        sqlx::query(
             r#"
             INSERT INTO library_tracks (
                 user_id, track_id, source_type, title, artist, album,
@@ -272,12 +277,13 @@ pub async fn delta_sync(
         .bind(lt.updated_at)
         .bind(lt.deleted_at)
         .execute(&mut *tx)
-        .await;
+        .await
+        .map_err(|_| err_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to sync library tracks"))?;
     }
 
     // Apply playback state
     if let Some(ps) = &req.playback_state {
-        let _ = sqlx::query(
+        sqlx::query(
             r#"
             INSERT INTO playback_state (user_id, track_id, position_ms, queue_json, updated_at)
             VALUES ($1, $2, $3, $4, $5)
@@ -295,12 +301,13 @@ pub async fn delta_sync(
         .bind(&ps.queue_json)
         .bind(ps.updated_at)
         .execute(&mut *tx)
-        .await;
+        .await
+        .map_err(|_| err_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to sync playback state"))?;
     }
 
     // Apply settings
     for s in &req.settings {
-        let _ = sqlx::query(
+        sqlx::query(
             r#"
             INSERT INTO user_settings (user_id, key, value, updated_at)
             VALUES ($1, $2, $3, $4)
@@ -315,7 +322,8 @@ pub async fn delta_sync(
         .bind(&s.value)
         .bind(s.updated_at)
         .execute(&mut *tx)
-        .await;
+        .await
+        .map_err(|_| err_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to sync settings"))?;
     }
 
     tx.commit()
@@ -413,14 +421,26 @@ pub async fn delta_sync(
     })
     .collect();
 
-    let library_tracks = sqlx::query(
-        "SELECT track_id, source_type, title, artist, album, duration_ms, artwork_url, format, added_at, updated_at, deleted_at FROM library_tracks WHERE user_id = $1 AND updated_at > $2 ORDER BY updated_at ASC LIMIT 500",
-    )
-    .bind(user_id)
-    .bind(since)
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default()
+    let mut library_tracks: Vec<SyncLibraryTrack> = if let Some(ref cur) = req.library_tracks_cursor {
+        sqlx::query(
+            "SELECT track_id, source_type, title, artist, album, duration_ms, artwork_url, format, added_at, updated_at, deleted_at FROM library_tracks WHERE user_id = $1 AND (updated_at > $2 OR (updated_at = $2 AND track_id > $3)) ORDER BY updated_at ASC, track_id ASC LIMIT 501",
+        )
+        .bind(user_id)
+        .bind(cur.updated_at)
+        .bind(&cur.track_id)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default()
+    } else {
+        sqlx::query(
+            "SELECT track_id, source_type, title, artist, album, duration_ms, artwork_url, format, added_at, updated_at, deleted_at FROM library_tracks WHERE user_id = $1 AND updated_at > $2 ORDER BY updated_at ASC, track_id ASC LIMIT 501",
+        )
+        .bind(user_id)
+        .bind(since)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default()
+    }
     .into_iter()
     .map(|r| SyncLibraryTrack {
         track_id: r.get("track_id"),
@@ -436,6 +456,18 @@ pub async fn delta_sync(
         deleted_at: r.get("deleted_at"),
     })
     .collect();
+    let has_more = library_tracks.len() > 500;
+    if has_more {
+        library_tracks.truncate(500);
+    }
+    let next_cursor = if has_more {
+        library_tracks.last().map(|t| SyncCursor {
+            updated_at: t.updated_at,
+            track_id: t.track_id.clone(),
+        })
+    } else {
+        None
+    };
 
     let playback_state = sqlx::query(
         "SELECT track_id, position_ms, queue_json, updated_at FROM playback_state WHERE user_id = $1 AND updated_at > $2",
@@ -478,6 +510,8 @@ pub async fn delta_sync(
         playlist_tracks,
         play_history,
         library_tracks,
+        has_more,
+        next_cursor,
         playback_state,
         settings,
         devices,

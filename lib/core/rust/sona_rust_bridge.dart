@@ -119,29 +119,158 @@ class NativeLrcLine {
 class SonaRustBridge {
   static bool get isNativeAvailable => _resolveRustLibPath() != null;
 
+  static SendPort? _workerPort;
+  static String? _workerLibPath;
+  static Future<SendPort?>? _workerStarting;
+
   /// Clears cached library lookup (used mainly by tests).
   static void resetLibraryCache() {
     _libPathChecked = false;
     _cachedLibPath = null;
+    _workerPort = null;
+    _workerLibPath = null;
+    _workerStarting = null;
+  }
+
+  static Future<SendPort?> _ensureWorker(String libPath) {
+    if (_workerPort != null && _workerLibPath == libPath) {
+      return Future.value(_workerPort);
+    }
+    final pending = _workerStarting;
+    if (pending != null && _workerLibPath == libPath) return pending;
+    _workerLibPath = libPath;
+    final completer = _spawnWorker(libPath);
+    _workerStarting = completer;
+    return completer;
+  }
+
+  static Future<SendPort?> _spawnWorker(String libPath) async {
+    try {
+      final readyPort = ReceivePort();
+      await Isolate.spawn(_rustWorkerMain, (readyPort.sendPort, libPath));
+      final msg = await readyPort.first;
+      readyPort.close();
+      if (msg is SendPort) {
+        _workerPort = msg;
+        return msg;
+      }
+    } catch (_) {}
+    _workerStarting = null;
+    return null;
+  }
+
+  static Future<String?> _sendWorkerRequest(String libPath, Map<String, Object?> payload) async {
+    final port = await _ensureWorker(libPath);
+    if (port == null) return null;
+    final reply = ReceivePort();
+    port.send({...payload, 'reply': reply.sendPort});
+    final res = await reply.first;
+    reply.close();
+    if (res is String) return res;
+    return null;
+  }
+
+  static void _rustWorkerMain((SendPort, String) init) {
+    final (readyPort, libPath) = init;
+    DynamicLibrary dylib;
+    try {
+      dylib = DynamicLibrary.open(libPath);
+    } catch (_) {
+      readyPort.send(null);
+      return;
+    }
+    final freeFn = dylib.lookupFunction<_FreeStrNative, _FreeStrDart>('sona_free_string');
+    final scanFn = dylib.lookupFunction<_ScanDirNative, _ScanDirDart>('sona_scan_directory');
+    final wfFn = dylib.lookupFunction<_WaveformNative, _WaveformDart>('sona_compute_waveform');
+    final singleCache = <String, _SingleStrDart>{};
+
+    final commands = ReceivePort();
+    readyPort.send(commands.sendPort);
+
+    commands.listen((raw) {
+      if (raw is! Map) return;
+      final reply = raw['reply'] as SendPort?;
+      if (reply == null) return;
+      final op = raw['op'] as String?;
+      try {
+        switch (op) {
+          case 'single':
+            final symbol = raw['symbol'] as String;
+            final input = raw['input'] as String;
+            final fn = singleCache.putIfAbsent(
+              symbol,
+              () => dylib.lookupFunction<_SingleStrNative, _SingleStrDart>(symbol),
+            );
+            final inPtr = input.toNativeUtf8();
+            try {
+              final resPtr = fn(inPtr);
+              if (resPtr == nullptr) {
+                reply.send(null);
+              } else {
+                try {
+                  reply.send(resPtr.toDartString());
+                } finally {
+                  freeFn(resPtr);
+                }
+              }
+            } finally {
+              malloc.free(inPtr);
+            }
+          case 'scan':
+            final dir = raw['dir'] as String;
+            final cache = raw['cache'] as String;
+            final dirPtr = dir.toNativeUtf8();
+            final cachePtr = cache.toNativeUtf8();
+            try {
+              final resPtr = scanFn(dirPtr, cachePtr);
+              if (resPtr == nullptr) {
+                reply.send(null);
+              } else {
+                try {
+                  reply.send(resPtr.toDartString());
+                } finally {
+                  freeFn(resPtr);
+                }
+              }
+            } finally {
+              malloc.free(dirPtr);
+              malloc.free(cachePtr);
+            }
+          case 'waveform':
+            final path = raw['path'] as String;
+            final bars = raw['bars'] as int;
+            final pathPtr = path.toNativeUtf8();
+            try {
+              final resPtr = wfFn(pathPtr, bars);
+              if (resPtr == nullptr) {
+                reply.send(null);
+              } else {
+                try {
+                  reply.send(resPtr.toDartString());
+                } finally {
+                  freeFn(resPtr);
+                }
+              }
+            } finally {
+              malloc.free(pathPtr);
+            }
+          default:
+            reply.send(null);
+        }
+      } catch (_) {
+        reply.send(null);
+      }
+    });
   }
 
   static Future<String?> _callSingleStringFn(String symbol, String input) async {
     final libPath = _resolveRustLibPath();
     if (libPath == null) return null;
     try {
-      return await Isolate.run(() {
-        final dylib = DynamicLibrary.open(libPath);
-        final fn = dylib.lookupFunction<_SingleStrNative, _SingleStrDart>(symbol);
-        final freeFn = dylib.lookupFunction<_FreeStrNative, _FreeStrDart>('sona_free_string');
-        final inPtr = input.toNativeUtf8();
-        try {
-          final resPtr = fn(inPtr);
-          final out = resPtr.toDartString();
-          freeFn(resPtr);
-          return out;
-        } finally {
-          malloc.free(inPtr);
-        }
+      return await _sendWorkerRequest(libPath, {
+        'op': 'single',
+        'symbol': symbol,
+        'input': input,
       });
     } catch (_) {
       return null;
@@ -158,22 +287,14 @@ class SonaRustBridge {
     }
 
     try {
-      final rawJson = await Isolate.run(() {
-        final dylib = DynamicLibrary.open(libPath);
-        final scanFn = dylib.lookupFunction<_ScanDirNative, _ScanDirDart>('sona_scan_directory');
-        final freeFn = dylib.lookupFunction<_FreeStrNative, _FreeStrDart>('sona_free_string');
-        final dirPtr = directoryPath.toNativeUtf8();
-        final cachePtr = (coverCacheDir ?? '').toNativeUtf8();
-        try {
-          final resPtr = scanFn(dirPtr, cachePtr);
-          final out = resPtr.toDartString();
-          freeFn(resPtr);
-          return out;
-        } finally {
-          malloc.free(dirPtr);
-          malloc.free(cachePtr);
-        }
+      final rawJson = await _sendWorkerRequest(libPath, {
+        'op': 'scan',
+        'dir': directoryPath,
+        'cache': coverCacheDir ?? '',
       });
+      if (rawJson == null) {
+        return await scanDirectoryDartFallback(directoryPath);
+      }
 
       final list = jsonDecode(rawJson);
       if (list is! List) return const [];
@@ -211,20 +332,14 @@ class SonaRustBridge {
     }
 
     try {
-      final rawJson = await Isolate.run(() {
-        final dylib = DynamicLibrary.open(libPath);
-        final wfFn = dylib.lookupFunction<_WaveformNative, _WaveformDart>('sona_compute_waveform');
-        final freeFn = dylib.lookupFunction<_FreeStrNative, _FreeStrDart>('sona_free_string');
-        final pathPtr = filePath.toNativeUtf8();
-        try {
-          final resPtr = wfFn(pathPtr, bars);
-          final out = resPtr.toDartString();
-          freeFn(resPtr);
-          return out;
-        } finally {
-          malloc.free(pathPtr);
-        }
+      final rawJson = await _sendWorkerRequest(libPath, {
+        'op': 'waveform',
+        'path': filePath,
+        'bars': bars,
       });
+      if (rawJson == null) {
+        return await computeWaveformDartFallback(filePath, bars: bars);
+      }
 
       final decoded = jsonDecode(rawJson);
       if (decoded is List && decoded.isNotEmpty) {

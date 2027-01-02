@@ -85,8 +85,46 @@ class SyncService {
   static const _kDeviceIdKey = 'sona_device_id';
   static const _kServerUrlKey = 'sync_server_url';
   static const _kLastSyncKey = 'sync_last_at';
+  static const _kLastServerTimeMsKey = 'last_server_time_ms';
   static const _kEmailKey = 'sync_user_email';
   static const _kNameKey = 'sync_user_name';
+  String? _cachedStreamToken;
+  DateTime? _cachedStreamTokenExpiry;
+  String? _cachedStreamTokenServer;
+
+  /// Requests a short-lived (45m) scoped `cloud_read` token for `?t=` query URLs
+  /// instead of exposing the 30-day master session JWT.
+  Future<String?> fetchStreamToken(String serverUrl, {String? trackId}) async {
+    final cleanUrl = validateSyncServerUrl(serverUrl);
+    final now = DateTime.now().toUtc();
+    if (trackId == null &&
+        _cachedStreamToken != null &&
+        _cachedStreamTokenServer == cleanUrl &&
+        _cachedStreamTokenExpiry != null &&
+        _cachedStreamTokenExpiry!.difference(now) > const Duration(minutes: 2)) {
+      return _cachedStreamToken;
+    }
+    try {
+      final resp = await _withAuthRefresh(cleanUrl, (activeToken) {
+        return _dio.post<Map<String, dynamic>>(
+          '$cleanUrl/api/v1/cloud/stream-token',
+          data: trackId != null ? {'track_id': trackId} : const <String, dynamic>{},
+          options: Options(headers: {'Authorization': 'Bearer $activeToken'}),
+        );
+      });
+      final tok = resp.data?['token'] as String?;
+      final exp = DateTime.tryParse(resp.data?['expires_at'] as String? ?? '')?.toUtc();
+      if (tok != null && tok.isNotEmpty) {
+        if (trackId == null) {
+          _cachedStreamToken = tok;
+          _cachedStreamTokenServer = cleanUrl;
+          _cachedStreamTokenExpiry = exp ?? now.add(const Duration(minutes: 40));
+        }
+        return tok;
+      }
+    } catch (_) {}
+    return null;
+  }
 
   String _currentPlatform() {
     if (Platform.isWindows) return 'Windows';
@@ -169,11 +207,29 @@ class SyncService {
     }
   }
 
-  Future<String?> refreshToken(String serverUrl) async {
+  Future<String?>? _refreshInFlight;
+
+  Future<String?> refreshToken(String serverUrl) {
+    final existing = _refreshInFlight;
+    if (existing != null) return existing;
+    final future = _runRefreshToken(serverUrl);
+    _refreshInFlight = future;
+    return future;
+  }
+
+  Future<String?> _runRefreshToken(String serverUrl) async {
+    try {
+      return await _doRefreshToken(serverUrl);
+    } finally {
+      _refreshInFlight = null;
+    }
+  }
+
+  Future<String?> _doRefreshToken(String serverUrl) async {
     final token = await _readSecret(_kTokenKey);
     if (token == null || token.isEmpty) return null;
     final deviceId = await getOrCreateDeviceId();
-    final cleanUrl = serverUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    final cleanUrl = validateSyncServerUrl(serverUrl);
     final resp = await _dio.post<Map<String, dynamic>>(
       '$cleanUrl/api/v1/auth/refresh',
       data: {'device_id': deviceId},
@@ -235,28 +291,67 @@ class SyncService {
       return await action(activeToken);
     } on DioException catch (e) {
       if (e.response?.statusCode == 401) {
+        String? refreshed;
         try {
-          final refreshed = await refreshToken(serverUrl);
-          if (refreshed != null && refreshed.isNotEmpty) {
-            return await action(refreshed);
-          }
+          refreshed = await refreshToken(serverUrl);
         } on DioException catch (re) {
           if (re.response?.statusCode == 401) {
             await logout();
             throw const SyncUnauthorizedException('Устройство было отозвано. Войдите снова.');
           }
-        } catch (_) {}
-        await logout();
-        throw const SyncUnauthorizedException('Устройство было отозвано. Войдите снова.');
+          // Transient network/timeout/5xx error during refresh: do NOT log out.
+          rethrow;
+        }
+        if (refreshed == null || refreshed.isEmpty) {
+          await logout();
+          throw const SyncUnauthorizedException('Устройство было отозвано. Войдите снова.');
+        }
+        try {
+          return await action(refreshed);
+        } on DioException catch (retryErr) {
+          if (retryErr.response?.statusCode == 401) {
+            await logout();
+            throw const SyncUnauthorizedException('Устройство было отозвано. Войдите снова.');
+          }
+          rethrow;
+        }
       }
       rethrow;
     }
   }
 
+  static const String defaultServerUrl = 'https://sona-sync.a-nurasyl-78.workers.dev';
+
+  /// Enforces HTTPS for remote sync servers while allowing HTTP on local dev hosts.
+  static String validateSyncServerUrl(String rawUrl) {
+    final cleaned = rawUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    final uri = Uri.tryParse(cleaned);
+    if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
+      throw const FormatException('Некорректный адрес сервера синхронизации.');
+    }
+    final scheme = uri.scheme.toLowerCase();
+    final host = uri.host.toLowerCase();
+    if (scheme == 'https') return cleaned;
+    final isLocalDev = host == 'localhost' ||
+        host == '127.0.0.1' ||
+        host == '10.0.2.2' ||
+        host == '::1' ||
+        host == '[::1]';
+    if (scheme == 'http' && isLocalDev) return cleaned;
+    throw const FormatException(
+      'Небезопасный HTTP-адрес запрещён. Используйте HTTPS (HTTP разрешён только для localhost / 127.0.0.1 / 10.0.2.2).',
+    );
+  }
+
   Future<SyncState> loadInitialState() async {
     final token = await _readSecret(_kTokenKey);
-    final serverUrl =
-        await db.getSetting(_kServerUrlKey) ?? 'https://sona-sync.a-nurasyl-78.workers.dev';
+    final rawServerUrl = await db.getSetting(_kServerUrlKey) ?? defaultServerUrl;
+    String serverUrl;
+    try {
+      serverUrl = validateSyncServerUrl(rawServerUrl);
+    } catch (_) {
+      serverUrl = defaultServerUrl;
+    }
     final email = await db.getSetting(_kEmailKey);
     final name = await db.getSetting(_kNameKey);
     final lastStr = await db.getSetting(_kLastSyncKey);
@@ -279,7 +374,7 @@ class SyncService {
     bool register = false,
     String? displayName,
   }) async {
-    final cleanUrl = serverUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    final cleanUrl = validateSyncServerUrl(serverUrl);
     await db.setSetting(_kServerUrlKey, cleanUrl);
     final deviceId = await getOrCreateDeviceId();
     final endpoint = register ? '/api/v1/auth/register' : '/api/v1/auth/login';
@@ -411,7 +506,8 @@ class SyncService {
 
     final data = resp.data ?? const {};
 
-    // 1. Apply favorites (including deleted_at tombstones)
+    await db.runInTransaction(() async {
+      // 1. Apply favorites (including deleted_at tombstones)
     for (final f in (data['favorites'] as List? ?? const []).whereType<Map<String, dynamic>>()) {
       final trackId = f['track_id'] as String?;
       if (trackId == null || trackId.isEmpty) continue;
@@ -560,9 +656,61 @@ class SyncService {
         deletedAtMs: deletedAtMs,
       );
     }
+    });
 
     final serverTime = DateTime.tryParse(data['server_time'] as String? ?? '') ?? DateTime.now();
+
+    // Cursor pagination loop for >500 library_tracks without dropping records
+    var hasMore = data['has_more'] == true;
+    var nextCursor = data['next_cursor'];
+    var pages = 0;
+    while (hasMore && nextCursor is Map && pages < 50) {
+      pages++;
+      final pageResp = await _withAuthRefresh(current.serverUrl, (activeToken) {
+        return _dio.post<Map<String, dynamic>>(
+          '${current.serverUrl}/api/v1/sync/delta',
+          data: {
+            'since': current.lastSyncedAt?.toUtc().toIso8601String(),
+            'device_id': deviceId,
+            'library_tracks_cursor': nextCursor,
+          },
+          options: Options(headers: {'Authorization': 'Bearer $activeToken'}),
+        );
+      });
+      final pageData = pageResp.data ?? const {};
+      final pageTracks = (pageData['library_tracks'] as List? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .toList(growable: false);
+      if (pageTracks.isNotEmpty) {
+        await db.runInTransaction(() async {
+          for (final lt in pageTracks) {
+            final trackId = lt['track_id'] as String?;
+            if (trackId == null || trackId.isEmpty) continue;
+            final updatedAtMs = _parseIsoMs(lt['updated_at']) ?? DateTime.now().millisecondsSinceEpoch;
+            final addedAtMs = _parseIsoMs(lt['added_at']) ?? updatedAtMs;
+            final deletedAtMs = _parseIsoMs(lt['deleted_at']);
+            await db.applyRemoteLibraryTrack(
+              trackId: trackId,
+              sourceType: (lt['source_type'] as String?) ?? 'online',
+              title: (lt['title'] as String?) ?? '',
+              artist: (lt['artist'] as String?) ?? '',
+              album: (lt['album'] as String?) ?? '',
+              durationMs: (lt['duration_ms'] as num?)?.toInt() ?? 0,
+              artworkUrl: lt['artwork_url'] as String?,
+              format: (lt['format'] as String?) ?? 'OPUS',
+              addedAtMs: addedAtMs,
+              updatedAtMs: updatedAtMs,
+              deletedAtMs: deletedAtMs,
+            );
+          }
+        });
+      }
+      hasMore = pageData['has_more'] == true;
+      nextCursor = pageData['next_cursor'];
+    }
+
     await db.setSetting(_kLastSyncKey, serverTime.toUtc().toIso8601String());
+    await db.setSetting(_kLastServerTimeMsKey, serverTime.millisecondsSinceEpoch.toString());
 
     return current.copyWith(
       isAuthenticated: true,

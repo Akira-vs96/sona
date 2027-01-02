@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
+import 'package:sona/l10n/app_localizations.dart';
 import 'package:sona/core/update/app_updater.dart';
 import 'package:sona/shared/widgets/eq_panel.dart';
 import 'package:sona/shared/widgets/studio_badges.dart';
@@ -467,6 +468,50 @@ class _DesktopSettingsScreenState extends ConsumerState<DesktopSettingsScreen> {
                                             fontSize: 12,
                                             fontWeight: state.themeMode == mode ? FontWeight.w600 : FontWeight.w400,
                                             color: state.themeMode == mode ? p.textPrimary : p.textSecondary,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 12),
+                          Text(
+                            AppLocalizations.of(context)?.settingsLanguage ?? 'Язык интерфейса',
+                            style: TextStyle(fontSize: 12, color: p.textSecondary),
+                          ),
+                          const SizedBox(height: 8),
+                          Row(
+                            children: [
+                              for (final (code, label) in [
+                                ('system', AppLocalizations.of(context)?.langSystem ?? 'Системный'),
+                                ('ru', 'Русский'),
+                                ('en', 'English'),
+                              ])
+                                Expanded(
+                                  child: Padding(
+                                    padding: EdgeInsets.only(right: code == 'en' ? 0 : 6),
+                                    child: InkWell(
+                                      onTap: () => controller.setLocaleCode(code),
+                                      borderRadius: BorderRadius.circular(6),
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(vertical: 8),
+                                        alignment: Alignment.center,
+                                        decoration: BoxDecoration(
+                                          color: state.localeCode == code ? p.surfaceHover : p.bg,
+                                          borderRadius: BorderRadius.circular(6),
+                                          border: Border.all(
+                                            color: state.localeCode == code ? p.accent : p.border,
+                                            width: 1,
+                                          ),
+                                        ),
+                                        child: Text(
+                                          label,
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: state.localeCode == code ? FontWeight.w600 : FontWeight.w400,
+                                            color: state.localeCode == code ? p.textPrimary : p.textSecondary,
                                           ),
                                         ),
                                       ),

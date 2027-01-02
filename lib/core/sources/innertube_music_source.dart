@@ -264,7 +264,9 @@ class InnerTubeMusicSource implements MusicSource {
 
   @override
   bool supportsTrack(SonaTrack track) =>
-      track.sourceType == TrackSourceType.online && !track.id.startsWith('sc_');
+      track.sourceType == TrackSourceType.online &&
+      !track.id.startsWith('sc_') &&
+      !track.id.startsWith('au_');
 
   @override
   Future<SearchResults> search(String query, {int limit = 20}) {

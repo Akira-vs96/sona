@@ -117,8 +117,16 @@ class CompositeMusicSource implements MusicSource {
 
   @override
   void invalidateStreamCache(SonaTrack track, {String? failedRoute}) {
-    if (audius?.supportsTrack(track) == true || soundCloud.supportsTrack(track)) {
+    if (audius?.supportsTrack(track) == true) {
+      audius?.invalidateStreamCache(track, failedRoute: failedRoute);
       return;
+    }
+    if (soundCloud.supportsTrack(track)) {
+      soundCloud.invalidateStreamCache(track, failedRoute: failedRoute);
+      return;
+    }
+    if (failedRoute == 'soundcloud_fallback') {
+      soundCloud.invalidateStreamCache(track, failedRoute: failedRoute);
     }
     innerTube.invalidateStreamCache(track, failedRoute: failedRoute);
   }

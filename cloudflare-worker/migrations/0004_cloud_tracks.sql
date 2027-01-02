@@ -5,7 +5,6 @@ CREATE TABLE IF NOT EXISTS cloud_tracks (
   sha256 TEXT NOT NULL,
   r2_key TEXT NOT NULL,
   artwork_r2_key TEXT,
-  artwork_size_bytes INTEGER NOT NULL DEFAULT 0,
   file_size_bytes INTEGER NOT NULL DEFAULT 0,
   mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
   title TEXT NOT NULL DEFAULT '',

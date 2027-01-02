@@ -2,12 +2,14 @@ package dev.sona.sona
 
 import android.Manifest
 import android.content.ContentUris
+import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
@@ -261,22 +263,44 @@ class MainActivity : AudioServiceActivity() {
                             var conn: HttpURLConnection? = null
                             try {
                                 var currentUrl = urlStr
+                                var activeHeaders = headers
                                 var statusCode = 0
                                 for (hop in 0..4) {
                                     conn?.disconnect()
-                                    conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                                    val parsedCurrent = URL(currentUrl)
+                                    val currentScheme = parsedCurrent.protocol.lowercase()
+                                    if (currentScheme != "http" && currentScheme != "https") {
+                                        throw SecurityException("Unsupported redirect scheme: $currentScheme")
+                                    }
+                                    conn = (parsedCurrent.openConnection() as HttpURLConnection).apply {
                                         requestMethod = "GET"
                                         instanceFollowRedirects = false
                                         connectTimeout = minOf(timeoutMs, 3000)
                                         readTimeout = timeoutMs
-                                        headers.forEach { (k, v) -> setRequestProperty(k, v) }
+                                        activeHeaders.forEach { (k, v) -> setRequestProperty(k, v) }
                                         setRequestProperty("Range", "bytes=$startByte-$endByte")
                                     }
                                     statusCode = conn.responseCode
                                     if (statusCode in listOf(301, 302, 303, 307, 308)) {
                                         val loc = conn.getHeaderField("Location")
                                         if (!loc.isNullOrEmpty()) {
-                                            currentUrl = URL(URL(currentUrl), loc).toString()
+                                            val nextParsed = URL(parsedCurrent, loc)
+                                            val nextScheme = nextParsed.protocol.lowercase()
+                                            if (nextScheme != "http" && nextScheme != "https") {
+                                                throw SecurityException("Unsupported redirect scheme: $nextScheme")
+                                            }
+                                            val sameOrigin =
+                                                currentScheme == nextScheme &&
+                                                    parsedCurrent.host.equals(nextParsed.host, ignoreCase = true) &&
+                                                    (if (parsedCurrent.port >= 0) parsedCurrent.port else parsedCurrent.defaultPort) ==
+                                                    (if (nextParsed.port >= 0) nextParsed.port else nextParsed.defaultPort)
+                                            if (!sameOrigin) {
+                                                activeHeaders = activeHeaders.filterKeys { key ->
+                                                    !key.equals("Authorization", ignoreCase = true) &&
+                                                        !key.equals("Cookie", ignoreCase = true)
+                                                }
+                                            }
+                                            currentUrl = nextParsed.toString()
                                             continue
                                         }
                                     }
@@ -344,6 +368,70 @@ class MainActivity : AudioServiceActivity() {
                             try {
                                 val tracks = scanMediaStoreFolder(folderPath, coverCacheDir)
                                 mainHandler.post { result.success(tracks) }
+                            } catch (e: Exception) {
+                                mainHandler.post { result.error("MEDIA_STORE_ERROR", e.message, null) }
+                            }
+                        }
+                    }
+
+                    "saveOfflineTrack" -> {
+                        val tempPath = call.argument<String>("tempPath") ?: ""
+                        val filename = call.argument<String>("filename") ?: ""
+                        val mimeType = call.argument<String>("mimeType") ?: "audio/mpeg"
+                        val title = call.argument<String>("title") ?: ""
+                        val artist = call.argument<String>("artist") ?: ""
+                        val album = call.argument<String>("album") ?: ""
+                        executor.execute {
+                            try {
+                                val saved = saveOfflineTrackToMediaStore(tempPath, filename, mimeType, title, artist, album)
+                                mainHandler.post { result.success(saved) }
+                            } catch (e: Exception) {
+                                mainHandler.post { result.error("MEDIA_STORE_ERROR", e.message, null) }
+                            }
+                        }
+                    }
+
+                    "listOfflineTracks" -> {
+                        executor.execute {
+                            try {
+                                val items = listOfflineTracksFromMediaStore()
+                                mainHandler.post { result.success(items) }
+                            } catch (e: Exception) {
+                                mainHandler.post { result.error("MEDIA_STORE_ERROR", e.message, null) }
+                            }
+                        }
+                    }
+
+                    "deleteOfflineTrack" -> {
+                        val filename = call.argument<String>("filename") ?: ""
+                        val contentUri = call.argument<String>("contentUri")
+                        executor.execute {
+                            try {
+                                val ok = deleteOfflineTrackFromMediaStore(filename, contentUri)
+                                mainHandler.post { result.success(ok) }
+                            } catch (e: Exception) {
+                                mainHandler.post { result.error("MEDIA_STORE_ERROR", e.message, null) }
+                            }
+                        }
+                    }
+
+                    "readOfflineIndex" -> {
+                        executor.execute {
+                            try {
+                                val json = readOfflineIndexFromMediaStore()
+                                mainHandler.post { result.success(json) }
+                            } catch (e: Exception) {
+                                mainHandler.post { result.error("MEDIA_STORE_ERROR", e.message, null) }
+                            }
+                        }
+                    }
+
+                    "writeOfflineIndex" -> {
+                        val json = call.argument<String>("json") ?: ""
+                        executor.execute {
+                            try {
+                                val ok = writeOfflineIndexToMediaStore(json)
+                                mainHandler.post { result.success(ok) }
                             } catch (e: Exception) {
                                 mainHandler.post { result.error("MEDIA_STORE_ERROR", e.message, null) }
                             }
@@ -596,5 +684,212 @@ class MainActivity : AudioServiceActivity() {
             } catch (_: Exception) {
             }
         }
+    }
+
+    private val offlineRelativePath: String
+        get() = "${Environment.DIRECTORY_MUSIC}/Sona"
+
+    private val offlineIndexName = "sona_offline_index.json"
+
+    @Suppress("DEPRECATION")
+    private fun legacyPublicSonaDir(): File {
+        val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), "Sona")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    private fun saveOfflineTrackToMediaStore(
+        tempPath: String,
+        filename: String,
+        mimeType: String,
+        title: String,
+        artist: String,
+        album: String,
+    ): Map<String, String?>? {
+        val src = File(tempPath)
+        if (!src.exists() || src.length() == 0L || filename.isBlank()) return null
+
+        if (Build.VERSION.SDK_INT >= 29) {
+            // Remove previous duplicate with same display name in Music/Sona
+            deleteOfflineTrackFromMediaStore(filename, null)
+            val values = ContentValues().apply {
+                put(MediaStore.Audio.Media.DISPLAY_NAME, filename)
+                put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
+                put(MediaStore.Audio.Media.RELATIVE_PATH, offlineRelativePath)
+                put(MediaStore.Audio.Media.IS_MUSIC, 1)
+                put(MediaStore.Audio.Media.IS_PENDING, 1)
+                if (title.isNotBlank()) put(MediaStore.Audio.Media.TITLE, title)
+                if (artist.isNotBlank()) put(MediaStore.Audio.Media.ARTIST, artist)
+                if (album.isNotBlank()) put(MediaStore.Audio.Media.ALBUM, album)
+            }
+            val uri = contentResolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+            try {
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    src.inputStream().use { input -> input.copyTo(out) }
+                } ?: run {
+                    contentResolver.delete(uri, null, null)
+                    return null
+                }
+                val doneValues = ContentValues().apply { put(MediaStore.Audio.Media.IS_PENDING, 0) }
+                contentResolver.update(uri, doneValues, null, null)
+
+                var realPath: String? = null
+                @Suppress("DEPRECATION")
+                contentResolver.query(uri, arrayOf(MediaStore.Audio.Media.DATA), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) realPath = c.getString(0)
+                }
+                return mapOf("contentUri" to uri.toString(), "path" to realPath)
+            } catch (e: Exception) {
+                try {
+                    contentResolver.delete(uri, null, null)
+                } catch (_: Exception) {
+                }
+                throw e
+            }
+        }
+
+        val dest = File(legacyPublicSonaDir(), filename)
+        src.inputStream().use { input -> FileOutputStream(dest).use { out -> input.copyTo(out) } }
+        return mapOf("contentUri" to Uri.fromFile(dest).toString(), "path" to dest.absolutePath)
+    }
+
+    private fun listOfflineTracksFromMediaStore(): List<Map<String, Any?>> {
+        val out = mutableListOf<Map<String, Any?>>()
+        if (Build.VERSION.SDK_INT >= 29) {
+            val projection = arrayOf(
+                MediaStore.Audio.Media._ID,
+                MediaStore.Audio.Media.DISPLAY_NAME,
+                MediaStore.Audio.Media.TITLE,
+                MediaStore.Audio.Media.ARTIST,
+                MediaStore.Audio.Media.ALBUM,
+                MediaStore.Audio.Media.DURATION,
+                MediaStore.Audio.Media.SIZE,
+                @Suppress("DEPRECATION")
+                MediaStore.Audio.Media.DATA,
+            )
+            val selection = "${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ?"
+            val selectionArgs = arrayOf("$offlineRelativePath%")
+            contentResolver.query(
+                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                selection,
+                selectionArgs,
+                "${MediaStore.Audio.Media.DATE_ADDED} DESC",
+            )?.use { c ->
+                val idIdx = c.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+                val nameIdx = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
+                val titleIdx = c.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
+                val artistIdx = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
+                val albumIdx = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
+                val durIdx = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
+                val sizeIdx = c.getColumnIndexOrThrow(MediaStore.Audio.Media.SIZE)
+                @Suppress("DEPRECATION")
+                val dataIdx = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
+                while (c.moveToNext()) {
+                    val id = c.getLong(idIdx)
+                    val uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
+                    out.add(
+                        mapOf(
+                            "contentUri" to uri.toString(),
+                            "filename" to (c.getString(nameIdx) ?: ""),
+                            "title" to (c.getString(titleIdx) ?: ""),
+                            "artist" to (c.getString(artistIdx) ?: ""),
+                            "album" to (c.getString(albumIdx) ?: ""),
+                            "durationMs" to c.getLong(durIdx),
+                            "sizeBytes" to c.getLong(sizeIdx),
+                            "path" to c.getString(dataIdx),
+                        ),
+                    )
+                }
+            }
+            return out
+        }
+
+        val dir = legacyPublicSonaDir()
+        dir.listFiles()?.forEach { f ->
+            if (f.isFile && f.name != offlineIndexName && !f.name.endsWith(".part")) {
+                out.add(
+                    mapOf(
+                        "contentUri" to Uri.fromFile(f).toString(),
+                        "filename" to f.name,
+                        "title" to f.nameWithoutExtension,
+                        "artist" to "",
+                        "album" to "",
+                        "durationMs" to 0L,
+                        "sizeBytes" to f.length(),
+                        "path" to f.absolutePath,
+                    ),
+                )
+            }
+        }
+        return out
+    }
+
+    private fun deleteOfflineTrackFromMediaStore(filename: String, contentUri: String?): Boolean {
+        if (Build.VERSION.SDK_INT >= 29) {
+            if (!contentUri.isNullOrBlank() && contentUri.startsWith("content://")) {
+                try {
+                    val deleted = contentResolver.delete(Uri.parse(contentUri), null, null)
+                    if (deleted > 0) return true
+                } catch (_: Exception) {
+                }
+            }
+            if (filename.isNotBlank()) {
+                val selection = "${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ? AND ${MediaStore.Audio.Media.DISPLAY_NAME} = ?"
+                val args = arrayOf("$offlineRelativePath%", filename)
+                return contentResolver.delete(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, selection, args) > 0
+            }
+            return false
+        }
+        if (filename.isBlank()) return false
+        val f = File(legacyPublicSonaDir(), filename)
+        return if (f.exists()) f.delete() else false
+    }
+
+    private fun readOfflineIndexFromMediaStore(): String? {
+        if (Build.VERSION.SDK_INT >= 29) {
+            val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            val selection = "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ? AND ${MediaStore.MediaColumns.DISPLAY_NAME} = ?"
+            val args = arrayOf("${Environment.DIRECTORY_DOWNLOADS}/Sona%", offlineIndexName)
+            contentResolver.query(collection, arrayOf(MediaStore.MediaColumns._ID), selection, args, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val id = c.getLong(0)
+                    val uri = ContentUris.withAppendedId(collection, id)
+                    return contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                }
+            }
+            return null
+        }
+        val f = File(legacyPublicSonaDir(), offlineIndexName)
+        return if (f.exists()) f.readText() else null
+    }
+
+    private fun writeOfflineIndexToMediaStore(json: String): Boolean {
+        if (Build.VERSION.SDK_INT >= 29) {
+            val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            val selection = "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ? AND ${MediaStore.MediaColumns.DISPLAY_NAME} = ?"
+            val args = arrayOf("${Environment.DIRECTORY_DOWNLOADS}/Sona%", offlineIndexName)
+            var existingUri: Uri? = null
+            contentResolver.query(collection, arrayOf(MediaStore.MediaColumns._ID), selection, args, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    existingUri = ContentUris.withAppendedId(collection, c.getLong(0))
+                }
+            }
+            val uri = existingUri ?: contentResolver.insert(
+                collection,
+                ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, offlineIndexName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, "application/json")
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Sona")
+                },
+            ) ?: return false
+            contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                out.write(json.toByteArray(Charsets.UTF_8))
+            } ?: return false
+            return true
+        }
+        val f = File(legacyPublicSonaDir(), offlineIndexName)
+        f.writeText(json, Charsets.UTF_8)
+        return true
     }
 }

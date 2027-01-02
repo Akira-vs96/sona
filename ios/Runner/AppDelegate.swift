@@ -171,5 +171,25 @@ import UIKit
         result(FlutterMethodNotImplemented)
       }
     }
+
+    let updaterChannel = FlutterMethodChannel(
+      name: "dev.sona.player/updater",
+      binaryMessenger: engineBridge.applicationRegistrar.messenger()
+    )
+    updaterChannel.setMethodCallHandler { call, result in
+      if call.method == "openUrl",
+         let args = call.arguments as? [String: Any],
+         let urlStr = args["url"] as? String,
+         let url = URL(string: urlStr),
+         ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
+        DispatchQueue.main.async {
+          UIApplication.shared.open(url, options: [:]) { success in
+            result(success)
+          }
+        }
+      } else {
+        result(FlutterMethodNotImplemented)
+      }
+    }
   }
 }

@@ -105,6 +105,7 @@ impl AppState {
         let migrations = [
             include_str!("../migrations/001_init.sql"),
             include_str!("../migrations/002_track_metadata.sql"),
+            include_str!("../migrations/003_library_tracks.sql"),
         ];
         for sql in migrations {
             for stmt in sql.split(';') {
@@ -289,5 +290,11 @@ mod tests {
         .unwrap();
         assert_eq!(ph.source_type, "online");
         assert_eq!(ph.format, "OPUS");
+    }
+
+    #[test]
+    fn library_tracks_migration_is_embedded() {
+        let sql = include_str!("../migrations/003_library_tracks.sql");
+        assert!(sql.contains("CREATE TABLE IF NOT EXISTS library_tracks"));
     }
 }

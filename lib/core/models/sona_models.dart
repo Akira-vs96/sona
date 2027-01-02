@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show listEquals;
+
 enum TrackSourceType { online, local }
 
 enum SonaRepeatMode { off, all, one }
@@ -64,6 +66,17 @@ class QueueItem {
       isManualPriority: isManualPriority ?? this.isManualPriority,
     );
   }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is QueueItem &&
+          queueItemId == other.queueItemId &&
+          track == other.track &&
+          isManualPriority == other.isManualPriority;
+
+  @override
+  int get hashCode => Object.hash(queueItemId, track, isManualPriority);
 }
 
 /// Immutable queue snapshot decoupled from playback position ticks so queue UI
@@ -369,6 +382,65 @@ class SonaTrack {
       return (0.14 + r * 0.86 * envelope).clamp(0.10, 1.0);
     }, growable: false);
   }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SonaTrack &&
+          id == other.id &&
+          sourceType == other.sourceType &&
+          title == other.title &&
+          artist == other.artist &&
+          album == other.album &&
+          durationMs == other.durationMs &&
+          format == other.format &&
+          albumId == other.albumId &&
+          sampleRate == other.sampleRate &&
+          bitDepth == other.bitDepth &&
+          bitrateKbps == other.bitrateKbps &&
+          artworkUrl == other.artworkUrl &&
+          localPath == other.localPath &&
+          cachedPath == other.cachedPath &&
+          isDownloaded == other.isDownloaded &&
+          isFavorite == other.isFavorite &&
+          listEquals(waveform, other.waveform) &&
+          fileSizeBytes == other.fileSizeBytes &&
+          addedAt == other.addedAt &&
+          isVideoTrack == other.isVideoTrack &&
+          cloudSynced == other.cloudSynced &&
+          cloudSha256 == other.cloudSha256 &&
+          cloudSizeBytes == other.cloudSizeBytes &&
+          cloudArtworkUrl == other.cloudArtworkUrl &&
+          matchedOnlineId == other.matchedOnlineId;
+
+  @override
+  int get hashCode => Object.hashAll([
+        id,
+        sourceType,
+        title,
+        artist,
+        album,
+        durationMs,
+        format,
+        albumId,
+        sampleRate,
+        bitDepth,
+        bitrateKbps,
+        artworkUrl,
+        localPath,
+        cachedPath,
+        isDownloaded,
+        isFavorite,
+        Object.hashAll(waveform),
+        fileSizeBytes,
+        addedAt,
+        isVideoTrack,
+        cloudSynced,
+        cloudSha256,
+        cloudSizeBytes,
+        cloudArtworkUrl,
+        matchedOnlineId,
+      ]);
 }
 
 class SonaAlbum {
@@ -456,6 +528,18 @@ class SonaPlaylist {
   final String name;
   final int trackCount;
   final DateTime updatedAt;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SonaPlaylist &&
+          id == other.id &&
+          name == other.name &&
+          trackCount == other.trackCount &&
+          updatedAt == other.updatedAt;
+
+  @override
+  int get hashCode => Object.hash(id, name, trackCount, updatedAt);
 }
 
 class LocalFolderInfo {
@@ -468,6 +552,17 @@ class LocalFolderInfo {
   final String path;
   final int trackCount;
   final DateTime? lastScannedAt;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is LocalFolderInfo &&
+          path == other.path &&
+          trackCount == other.trackCount &&
+          lastScannedAt == other.lastScannedAt;
+
+  @override
+  int get hashCode => Object.hash(path, trackCount, lastScannedAt);
 }
 
 class DownloadTaskState {
@@ -500,6 +595,33 @@ class DownloadTaskState {
     final kb = speedBytesPerSec / 1024;
     return '${kb.toStringAsFixed(0)} KB/s';
   }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DownloadTaskState &&
+          trackId == other.trackId &&
+          title == other.title &&
+          artist == other.artist &&
+          status == other.status &&
+          progress == other.progress &&
+          speedBytesPerSec == other.speedBytesPerSec &&
+          downloadedBytes == other.downloadedBytes &&
+          totalBytes == other.totalBytes &&
+          error == other.error;
+
+  @override
+  int get hashCode => Object.hash(
+        trackId,
+        title,
+        artist,
+        status,
+        progress,
+        speedBytesPerSec,
+        downloadedBytes,
+        totalBytes,
+        error,
+      );
 }
 
 class PlaybackProgress {
@@ -520,6 +642,16 @@ class PlaybackProgress {
     position: Duration.zero,
     duration: Duration.zero,
   );
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PlaybackProgress &&
+          position == other.position &&
+          duration == other.duration;
+
+  @override
+  int get hashCode => Object.hash(position, duration);
 }
 
 class ConnectedDevice {
@@ -623,6 +755,17 @@ class CloudQuotaInfo {
       trackCount: (json['track_count'] as num?)?.toInt() ?? 0,
     );
   }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is CloudQuotaInfo &&
+          usedBytes == other.usedBytes &&
+          limitBytes == other.limitBytes &&
+          trackCount == other.trackCount;
+
+  @override
+  int get hashCode => Object.hash(usedBytes, limitBytes, trackCount);
 }
 
 class CloudUploadTaskState {

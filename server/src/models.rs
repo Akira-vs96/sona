@@ -164,9 +164,16 @@ pub struct SyncLibraryTrack {
     pub deleted_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncCursor {
+    pub updated_at: DateTime<Utc>,
+    pub track_id: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeltaSyncRequest {
     pub since: Option<DateTime<Utc>>,
+    pub library_tracks_cursor: Option<SyncCursor>,
     pub device_id: Option<Uuid>,
     pub platform: Option<String>,
     pub device_name: Option<String>,
@@ -193,6 +200,10 @@ pub struct DeltaSyncResponse {
     pub playlist_tracks: Vec<SyncPlaylistTrack>,
     pub play_history: Vec<SyncPlayHistory>,
     pub library_tracks: Vec<SyncLibraryTrack>,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub next_cursor: Option<SyncCursor>,
     pub playback_state: Option<SyncPlaybackState>,
     pub settings: Vec<SyncSetting>,
     pub devices: Vec<DevicePublic>,

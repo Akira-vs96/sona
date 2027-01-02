@@ -11,6 +11,7 @@ import 'package:sona/core/models/sona_models.dart';
 import 'package:sona/core/providers/sona_providers.dart';
 import 'package:sona/core/theme/sona_theme.dart';
 import 'package:sona/core/theme/window_theme_bridge.dart';
+import 'package:sona/l10n/app_localizations.dart';
 import 'package:sona/features/desktop/desktop_shell.dart';
 import 'package:sona/features/mobile/mobile_shell.dart';
 
@@ -191,24 +192,30 @@ class SonaApp extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final themeMode = ref.watch(sonaControllerProvider.select((s) => s.themeMode));
+    final localeCode = ref.watch(sonaControllerProvider.select((s) => s.localeCode));
     final flutterMode = switch (themeMode) {
       SonaThemeMode.dark => ThemeMode.dark,
       SonaThemeMode.light => ThemeMode.light,
       SonaThemeMode.system => ThemeMode.system,
     };
+    final appLocale = switch (localeCode) {
+      'ru' => const Locale('ru'),
+      'en' => const Locale('en'),
+      _ => null,
+    };
 
     return MaterialApp(
       title: 'Sona',
       debugShowCheckedModeBanner: false,
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      locale: appLocale,
       theme: SonaTheme.build(Brightness.light),
       darkTheme: SonaTheme.build(Brightness.dark),
       themeMode: flutterMode,
       builder: (context, child) {
         final brightness = Theme.of(context).brightness;
         final overlayStyle = WindowThemeBridge.overlayStyleForBrightness(brightness);
-        if (Platform.isAndroid || Platform.isIOS) {
-          SystemChrome.setSystemUIOverlayStyle(overlayStyle);
-        }
         return AnnotatedRegion<SystemUiOverlayStyle>(
           value: overlayStyle,
           child: child ?? const SizedBox.shrink(),

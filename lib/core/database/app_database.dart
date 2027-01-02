@@ -106,6 +106,9 @@ class SonaDatabase {
     await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_tracks_favorite ON tracks(is_favorite);');
     await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_tracks_updated ON tracks(updated_at);');
     await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_tracks_cloud_synced ON tracks(cloud_synced);');
+    await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_tracks_deleted_at ON tracks(deleted_at);');
+    await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_tracks_added_at ON tracks(added_at);');
+    await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_tracks_local_path ON tracks(local_path);');
 
     await _db.customStatement('''
       CREATE TABLE IF NOT EXISTS playlists (
@@ -173,6 +176,26 @@ class SonaDatabase {
         deleted_at INTEGER
       );
     ''');
+    await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_playlists_updated ON playlists(updated_at);');
+    await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_playlist_tracks_track_id ON playlist_tracks(track_id);');
+    await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_playlist_tracks_updated ON playlist_tracks(updated_at);');
+    await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_play_history_track_id ON play_history(track_id);');
+    await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_play_history_updated ON play_history(updated_at);');
+    await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_favorite_sync_updated ON favorite_sync(updated_at);');
+    await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_kv_settings_updated ON kv_settings(updated_at);');
+  }
+
+  /// Runs [action] inside a single SQLite transaction for batched sync/bulk writes.
+  Future<T> runInTransaction<T>(Future<T> Function() action) => _db.transaction(action);
+
+  /// Returns a monotonic local sync timestamp safe against backward clock skew:
+  /// `max(DateTime.now().millisecondsSinceEpoch, lastServerTimeMs + 1)`.
+  Future<int> nextSyncTimestampMs() async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final raw = await getSetting('last_server_time_ms');
+    final lastServer = int.tryParse(raw ?? '') ?? 0;
+    final next = now > lastServer ? now : lastServer + 1;
+    return next;
   }
 
   SonaTrack _rowToTrack(QueryRow r) {
@@ -937,7 +960,22 @@ class SonaDatabase {
     int? deletedAtMs,
   }) async {
     if (deletedAtMs != null) {
-      await clearTrackCloudSync(trackId);
+      await _db.customStatement(
+        '''
+        UPDATE tracks
+        SET cloud_synced = 0,
+            cloud_sha256 = NULL,
+            cloud_size_bytes = 0,
+            cloud_artwork_url = NULL,
+            updated_at = ?,
+            deleted_at = CASE
+              WHEN (local_path IS NULL OR local_path = '') AND (cached_path IS NULL OR cached_path = '') THEN ?
+              ELSE deleted_at
+            END
+        WHERE id = ? AND updated_at <= ?
+        ''',
+        [updatedAtMs, deletedAtMs, trackId, updatedAtMs],
+      );
       return;
     }
     final incomingTitle = _isPlaceholderTitle(title) ? '' : title.trim();
@@ -954,19 +992,19 @@ class SonaDatabase {
       ) VALUES (?, 'local', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, NULL, 1, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         title = CASE
-          WHEN ? != '' THEN ?
+          WHEN ? != '' AND (tracks.title = '' OR tracks.title = 'Track' OR excluded.updated_at >= tracks.updated_at) THEN ?
           ELSE tracks.title
         END,
         artist = CASE
-          WHEN ? != '' THEN ?
+          WHEN ? != '' AND (tracks.artist = '' OR tracks.artist = 'Unknown Artist' OR excluded.updated_at >= tracks.updated_at) THEN ?
           ELSE tracks.artist
         END,
         album = CASE
-          WHEN ? != '' THEN ?
+          WHEN ? != '' AND (tracks.album = '' OR tracks.album = 'Album' OR excluded.updated_at >= tracks.updated_at) THEN ?
           ELSE tracks.album
         END,
-        duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE tracks.duration_ms END,
-        format = CASE WHEN excluded.format != '' THEN excluded.format ELSE tracks.format END,
+        duration_ms = CASE WHEN excluded.duration_ms > 0 AND (tracks.duration_ms = 0 OR excluded.updated_at >= tracks.updated_at) THEN excluded.duration_ms ELSE tracks.duration_ms END,
+        format = CASE WHEN excluded.format != '' AND (tracks.format = '' OR excluded.updated_at >= tracks.updated_at) THEN excluded.format ELSE tracks.format END,
         sample_rate = COALESCE(excluded.sample_rate, tracks.sample_rate),
         bit_depth = COALESCE(excluded.bit_depth, tracks.bit_depth),
         bitrate_kbps = COALESCE(excluded.bitrate_kbps, tracks.bitrate_kbps),
@@ -984,7 +1022,7 @@ class SonaDatabase {
         cloud_size_bytes = excluded.cloud_size_bytes,
         cloud_artwork_url = COALESCE(?, tracks.cloud_artwork_url),
         updated_at = MAX(tracks.updated_at, excluded.updated_at),
-        deleted_at = NULL
+        deleted_at = CASE WHEN tracks.deleted_at IS NOT NULL AND tracks.deleted_at >= excluded.updated_at THEN tracks.deleted_at ELSE NULL END
       ''',
       [
         trackId,
@@ -1272,10 +1310,30 @@ class SonaDatabase {
       return;
     }
     if (deletedAtMs != null) {
-      await _db.customStatement(
-        'UPDATE tracks SET deleted_at = ?, updated_at = ? WHERE id = ? AND updated_at <= ?',
-        [deletedAtMs, updatedAtMs, trackId, updatedAtMs],
-      );
+      await _db.transaction(() async {
+        await _db.customStatement(
+          'UPDATE tracks SET deleted_at = ?, updated_at = ?, is_favorite = 0 WHERE id = ? AND updated_at <= ?',
+          [deletedAtMs, updatedAtMs, trackId, updatedAtMs],
+        );
+        final row = await _db.customSelect(
+          'SELECT deleted_at FROM tracks WHERE id = ?',
+          variables: [Variable.withString(trackId)],
+        ).getSingleOrNull();
+        if (row != null && row.read<int?>('deleted_at') != null) {
+          await _db.customStatement(
+            'UPDATE favorite_sync SET deleted_at = ?, updated_at = ? WHERE track_id = ? AND updated_at <= ?',
+            [deletedAtMs, updatedAtMs, trackId, updatedAtMs],
+          );
+          await _db.customStatement(
+            'UPDATE playlist_tracks SET deleted_at = ?, updated_at = ? WHERE track_id = ? AND updated_at <= ?',
+            [deletedAtMs, updatedAtMs, trackId, updatedAtMs],
+          );
+          await _db.customStatement(
+            'UPDATE play_history SET deleted_at = ?, updated_at = ? WHERE track_id = ? AND updated_at <= ?',
+            [deletedAtMs, updatedAtMs, trackId, updatedAtMs],
+          );
+        }
+      });
       return;
     }
     final incomingTitle = _isPlaceholderTitle(title) ? '' : title.trim();
@@ -1570,9 +1628,9 @@ class SonaDatabase {
     final prefix = cleanPath.endsWith(sep) ? cleanPath : '$cleanPath$sep';
     final now = DateTime.now().millisecondsSinceEpoch;
     return _db.transaction(() async {
-      final res = await _db.customSelect(
+      final rows = await _db.customSelect(
         '''
-        SELECT COUNT(*) AS cnt FROM tracks
+        SELECT id FROM tracks
         WHERE source_type = 'local' AND deleted_at IS NULL
           AND (local_path = ? OR substr(local_path, 1, ?) = ?)
         ''',
@@ -1581,18 +1639,35 @@ class SonaDatabase {
           Variable.withInt(prefix.length),
           Variable.withString(prefix),
         ],
-      ).getSingle();
-      final count = res.read<int>('cnt');
+      ).get();
+      final ids = rows.map((r) => r.read<String>('id')).toList();
+      final count = ids.length;
 
-      await _db.customStatement(
-        '''
-        UPDATE tracks
-        SET deleted_at = ?, updated_at = ?
-        WHERE source_type = 'local' AND deleted_at IS NULL
-          AND (local_path = ? OR substr(local_path, 1, ?) = ?)
-        ''',
-        [now, now, cleanPath, prefix.length, prefix],
-      );
+      if (ids.isNotEmpty) {
+        await _db.customStatement(
+          '''
+          UPDATE tracks
+          SET deleted_at = ?, updated_at = ?, is_favorite = 0
+          WHERE source_type = 'local' AND deleted_at IS NULL
+            AND (local_path = ? OR substr(local_path, 1, ?) = ?)
+          ''',
+          [now, now, cleanPath, prefix.length, prefix],
+        );
+        for (final id in ids) {
+          await _db.customStatement(
+            'UPDATE favorite_sync SET deleted_at = ?, updated_at = ? WHERE track_id = ? AND deleted_at IS NULL',
+            [now, now, id],
+          );
+          await _db.customStatement(
+            'UPDATE playlist_tracks SET deleted_at = ?, updated_at = ? WHERE track_id = ? AND deleted_at IS NULL',
+            [now, now, id],
+          );
+          await _db.customStatement(
+            'UPDATE play_history SET deleted_at = ?, updated_at = ? WHERE track_id = ? AND deleted_at IS NULL',
+            [now, now, id],
+          );
+        }
+      }
       await _db.customStatement('DELETE FROM local_folders WHERE path = ?', [path]);
       if (cleanPath != path) {
         await _db.customStatement('DELETE FROM local_folders WHERE path = ?', [cleanPath]);

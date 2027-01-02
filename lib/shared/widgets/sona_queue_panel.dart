@@ -291,17 +291,32 @@ class _SonaQueuePanelState extends ConsumerState<SonaQueuePanel> {
         final items = qState.items;
         final canSearch = items.length > 20;
         if (!canSearch && _showSearch) {
-          _showSearch = false;
-          _searchQuery = '';
-          _searchCtrl.clear();
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            if (_showSearch || _searchQuery.isNotEmpty) {
+              setState(() {
+                _showSearch = false;
+                _searchQuery = '';
+              });
+              _searchCtrl.clear();
+            }
+          });
         }
 
         // Remove stale selected IDs if queue changed externally
         if (_selectedItemIds.isNotEmpty) {
           final validIds = items.map((e) => e.queueItemId).toSet();
-          _selectedItemIds.retainAll(validIds);
-          if (_selectedItemIds.isEmpty) {
-            _selectionMode = false;
+          final hasStale = _selectedItemIds.any((id) => !validIds.contains(id));
+          if (hasStale) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted) return;
+              setState(() {
+                _selectedItemIds.retainAll(validIds);
+                if (_selectedItemIds.isEmpty) {
+                  _selectionMode = false;
+                }
+              });
+            });
           }
         }
 

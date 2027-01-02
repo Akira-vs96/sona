@@ -726,6 +726,22 @@ pub fn compute_waveform_symphonia(file_path: &str, num_bars: usize) -> Option<Ve
         .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)?;
     let track_id = track.id;
 
+    // Symphonia 0.5 does not ship a built-in Opus decoder, so for Opus packets
+    // (Ogg/MKV/WebM) derive a normalized energy envelope directly from packet sizes.
+    if track.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_OPUS {
+        let mut sizes: Vec<f32> = Vec::with_capacity(512);
+        while let Ok(packet) = format.next_packet() {
+            if packet.track_id() != track_id {
+                continue;
+            }
+            let len = packet.buf().len() as f32;
+            if len > 0.0 {
+                sizes.push(len.sqrt());
+            }
+        }
+        return normalize_waveform_bars(&sizes, bars);
+    }
+
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .ok()?;
@@ -1180,4 +1196,30 @@ mod tests {
         assert_eq!(resp.indices.len(), 400);
         println!("rust_core batch_process 5000 tracks: {:?}", elapsed);
     }
+
+    #[test]
+    fn normalizes_opus_packet_energy_waveform() {
+        let energy: Vec<f32> = (1..=200).map(|i| ((i % 20) + 1) as f32).collect();
+        let bars = normalize_waveform_bars(&energy, 32).expect("bars");
+        assert_eq!(bars.len(), 32);
+        assert!(bars.iter().all(|&v| (0.08..=1.0).contains(&v)));
+    }
+}
+
+fn normalize_waveform_bars(raw: &[f32], bars: usize) -> Option<Vec<f32>> {
+    if raw.is_empty() || bars == 0 {
+        return None;
+    }
+    let max_val = raw.iter().copied().fold(0.0_f32, f32::max);
+    if max_val <= 0.0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bars);
+    for i in 0..bars {
+        let start = (i * raw.len()) / bars;
+        let end = (((i + 1) * raw.len()) / bars).max(start + 1).min(raw.len());
+        let avg = raw[start..end].iter().copied().sum::<f32>() / (end - start) as f32;
+        out.push((avg / max_val).clamp(0.08, 1.0));
+    }
+    Some(out)
 }

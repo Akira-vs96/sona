@@ -31,6 +31,14 @@ const MAX_RATE_KEYS = 5_000;
 const memRateLimits = new Map();
 let lastAuthRlPruneMs = 0;
 
+function safeDecodeParam(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
 function getClientIp(request) {
   return (
     request.headers.get("cf-connecting-ip") ||
@@ -188,11 +196,11 @@ async function verifyPassword(password, stored) {
   return diff === 0;
 }
 
-async function signJwt(payload, secret) {
+async function signJwt(payload, secret, ttlSec = 60 * 60 * 24 * 30) {
   const enc = new TextEncoder();
   const header = toBase64Url(enc.encode(JSON.stringify({ alg: "HS256", typ: "JWT" })));
   const now = Math.floor(Date.now() / 1000);
-  const full = { ...payload, iat: now, exp: now + 60 * 60 * 24 * 30 };
+  const full = { ...payload, iat: now, exp: now + ttlSec };
   const body = toBase64Url(enc.encode(JSON.stringify(full)));
   const data = `${header}.${body}`;
   const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
@@ -362,21 +370,21 @@ async function handleRefresh(request, env) {
 }
 
 async function handleDeleteDevice(request, env, deviceId) {
-  const userId = await getAuthUserId(request, env);
-  if (!userId) return errResponse("Unauthorized", 401);
-  await env.DB.prepare("DELETE FROM devices WHERE id = ? AND user_id = ?").bind(deviceId, userId).run();
-  const devices = await fetchDevices(env.DB, userId);
+  const auth = await requireActiveAuth(request, env);
+  if (auth.error) return auth.error;
+  await env.DB.prepare("DELETE FROM devices WHERE id = ? AND user_id = ?").bind(deviceId, auth.userId).run();
+  const devices = await fetchDevices(env.DB, auth.userId);
   return jsonResponse({ deleted: true, devices });
 }
 
 async function handleMe(request, env) {
-  const userId = await getAuthUserId(request, env);
-  if (!userId) return errResponse("Unauthorized", 401);
+  const auth = await requireActiveAuth(request, env);
+  if (auth.error) return auth.error;
   const user = await env.DB.prepare("SELECT id, email, display_name, created_at FROM users WHERE id = ?")
-    .bind(userId)
+    .bind(auth.userId)
     .first();
   if (!user) return errResponse("User not found", 401);
-  const devices = await fetchDevices(env.DB, userId);
+  const devices = await fetchDevices(env.DB, auth.userId);
   return jsonResponse({ user, devices });
 }
 
@@ -398,12 +406,16 @@ async function requireActiveAuth(request, env, { allowQueryToken = false, trackI
   if (claims.tid && trackId !== null && String(claims.tid) !== String(trackId)) {
     return { error: errResponse("Forbidden", 403) };
   }
-  const deviceId = claims.did || null;
-  if (deviceId) {
-    const active = await getActiveDevice(env.DB, claims.sub, deviceId);
-    if (!active) {
-      return { error: errResponse("Device revoked", 401) };
-    }
+  if (claims.scope === "cloud_read" && !allowQueryToken) {
+    return { error: errResponse("Forbidden: stream token cannot access this endpoint", 403) };
+  }
+  const deviceId = String(claims.did || "").trim();
+  if (!deviceId) {
+    return { error: errResponse("Unauthorized: missing device claim", 401) };
+  }
+  const active = await getActiveDevice(env.DB, claims.sub, deviceId);
+  if (!active) {
+    return { error: errResponse("Device revoked", 401) };
   }
   return { userId: claims.sub, deviceId, claims };
 }
@@ -516,6 +528,24 @@ function publicQuota(q) {
   };
 }
 
+async function handleCloudStreamToken(request, env) {
+  const auth = await requireActiveAuth(request, env);
+  if (auth.error) return auth.error;
+  const secret = requireJwtSecret(env);
+  const body = await request.json().catch(() => ({}));
+  const trackId = body?.track_id ? String(body.track_id).trim() : "";
+  const ttlSec = 45 * 60; // 45 minutes
+  const expiresAt = new Date(Date.now() + ttlSec * 1000).toISOString();
+  const payload = {
+    sub: auth.userId,
+    did: auth.deviceId,
+    scope: "cloud_read",
+    ...(trackId ? { tid: trackId } : {}),
+  };
+  const token = await signJwt(payload, secret, ttlSec);
+  return jsonResponse({ token, expires_at: expiresAt });
+}
+
 async function handleCloudQuota(request, env) {
   const auth = await requireActiveAuth(request, env);
   if (auth.error) return auth.error;
@@ -560,13 +590,13 @@ async function handleCloudUploadTrack(request, env, trackId) {
   const bitrateKbps = meta.bitrate_kbps != null ? Math.round(Number(meta.bitrate_kbps)) || null : null;
 
   const existingForTrack = await env.DB
-    .prepare("SELECT r2_key, artwork_r2_key FROM cloud_tracks WHERE user_id = ? AND track_id = ?")
+    .prepare("SELECT r2_key, artwork_r2_key, artwork_size_bytes FROM cloud_tracks WHERE user_id = ? AND track_id = ?")
     .bind(auth.userId, cleanTrackId)
     .first();
 
   const dup = await env.DB
     .prepare(
-      "SELECT r2_key, file_size_bytes, mime_type, artwork_r2_key FROM cloud_tracks WHERE user_id = ? AND sha256 = ? AND deleted_at IS NULL LIMIT 1",
+      "SELECT r2_key, file_size_bytes, mime_type, artwork_r2_key, artwork_size_bytes FROM cloud_tracks WHERE user_id = ? AND sha256 = ? AND deleted_at IS NULL LIMIT 1",
     )
     .bind(auth.userId, sha256)
     .first();
@@ -575,6 +605,9 @@ async function handleCloudUploadTrack(request, env, trackId) {
   let storedSize;
   let storedMime;
   let artworkR2Key = existingForTrack?.artwork_r2_key || dup?.artwork_r2_key || null;
+  let artworkSizeBytes = artworkR2Key
+    ? Number(existingForTrack?.artwork_size_bytes || dup?.artwork_size_bytes || 0)
+    : 0;
   let deduplicated = false;
 
   if (dup) {
@@ -625,14 +658,18 @@ async function handleCloudUploadTrack(request, env, trackId) {
   const now = new Date().toISOString();
   await env.DB.prepare(
     `INSERT INTO cloud_tracks (
-       user_id, track_id, sha256, r2_key, artwork_r2_key, file_size_bytes, mime_type,
+       user_id, track_id, sha256, r2_key, artwork_r2_key, artwork_size_bytes, file_size_bytes, mime_type,
        title, artist, album, duration_ms, format, sample_rate, bit_depth, bitrate_kbps,
        updated_at, deleted_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
      ON CONFLICT(user_id, track_id) DO UPDATE SET
        sha256 = excluded.sha256,
        r2_key = excluded.r2_key,
        artwork_r2_key = COALESCE(excluded.artwork_r2_key, cloud_tracks.artwork_r2_key),
+       artwork_size_bytes = CASE
+         WHEN excluded.artwork_size_bytes > 0 THEN excluded.artwork_size_bytes
+         ELSE cloud_tracks.artwork_size_bytes
+       END,
        file_size_bytes = excluded.file_size_bytes,
        mime_type = excluded.mime_type,
        title = excluded.title,
@@ -652,6 +689,7 @@ async function handleCloudUploadTrack(request, env, trackId) {
       sha256,
       r2Key,
       artworkR2Key,
+      artworkSizeBytes,
       storedSize,
       storedMime,
       title,
@@ -735,8 +773,8 @@ async function handleCloudUploadArtwork(request, env, trackId) {
 
   const now = new Date().toISOString();
   await env.DB
-    .prepare("UPDATE cloud_tracks SET artwork_r2_key = ?, artwork_size_bytes = ?, updated_at = ? WHERE user_id = ? AND track_id = ?")
-    .bind(artKey, storedArtSize, now, auth.userId, cleanTrackId)
+    .prepare("UPDATE cloud_tracks SET artwork_r2_key = ?, artwork_size_bytes = ?, updated_at = ? WHERE user_id = ? AND (track_id = ? OR artwork_r2_key = ?)")
+    .bind(artKey, storedArtSize, now, auth.userId, cleanTrackId, artKey)
     .run();
 
   return jsonResponse({ track_id: cleanTrackId, artwork_r2_key: artKey, artwork_size_bytes: storedArtSize, updated_at: now });
@@ -904,18 +942,15 @@ async function handleCloudDeleteTrack(request, env, trackId) {
 }
 
 async function handleDeltaSync(request, env) {
-  const auth = await getAuthClaims(request, env);
-  if (!auth) return errResponse("Unauthorized", 401);
+  const auth = await requireActiveAuth(request, env);
+  if (auth.error) return auth.error;
   const userId = auth.userId;
 
   const body = await request.json().catch(() => ({}));
-  const deviceId = auth.deviceId || body.device_id || null;
-  let activeDevice = null;
-  if (deviceId) {
-    activeDevice = await getActiveDevice(env.DB, userId, deviceId);
-    if (!activeDevice) {
-      return errResponse("Device revoked", 401);
-    }
+  const deviceId = auth.deviceId;
+  const activeDevice = await getActiveDevice(env.DB, userId, deviceId);
+  if (!activeDevice) {
+    return errResponse("Device revoked", 401);
   }
   const favoritesIn = Array.isArray(body.favorites) ? body.favorites : [];
   const playlistsIn = Array.isArray(body.playlists) ? body.playlists : [];
@@ -1170,7 +1205,21 @@ function isBenchmarkTrack(item) {
     await env.DB.batch(stmts);
   }
 
-  const [favorites, playlists, playlistTracks, playHistory, libraryTracks, playbackState, settings, cloudTracks, devices] = await Promise.all([
+  const ltCursor = body.library_tracks_cursor && typeof body.library_tracks_cursor === "object"
+    ? body.library_tracks_cursor
+    : null;
+  const ltCursorTs = ltCursor?.updated_at ? String(ltCursor.updated_at) : null;
+  const ltCursorId = ltCursor?.track_id ? String(ltCursor.track_id) : "";
+
+  const libraryTracksQuery = ltCursorTs
+    ? env.DB.prepare(
+        "SELECT track_id, source_type, title, artist, album, duration_ms, artwork_url, format, added_at, updated_at, deleted_at FROM library_tracks WHERE user_id = ? AND (updated_at > ? OR (updated_at = ? AND track_id > ?)) ORDER BY updated_at ASC, track_id ASC LIMIT 501",
+      ).bind(userId, ltCursorTs, ltCursorTs, ltCursorId)
+    : env.DB.prepare(
+        "SELECT track_id, source_type, title, artist, album, duration_ms, artwork_url, format, added_at, updated_at, deleted_at FROM library_tracks WHERE user_id = ? AND updated_at > ? ORDER BY updated_at ASC, track_id ASC LIMIT 501",
+      ).bind(userId, since);
+
+  const [favorites, playlists, playlistTracks, playHistory, libraryTracksRaw, playbackState, settings, cloudTracks, devices] = await Promise.all([
     env.DB.prepare("SELECT track_id, title, artist, album, duration_ms, format, artwork_url, updated_at, deleted_at FROM favorites WHERE user_id = ? AND updated_at > ?")
       .bind(userId, since)
       .all(),
@@ -1183,10 +1232,7 @@ function isBenchmarkTrack(item) {
     env.DB.prepare("SELECT id, track_id, played_at, position_ms, title, artist, album, duration_ms, artwork_url, source_type, format, updated_at, deleted_at FROM play_history WHERE user_id = ? AND updated_at > ? ORDER BY played_at DESC LIMIT 200")
       .bind(userId, since)
       .all(),
-    env.DB.prepare("SELECT track_id, source_type, title, artist, album, duration_ms, artwork_url, format, added_at, updated_at, deleted_at FROM library_tracks WHERE user_id = ? AND updated_at > ? ORDER BY updated_at ASC LIMIT 500")
-      .bind(userId, since)
-      .all()
-      .catch(() => ({ results: [] })),
+    libraryTracksQuery.all().catch(() => ({ results: [] })),
     env.DB.prepare("SELECT track_id, position_ms, queue_json, updated_at FROM playback_state WHERE user_id = ? AND updated_at > ?")
       .bind(userId, since)
       .first(),
@@ -1200,13 +1246,22 @@ function isBenchmarkTrack(item) {
     fetchDevices(env.DB, userId),
   ]);
 
+  const rawLt = libraryTracksRaw.results || [];
+  const hasMore = rawLt.length > 500;
+  const pageLt = hasMore ? rawLt.slice(0, 500) : rawLt;
+  const nextCursor = hasMore && pageLt.length > 0
+    ? { updated_at: pageLt[pageLt.length - 1].updated_at, track_id: pageLt[pageLt.length - 1].track_id }
+    : null;
+
   return jsonResponse({
     server_time: now,
     favorites: favorites.results || [],
     playlists: playlists.results || [],
     playlist_tracks: playlistTracks.results || [],
     play_history: playHistory.results || [],
-    library_tracks: libraryTracks.results || [],
+    library_tracks: pageLt,
+    has_more: hasMore,
+    next_cursor: nextCursor,
     playback_state: playbackState || null,
     settings: settings.results || [],
     cloud_tracks: cloudTracks.results || [],
@@ -1273,27 +1328,42 @@ export default {
       if (request.method === "POST" && path === "/api/v1/auth/refresh") return await handleRefresh(request, env);
       if (request.method === "GET" && path === "/api/v1/auth/me") return await handleMe(request, env);
       if (request.method === "POST" && path === "/api/v1/sync/delta") return await handleDeltaSync(request, env);
+      if (request.method === "POST" && path === "/api/v1/cloud/stream-token") return await handleCloudStreamToken(request, env);
       if (request.method === "GET" && path === "/api/v1/cloud/quota") return await handleCloudQuota(request, env);
       const streamMatch = path.match(/^\/api\/v1\/cloud\/tracks\/([^/]+)\/stream$/);
       if ((request.method === "GET" || request.method === "HEAD") && streamMatch) {
-        return await handleCloudStreamTrack(request, env, decodeURIComponent(streamMatch[1]));
+        const trackId = safeDecodeParam(streamMatch[1]);
+        if (trackId === null) return errResponse("Invalid URL encoding", 400);
+        return await handleCloudStreamTrack(request, env, trackId);
       }
       const cloudTrackMatch = path.match(/^\/api\/v1\/cloud\/tracks\/([^/]+)$/);
       if (request.method === "PUT" && cloudTrackMatch) {
-        return await handleCloudUploadTrack(request, env, decodeURIComponent(cloudTrackMatch[1]));
+        const trackId = safeDecodeParam(cloudTrackMatch[1]);
+        if (trackId === null) return errResponse("Invalid URL encoding", 400);
+        return await handleCloudUploadTrack(request, env, trackId);
       }
       if (request.method === "DELETE" && cloudTrackMatch) {
-        return await handleCloudDeleteTrack(request, env, decodeURIComponent(cloudTrackMatch[1]));
+        const trackId = safeDecodeParam(cloudTrackMatch[1]);
+        if (trackId === null) return errResponse("Invalid URL encoding", 400);
+        return await handleCloudDeleteTrack(request, env, trackId);
       }
       const artMatch = path.match(/^\/api\/v1\/cloud\/artwork\/([^/]+)$/);
       if (request.method === "PUT" && artMatch) {
-        return await handleCloudUploadArtwork(request, env, decodeURIComponent(artMatch[1]));
+        const trackId = safeDecodeParam(artMatch[1]);
+        if (trackId === null) return errResponse("Invalid URL encoding", 400);
+        return await handleCloudUploadArtwork(request, env, trackId);
       }
       if (request.method === "GET" && artMatch) {
-        return await handleCloudGetArtwork(request, env, decodeURIComponent(artMatch[1]));
+        const trackId = safeDecodeParam(artMatch[1]);
+        if (trackId === null) return errResponse("Invalid URL encoding", 400);
+        return await handleCloudGetArtwork(request, env, trackId);
       }
       const delMatch = path.match(/^\/api\/v1\/devices\/([^/]+)$/);
-      if (request.method === "DELETE" && delMatch) return await handleDeleteDevice(request, env, decodeURIComponent(delMatch[1]));
+      if (request.method === "DELETE" && delMatch) {
+        const deviceId = safeDecodeParam(delMatch[1]);
+        if (deviceId === null) return errResponse("Invalid URL encoding", 400);
+        return await handleDeleteDevice(request, env, deviceId);
+      }
       return errResponse("Not found", 404);
     } catch (e) {
       if (e instanceof ConfigError) {

@@ -121,11 +121,17 @@ function createMockEnv() {
             const row = cloudTracks.get(`${args[0]}::${args[1]}`);
             return row && row.deleted_at === null ? { r2_key: row.r2_key, artwork_r2_key: row.artwork_r2_key } : null;
           }
-          if (norm.startsWith("SELECT r2_key, artwork_r2_key FROM cloud_tracks WHERE user_id = ? AND track_id = ?")) {
+          if (norm.startsWith("SELECT r2_key, artwork_r2_key, artwork_size_bytes FROM cloud_tracks WHERE user_id = ? AND track_id = ?")) {
             const row = cloudTracks.get(`${args[0]}::${args[1]}`);
-            return row ? { r2_key: row.r2_key, artwork_r2_key: row.artwork_r2_key } : null;
+            return row
+              ? {
+                  r2_key: row.r2_key,
+                  artwork_r2_key: row.artwork_r2_key,
+                  artwork_size_bytes: row.artwork_size_bytes || 0,
+                }
+              : null;
           }
-          if (norm.startsWith("SELECT r2_key, file_size_bytes, mime_type, artwork_r2_key FROM cloud_tracks WHERE user_id = ? AND sha256 = ? AND deleted_at IS NULL LIMIT 1")) {
+          if (norm.startsWith("SELECT r2_key, file_size_bytes, mime_type, artwork_r2_key, artwork_size_bytes FROM cloud_tracks WHERE user_id = ? AND sha256 = ? AND deleted_at IS NULL LIMIT 1")) {
             for (const row of cloudTracks.values()) {
               if (row.user_id === args[0] && row.sha256 === args[1] && row.deleted_at === null) {
                 return {
@@ -133,6 +139,7 @@ function createMockEnv() {
                   file_size_bytes: row.file_size_bytes,
                   mime_type: row.mime_type,
                   artwork_r2_key: row.artwork_r2_key,
+                  artwork_size_bytes: row.artwork_size_bytes || 0,
                 };
               }
             }
@@ -159,11 +166,22 @@ function createMockEnv() {
             const list = [...devices.values()].filter((d) => d.user_id === args[0]);
             return { results: list };
           }
+          if (norm.includes("FROM library_tracks WHERE user_id = ? AND (updated_at > ? OR (updated_at = ? AND track_id > ?))")) {
+            const list = [...libraryTracks.values()]
+              .filter(
+                (r) =>
+                  r.user_id === args[0] &&
+                  (r.updated_at > args[1] || (r.updated_at === args[2] && r.track_id > args[3])),
+              )
+              .sort((a, b) => a.updated_at.localeCompare(b.updated_at) || a.track_id.localeCompare(b.track_id))
+              .slice(0, 501);
+            return { results: list };
+          }
           if (norm.includes("FROM library_tracks WHERE user_id = ? AND updated_at > ?")) {
             const list = [...libraryTracks.values()]
               .filter((r) => r.user_id === args[0] && r.updated_at > args[1])
-              .sort((a, b) => a.updated_at.localeCompare(b.updated_at))
-              .slice(0, 500);
+              .sort((a, b) => a.updated_at.localeCompare(b.updated_at) || a.track_id.localeCompare(b.track_id))
+              .slice(0, 501);
             return { results: list };
           }
           if (norm.includes("FROM cloud_tracks WHERE user_id = ? AND updated_at > ?")) {
@@ -229,27 +247,32 @@ function createMockEnv() {
               sha256: args[2],
               r2_key: args[3],
               artwork_r2_key: args[4] ?? prev?.artwork_r2_key ?? null,
-              file_size_bytes: args[5],
-              mime_type: args[6],
-              title: args[7],
-              artist: args[8],
-              album: args[9],
-              duration_ms: args[10],
-              format: args[11],
-              sample_rate: args[12],
-              bit_depth: args[13],
-              bitrate_kbps: args[14],
-              updated_at: args[15],
+              artwork_size_bytes: args[5] > 0 ? args[5] : (prev?.artwork_size_bytes || 0),
+              file_size_bytes: args[6],
+              mime_type: args[7],
+              title: args[8],
+              artist: args[9],
+              album: args[10],
+              duration_ms: args[11],
+              format: args[12],
+              sample_rate: args[13],
+              bit_depth: args[14],
+              bitrate_kbps: args[15],
+              updated_at: args[16],
               deleted_at: null,
             });
             return { success: true };
           }
-          if (norm.startsWith("UPDATE cloud_tracks SET artwork_r2_key = ?, artwork_size_bytes = ?, updated_at = ? WHERE user_id = ? AND track_id = ?")) {
-            const row = cloudTracks.get(`${args[3]}::${args[4]}`);
-            if (row) {
-              row.artwork_r2_key = args[0];
-              row.artwork_size_bytes = args[1];
-              row.updated_at = args[2];
+          if (norm.startsWith("UPDATE cloud_tracks SET artwork_r2_key = ?, artwork_size_bytes = ?, updated_at = ? WHERE user_id = ? AND (track_id = ? OR artwork_r2_key = ?)")) {
+            for (const row of cloudTracks.values()) {
+              if (
+                row.user_id === args[3] &&
+                (row.track_id === args[4] || row.artwork_r2_key === args[5])
+              ) {
+                row.artwork_r2_key = args[0];
+                row.artwork_size_bytes = args[1];
+                row.updated_at = args[2];
+              }
             }
             return { success: true };
           }
@@ -690,4 +713,249 @@ test("library_tracks delta sync: LWW, tombstones, 200 batch limit, benchmark exc
   const afterDel = await delRes.json();
   assert.equal(afterDel.library_tracks.find((t) => t.track_id === "yt_abc123").title, "High Enough");
   assert.equal(afterDel.library_tracks.find((t) => t.track_id === "local_deadbeef").deleted_at, t2);
+});
+
+test("Stage 1: D1 migration 0004+0005 has no duplicate artwork_size_bytes, dedup preserves artwork quota, invalid encoding returns 400", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { createHash } = await import("node:crypto");
+  const m0004 = readFileSync(new URL("../migrations/0004_cloud_tracks.sql", import.meta.url), "utf8");
+  const m0005 = readFileSync(new URL("../migrations/0005_artwork_size_bytes.sql", import.meta.url), "utf8");
+  assert.equal(m0004.includes("artwork_size_bytes"), false, "0004 must not duplicate artwork_size_bytes");
+  assert.equal(m0005.includes("ADD COLUMN artwork_size_bytes"), true);
+
+  const mock = createMockEnv();
+  const regRes = await req(mock.env, "POST", "/api/v1/auth/register", {
+    headers: { "Content-Type": "application/json", "CF-Connecting-IP": "10.9.0.1" },
+    body: JSON.stringify({
+      email: "dedup@example.com",
+      display_name: "Dedup",
+      password: "Password123!",
+      device_id: "dev_dedup",
+      platform: "Linux",
+      device_name: "Dedup Box",
+    }),
+  });
+  const { token } = await regRes.json();
+
+  const audio = new Uint8Array(1024).fill(7);
+  const sha = createHash("sha256").update(audio).digest("hex");
+  const art = new Uint8Array(256).fill(9);
+
+  // Upload original track + artwork
+  assert.equal(
+    (
+      await req(mock.env, "PUT", "/api/v1/cloud/tracks/orig_1", {
+        token,
+        headers: {
+          "Content-Type": "audio/flac",
+          "Content-Length": String(audio.byteLength),
+          "X-Sona-Sha256": sha,
+          "X-Sona-Meta": encodeURIComponent(JSON.stringify({ title: "Orig", artist: "A", format: "FLAC" })),
+          "CF-Connecting-IP": "10.9.0.2",
+        },
+        body: audio,
+      })
+    ).status,
+    200,
+  );
+  assert.equal(
+    (
+      await req(mock.env, "PUT", "/api/v1/cloud/artwork/orig_1", {
+        token,
+        headers: {
+          "Content-Type": "image/jpeg",
+          "Content-Length": String(art.byteLength),
+          "CF-Connecting-IP": "10.9.0.2",
+        },
+        body: art,
+      })
+    ).status,
+    200,
+  );
+
+  // Upload deduped copy inheriting artwork_size_bytes
+  const dupRes = await req(mock.env, "PUT", "/api/v1/cloud/tracks/dup_2", {
+    token,
+    headers: {
+      "Content-Type": "audio/flac",
+      "Content-Length": String(audio.byteLength),
+      "X-Sona-Sha256": sha,
+      "X-Sona-Meta": encodeURIComponent(JSON.stringify({ title: "Dup", artist: "A", format: "FLAC" })),
+      "CF-Connecting-IP": "10.9.0.2",
+    },
+    body: audio,
+  });
+  assert.equal(dupRes.status, 200);
+  const dupBody = await dupRes.json();
+  assert.equal(dupBody.deduplicated, true);
+
+  // Delete original track; quota must still include artwork_size_bytes via dup_2
+  assert.equal(
+    (
+      await req(mock.env, "DELETE", "/api/v1/cloud/tracks/orig_1", {
+        token,
+        headers: { "CF-Connecting-IP": "10.9.0.2" },
+      })
+    ).status,
+    200,
+  );
+  const qRes = await req(mock.env, "GET", "/api/v1/cloud/quota", {
+    token,
+    headers: { "CF-Connecting-IP": "10.9.0.2" },
+  });
+  const q = await qRes.json();
+  assert.equal(q.used_bytes, audio.byteLength + art.byteLength);
+
+  // Malformed URL encoding must return 400, not 500
+  const badTrack = await req(mock.env, "GET", "/api/v1/cloud/tracks/%E0%A4%A/stream", {
+    token,
+    headers: { "CF-Connecting-IP": "10.9.0.3" },
+  });
+  assert.equal(badTrack.status, 400);
+
+  const badDev = await req(mock.env, "DELETE", "/api/v1/devices/%E0%A4%A", {
+    token,
+    headers: { "CF-Connecting-IP": "10.9.0.3" },
+  });
+  assert.equal(badDev.status, 400);
+});
+
+test("Stage 3: /auth/me and DELETE /devices/:id reject tokens without did and revoked devices", async () => {
+  const mock = createMockEnv();
+  const regRes = await req(mock.env, "POST", "/api/v1/auth/register", {
+    headers: { "Content-Type": "application/json", "CF-Connecting-IP": "10.10.0.1" },
+    body: JSON.stringify({
+      email: "sec@example.com",
+      display_name: "Sec",
+      password: "Password123!",
+      device_id: "dev_sec_1",
+      platform: "Linux",
+      device_name: "Sec Box",
+    }),
+  });
+  const { token, user } = await regRes.json();
+
+  // Revoke device -> /auth/me and DELETE /devices must return 401
+  assert.equal((await req(mock.env, "DELETE", "/api/v1/devices/dev_sec_1", { token })).status, 200);
+  assert.equal((await req(mock.env, "GET", "/api/v1/auth/me", { token })).status, 401);
+  assert.equal((await req(mock.env, "DELETE", "/api/v1/devices/dev_sec_1", { token })).status, 401);
+
+  // Forge JWT signed with valid secret but missing `did`
+  const b64u = (str) => Buffer.from(str).toString("base64url");
+  const { createHmac } = await import("node:crypto");
+  const hdr = b64u(JSON.stringify({ alg: "HS256", typ: "JWT" }));
+  const pay = b64u(JSON.stringify({ sub: user.id, email: user.email, exp: Math.floor(Date.now() / 1000) + 3600 }));
+  const sig = createHmac("sha256", mock.env.JWT_SECRET).update(`${hdr}.${pay}`).digest("base64url");
+  const noDidToken = `${hdr}.${pay}.${sig}`;
+  assert.equal((await req(mock.env, "GET", "/api/v1/auth/me", { token: noDidToken })).status, 401);
+});
+
+test("Stage 5: stream-token scoping (cloud_read rejected on /auth/me & /sync/delta) and cursor pagination >500", async () => {
+  const { createHash } = await import("node:crypto");
+  const mock = createMockEnv();
+  const regRes = await req(mock.env, "POST", "/api/v1/auth/register", {
+    headers: { "Content-Type": "application/json", "CF-Connecting-IP": "10.11.0.1" },
+    body: JSON.stringify({
+      email: "v2@example.com",
+      display_name: "V2",
+      password: "Password123!",
+      device_id: "dev_v2",
+      platform: "Linux",
+      device_name: "V2 Box",
+    }),
+  });
+  const { token } = await regRes.json();
+
+  // Issue short-lived scoped stream token
+  const stRes = await req(mock.env, "POST", "/api/v1/cloud/stream-token", {
+    token,
+    headers: { "Content-Type": "application/json", "CF-Connecting-IP": "10.11.0.2" },
+    body: JSON.stringify({ track_id: "st_track_1" }),
+  });
+  assert.equal(stRes.status, 200);
+  const { token: streamTok, expires_at } = await stRes.json();
+  assert.ok(streamTok);
+  assert.ok(expires_at);
+
+  // Scoped stream token MUST be rejected on non-stream endpoints
+  assert.equal((await req(mock.env, "GET", "/api/v1/auth/me", { token: streamTok })).status, 403);
+  assert.equal(
+    (
+      await req(mock.env, "POST", "/api/v1/sync/delta", {
+        token: streamTok,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      })
+    ).status,
+    403,
+  );
+
+  // Upload track and verify stream token works via ?t=
+  const audio = new Uint8Array(512).fill(5);
+  const sha = createHash("sha256").update(audio).digest("hex");
+  assert.equal(
+    (
+      await req(mock.env, "PUT", "/api/v1/cloud/tracks/st_track_1", {
+        token,
+        headers: {
+          "Content-Type": "audio/opus",
+          "Content-Length": String(audio.byteLength),
+          "X-Sona-Sha256": sha,
+          "X-Sona-Meta": encodeURIComponent(JSON.stringify({ title: "ST", artist: "A", format: "OPUS" })),
+        },
+        body: audio,
+      })
+    ).status,
+    200,
+  );
+  assert.equal(
+    (await req(mock.env, "GET", `/api/v1/cloud/tracks/st_track_1/stream?t=${encodeURIComponent(streamTok)}`)).status,
+    200,
+  );
+
+  // Seed 520 library tracks in 3 batches (200 + 200 + 120)
+  for (let b = 0; b < 3; b++) {
+    const start = b * 200;
+    const end = Math.min(start + 200, 520);
+    const batch = [];
+    for (let i = start; i < end; i++) {
+      const ts = new Date(Date.parse("2026-12-01T00:00:00.000Z") + i * 1000).toISOString();
+      batch.push({
+        track_id: `lt_${String(i).padStart(4, "0")}`,
+        source_type: "online",
+        title: `Song ${i}`,
+        artist: `Artist ${i}`,
+        updated_at: ts,
+      });
+    }
+    const pr = await req(mock.env, "POST", "/api/v1/sync/delta", {
+      token,
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "10.11.0.3" },
+      body: JSON.stringify({ library_tracks: batch }),
+    });
+    assert.equal(pr.status, 200);
+  }
+
+  // Pull page 1 -> 500 tracks + has_more: true + next_cursor
+  const p1 = await (
+    await req(mock.env, "POST", "/api/v1/sync/delta", {
+      token,
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "10.11.0.4" },
+      body: JSON.stringify({ since: null }),
+    })
+  ).json();
+  assert.equal(p1.library_tracks.length, 500);
+  assert.equal(p1.has_more, true);
+  assert.ok(p1.next_cursor?.track_id);
+
+  // Pull page 2 -> remaining 20 tracks + has_more: false
+  const p2 = await (
+    await req(mock.env, "POST", "/api/v1/sync/delta", {
+      token,
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "10.11.0.4" },
+      body: JSON.stringify({ since: null, library_tracks_cursor: p1.next_cursor }),
+    })
+  ).json();
+  assert.equal(p2.library_tracks.length, 20);
+  assert.equal(p2.has_more, false);
 });

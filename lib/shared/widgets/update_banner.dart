@@ -77,7 +77,8 @@ Future<void> showUpdateDialog(
   WidgetRef ref,
   AppUpdateInfo info,
 ) async {
-  final updater = ref.read(sonaServicesProvider).updater;
+  final services = ref.read(sonaServicesProvider);
+  final updater = services.updater;
   final isIos = Platform.isIOS;
 
   await showDialog<void>(
@@ -111,6 +112,7 @@ Future<void> showUpdateDialog(
                     statusText = 'Скачано $mb$totMb';
                   });
                 },
+                onBeforeExit: () => services.dispose(),
               );
               if (!ctx.mounted) return;
               setState(() {

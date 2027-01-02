@@ -61,5 +61,6 @@ dist/
 *.jks
 *.keystore
 key.properties
+android/key.properties
 sona-env.sh
 macket/
