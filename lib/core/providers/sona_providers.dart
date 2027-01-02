@@ -60,6 +60,7 @@ class SonaAppState {
   const SonaAppState({
     this.isInitialized = false,
     this.themeMode = SonaThemeMode.dark,
+    this.localeCode = 'system',
     this.offlineMode = false,
     this.autoCachePlayed = false,
     this.autoCleanupCloudAfterDownload = false,
@@ -103,6 +104,7 @@ class SonaAppState {
 
   final bool isInitialized;
   final SonaThemeMode themeMode;
+  final String localeCode; // 'system' | 'ru' | 'en'
   final bool offlineMode;
   final bool autoCachePlayed;
   final bool autoCleanupCloudAfterDownload;
@@ -174,6 +176,7 @@ class SonaAppState {
   SonaAppState copyWith({
     bool? isInitialized,
     SonaThemeMode? themeMode,
+    String? localeCode,
     bool? offlineMode,
     bool? autoCachePlayed,
     bool? autoCleanupCloudAfterDownload,
@@ -223,6 +226,7 @@ class SonaAppState {
     return SonaAppState(
       isInitialized: isInitialized ?? this.isInitialized,
       themeMode: themeMode ?? this.themeMode,
+      localeCode: localeCode ?? this.localeCode,
       offlineMode: offlineMode ?? this.offlineMode,
       autoCachePlayed: autoCachePlayed ?? this.autoCachePlayed,
       autoCleanupCloudAfterDownload:
@@ -692,6 +696,8 @@ class SonaController extends StateNotifier<SonaAppState> {
       (m) => m.name == themeStr,
       orElse: () => SonaThemeMode.dark,
     );
+    final rawLocale = settings['app_locale'] ?? 'system';
+    final localeCode = (rawLocale == 'ru' || rawLocale == 'en') ? rawLocale : 'system';
     final offlineMode = settings['offline_mode'] == '1';
     final autoCache = settings['auto_cache'] == '1';
     final autoCleanupCloud = settings['cloud_auto_cleanup_after_download'] == '1';
@@ -709,6 +715,7 @@ class SonaController extends StateNotifier<SonaAppState> {
     state = state.copyWith(
       isInitialized: true,
       themeMode: themeMode,
+      localeCode: localeCode,
       offlineMode: offlineMode,
       autoCachePlayed: autoCache,
       autoCleanupCloudAfterDownload: autoCleanupCloud,
@@ -1306,6 +1313,13 @@ class SonaController extends StateNotifier<SonaAppState> {
     if (state.searchQuery.isNotEmpty) {
       unawaited(search(state.searchQuery));
     }
+  }
+
+  Future<void> setLocaleCode(String code) async {
+    final normalized = (code == 'ru' || code == 'en') ? code : 'system';
+    await services.db.setSetting('app_locale', normalized);
+    state = state.copyWith(localeCode: normalized);
+    _scheduleAutoSync();
   }
 
   Future<void> setOfflineMode(bool enabled) async {
