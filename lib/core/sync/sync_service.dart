@@ -169,7 +169,25 @@ class SyncService {
     }
   }
 
-  Future<String?> refreshToken(String serverUrl) async {
+  Future<String?>? _refreshInFlight;
+
+  Future<String?> refreshToken(String serverUrl) {
+    final existing = _refreshInFlight;
+    if (existing != null) return existing;
+    final future = _runRefreshToken(serverUrl);
+    _refreshInFlight = future;
+    return future;
+  }
+
+  Future<String?> _runRefreshToken(String serverUrl) async {
+    try {
+      return await _doRefreshToken(serverUrl);
+    } finally {
+      _refreshInFlight = null;
+    }
+  }
+
+  Future<String?> _doRefreshToken(String serverUrl) async {
     final token = await _readSecret(_kTokenKey);
     if (token == null || token.isEmpty) return null;
     final deviceId = await getOrCreateDeviceId();
@@ -235,19 +253,30 @@ class SyncService {
       return await action(activeToken);
     } on DioException catch (e) {
       if (e.response?.statusCode == 401) {
+        String? refreshed;
         try {
-          final refreshed = await refreshToken(serverUrl);
-          if (refreshed != null && refreshed.isNotEmpty) {
-            return await action(refreshed);
-          }
+          refreshed = await refreshToken(serverUrl);
         } on DioException catch (re) {
           if (re.response?.statusCode == 401) {
             await logout();
             throw const SyncUnauthorizedException('Устройство было отозвано. Войдите снова.');
           }
-        } catch (_) {}
-        await logout();
-        throw const SyncUnauthorizedException('Устройство было отозвано. Войдите снова.');
+          // Transient network/timeout/5xx error during refresh: do NOT log out.
+          rethrow;
+        }
+        if (refreshed == null || refreshed.isEmpty) {
+          await logout();
+          throw const SyncUnauthorizedException('Устройство было отозвано. Войдите снова.');
+        }
+        try {
+          return await action(refreshed);
+        } on DioException catch (retryErr) {
+          if (retryErr.response?.statusCode == 401) {
+            await logout();
+            throw const SyncUnauthorizedException('Устройство было отозвано. Войдите снова.');
+          }
+          rethrow;
+        }
       }
       rethrow;
     }

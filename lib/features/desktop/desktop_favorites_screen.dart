@@ -240,11 +240,11 @@ class _DesktopFavoritesScreenState extends ConsumerState<DesktopFavoritesScreen>
           MultiSelectActionBar(
             selection: _selection,
             allTracks: displayed,
-            deleteLabel: 'Удалить из медиатеки',
-            confirmDeleteTitle: 'Удалить треки?',
-            confirmDeleteBody: 'Выбранные треки ({n} шт.) будут скрыты из медиатеки.',
+            deleteLabel: 'Убрать из избранного',
+            confirmDeleteTitle: 'Убрать из избранного?',
+            confirmDeleteBody: 'Выбранные треки ({n} шт.) будут убраны из избранного.',
             onDelete: (selected) =>
-                controller.deleteTracksFromLibrary(selected.map((t) => t.id).toList()),
+                controller.removeTracksFromFavorites(selected.map((t) => t.id).toList()),
           ),
           ListenableBuilder(
             listenable: _selection,

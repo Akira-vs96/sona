@@ -142,7 +142,9 @@ class _DesktopLibraryScreenState extends ConsumerState<DesktopLibraryScreen> {
                     SizedBox(
                       width: 170,
                       child: LinearProgressIndicator(
-                        value: (cacheUsedGb / cacheLimitGb).clamp(0.0, 1.0),
+                        value: cacheLimitGb <= 0
+                            ? 0.0
+                            : (cacheUsedGb / cacheLimitGb).clamp(0.0, 1.0),
                         backgroundColor: p.border,
                         color: p.accent,
                         minHeight: 3,

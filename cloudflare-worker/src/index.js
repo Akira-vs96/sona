@@ -31,6 +31,14 @@ const MAX_RATE_KEYS = 5_000;
 const memRateLimits = new Map();
 let lastAuthRlPruneMs = 0;
 
+function safeDecodeParam(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
 function getClientIp(request) {
   return (
     request.headers.get("cf-connecting-ip") ||
@@ -560,13 +568,13 @@ async function handleCloudUploadTrack(request, env, trackId) {
   const bitrateKbps = meta.bitrate_kbps != null ? Math.round(Number(meta.bitrate_kbps)) || null : null;
 
   const existingForTrack = await env.DB
-    .prepare("SELECT r2_key, artwork_r2_key FROM cloud_tracks WHERE user_id = ? AND track_id = ?")
+    .prepare("SELECT r2_key, artwork_r2_key, artwork_size_bytes FROM cloud_tracks WHERE user_id = ? AND track_id = ?")
     .bind(auth.userId, cleanTrackId)
     .first();
 
   const dup = await env.DB
     .prepare(
-      "SELECT r2_key, file_size_bytes, mime_type, artwork_r2_key FROM cloud_tracks WHERE user_id = ? AND sha256 = ? AND deleted_at IS NULL LIMIT 1",
+      "SELECT r2_key, file_size_bytes, mime_type, artwork_r2_key, artwork_size_bytes FROM cloud_tracks WHERE user_id = ? AND sha256 = ? AND deleted_at IS NULL LIMIT 1",
     )
     .bind(auth.userId, sha256)
     .first();
@@ -575,6 +583,9 @@ async function handleCloudUploadTrack(request, env, trackId) {
   let storedSize;
   let storedMime;
   let artworkR2Key = existingForTrack?.artwork_r2_key || dup?.artwork_r2_key || null;
+  let artworkSizeBytes = artworkR2Key
+    ? Number(existingForTrack?.artwork_size_bytes || dup?.artwork_size_bytes || 0)
+    : 0;
   let deduplicated = false;
 
   if (dup) {
@@ -625,14 +636,18 @@ async function handleCloudUploadTrack(request, env, trackId) {
   const now = new Date().toISOString();
   await env.DB.prepare(
     `INSERT INTO cloud_tracks (
-       user_id, track_id, sha256, r2_key, artwork_r2_key, file_size_bytes, mime_type,
+       user_id, track_id, sha256, r2_key, artwork_r2_key, artwork_size_bytes, file_size_bytes, mime_type,
        title, artist, album, duration_ms, format, sample_rate, bit_depth, bitrate_kbps,
        updated_at, deleted_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
      ON CONFLICT(user_id, track_id) DO UPDATE SET
        sha256 = excluded.sha256,
        r2_key = excluded.r2_key,
        artwork_r2_key = COALESCE(excluded.artwork_r2_key, cloud_tracks.artwork_r2_key),
+       artwork_size_bytes = CASE
+         WHEN excluded.artwork_size_bytes > 0 THEN excluded.artwork_size_bytes
+         ELSE cloud_tracks.artwork_size_bytes
+       END,
        file_size_bytes = excluded.file_size_bytes,
        mime_type = excluded.mime_type,
        title = excluded.title,
@@ -652,6 +667,7 @@ async function handleCloudUploadTrack(request, env, trackId) {
       sha256,
       r2Key,
       artworkR2Key,
+      artworkSizeBytes,
       storedSize,
       storedMime,
       title,
@@ -735,8 +751,8 @@ async function handleCloudUploadArtwork(request, env, trackId) {
 
   const now = new Date().toISOString();
   await env.DB
-    .prepare("UPDATE cloud_tracks SET artwork_r2_key = ?, artwork_size_bytes = ?, updated_at = ? WHERE user_id = ? AND track_id = ?")
-    .bind(artKey, storedArtSize, now, auth.userId, cleanTrackId)
+    .prepare("UPDATE cloud_tracks SET artwork_r2_key = ?, artwork_size_bytes = ?, updated_at = ? WHERE user_id = ? AND (track_id = ? OR artwork_r2_key = ?)")
+    .bind(artKey, storedArtSize, now, auth.userId, cleanTrackId, artKey)
     .run();
 
   return jsonResponse({ track_id: cleanTrackId, artwork_r2_key: artKey, artwork_size_bytes: storedArtSize, updated_at: now });
@@ -1276,24 +1292,38 @@ export default {
       if (request.method === "GET" && path === "/api/v1/cloud/quota") return await handleCloudQuota(request, env);
       const streamMatch = path.match(/^\/api\/v1\/cloud\/tracks\/([^/]+)\/stream$/);
       if ((request.method === "GET" || request.method === "HEAD") && streamMatch) {
-        return await handleCloudStreamTrack(request, env, decodeURIComponent(streamMatch[1]));
+        const trackId = safeDecodeParam(streamMatch[1]);
+        if (trackId === null) return errResponse("Invalid URL encoding", 400);
+        return await handleCloudStreamTrack(request, env, trackId);
       }
       const cloudTrackMatch = path.match(/^\/api\/v1\/cloud\/tracks\/([^/]+)$/);
       if (request.method === "PUT" && cloudTrackMatch) {
-        return await handleCloudUploadTrack(request, env, decodeURIComponent(cloudTrackMatch[1]));
+        const trackId = safeDecodeParam(cloudTrackMatch[1]);
+        if (trackId === null) return errResponse("Invalid URL encoding", 400);
+        return await handleCloudUploadTrack(request, env, trackId);
       }
       if (request.method === "DELETE" && cloudTrackMatch) {
-        return await handleCloudDeleteTrack(request, env, decodeURIComponent(cloudTrackMatch[1]));
+        const trackId = safeDecodeParam(cloudTrackMatch[1]);
+        if (trackId === null) return errResponse("Invalid URL encoding", 400);
+        return await handleCloudDeleteTrack(request, env, trackId);
       }
       const artMatch = path.match(/^\/api\/v1\/cloud\/artwork\/([^/]+)$/);
       if (request.method === "PUT" && artMatch) {
-        return await handleCloudUploadArtwork(request, env, decodeURIComponent(artMatch[1]));
+        const trackId = safeDecodeParam(artMatch[1]);
+        if (trackId === null) return errResponse("Invalid URL encoding", 400);
+        return await handleCloudUploadArtwork(request, env, trackId);
       }
       if (request.method === "GET" && artMatch) {
-        return await handleCloudGetArtwork(request, env, decodeURIComponent(artMatch[1]));
+        const trackId = safeDecodeParam(artMatch[1]);
+        if (trackId === null) return errResponse("Invalid URL encoding", 400);
+        return await handleCloudGetArtwork(request, env, trackId);
       }
       const delMatch = path.match(/^\/api\/v1\/devices\/([^/]+)$/);
-      if (request.method === "DELETE" && delMatch) return await handleDeleteDevice(request, env, decodeURIComponent(delMatch[1]));
+      if (request.method === "DELETE" && delMatch) {
+        const deviceId = safeDecodeParam(delMatch[1]);
+        if (deviceId === null) return errResponse("Invalid URL encoding", 400);
+        return await handleDeleteDevice(request, env, deviceId);
+      }
       return errResponse("Not found", 404);
     } catch (e) {
       if (e instanceof ConfigError) {

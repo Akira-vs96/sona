@@ -121,11 +121,17 @@ function createMockEnv() {
             const row = cloudTracks.get(`${args[0]}::${args[1]}`);
             return row && row.deleted_at === null ? { r2_key: row.r2_key, artwork_r2_key: row.artwork_r2_key } : null;
           }
-          if (norm.startsWith("SELECT r2_key, artwork_r2_key FROM cloud_tracks WHERE user_id = ? AND track_id = ?")) {
+          if (norm.startsWith("SELECT r2_key, artwork_r2_key, artwork_size_bytes FROM cloud_tracks WHERE user_id = ? AND track_id = ?")) {
             const row = cloudTracks.get(`${args[0]}::${args[1]}`);
-            return row ? { r2_key: row.r2_key, artwork_r2_key: row.artwork_r2_key } : null;
+            return row
+              ? {
+                  r2_key: row.r2_key,
+                  artwork_r2_key: row.artwork_r2_key,
+                  artwork_size_bytes: row.artwork_size_bytes || 0,
+                }
+              : null;
           }
-          if (norm.startsWith("SELECT r2_key, file_size_bytes, mime_type, artwork_r2_key FROM cloud_tracks WHERE user_id = ? AND sha256 = ? AND deleted_at IS NULL LIMIT 1")) {
+          if (norm.startsWith("SELECT r2_key, file_size_bytes, mime_type, artwork_r2_key, artwork_size_bytes FROM cloud_tracks WHERE user_id = ? AND sha256 = ? AND deleted_at IS NULL LIMIT 1")) {
             for (const row of cloudTracks.values()) {
               if (row.user_id === args[0] && row.sha256 === args[1] && row.deleted_at === null) {
                 return {
@@ -133,6 +139,7 @@ function createMockEnv() {
                   file_size_bytes: row.file_size_bytes,
                   mime_type: row.mime_type,
                   artwork_r2_key: row.artwork_r2_key,
+                  artwork_size_bytes: row.artwork_size_bytes || 0,
                 };
               }
             }
@@ -229,27 +236,32 @@ function createMockEnv() {
               sha256: args[2],
               r2_key: args[3],
               artwork_r2_key: args[4] ?? prev?.artwork_r2_key ?? null,
-              file_size_bytes: args[5],
-              mime_type: args[6],
-              title: args[7],
-              artist: args[8],
-              album: args[9],
-              duration_ms: args[10],
-              format: args[11],
-              sample_rate: args[12],
-              bit_depth: args[13],
-              bitrate_kbps: args[14],
-              updated_at: args[15],
+              artwork_size_bytes: args[5] > 0 ? args[5] : (prev?.artwork_size_bytes || 0),
+              file_size_bytes: args[6],
+              mime_type: args[7],
+              title: args[8],
+              artist: args[9],
+              album: args[10],
+              duration_ms: args[11],
+              format: args[12],
+              sample_rate: args[13],
+              bit_depth: args[14],
+              bitrate_kbps: args[15],
+              updated_at: args[16],
               deleted_at: null,
             });
             return { success: true };
           }
-          if (norm.startsWith("UPDATE cloud_tracks SET artwork_r2_key = ?, artwork_size_bytes = ?, updated_at = ? WHERE user_id = ? AND track_id = ?")) {
-            const row = cloudTracks.get(`${args[3]}::${args[4]}`);
-            if (row) {
-              row.artwork_r2_key = args[0];
-              row.artwork_size_bytes = args[1];
-              row.updated_at = args[2];
+          if (norm.startsWith("UPDATE cloud_tracks SET artwork_r2_key = ?, artwork_size_bytes = ?, updated_at = ? WHERE user_id = ? AND (track_id = ? OR artwork_r2_key = ?)")) {
+            for (const row of cloudTracks.values()) {
+              if (
+                row.user_id === args[3] &&
+                (row.track_id === args[4] || row.artwork_r2_key === args[5])
+              ) {
+                row.artwork_r2_key = args[0];
+                row.artwork_size_bytes = args[1];
+                row.updated_at = args[2];
+              }
             }
             return { success: true };
           }
@@ -690,4 +702,109 @@ test("library_tracks delta sync: LWW, tombstones, 200 batch limit, benchmark exc
   const afterDel = await delRes.json();
   assert.equal(afterDel.library_tracks.find((t) => t.track_id === "yt_abc123").title, "High Enough");
   assert.equal(afterDel.library_tracks.find((t) => t.track_id === "local_deadbeef").deleted_at, t2);
+});
+
+test("Stage 1: D1 migration 0004+0005 has no duplicate artwork_size_bytes, dedup preserves artwork quota, invalid encoding returns 400", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { createHash } = await import("node:crypto");
+  const m0004 = readFileSync(new URL("../migrations/0004_cloud_tracks.sql", import.meta.url), "utf8");
+  const m0005 = readFileSync(new URL("../migrations/0005_artwork_size_bytes.sql", import.meta.url), "utf8");
+  assert.equal(m0004.includes("artwork_size_bytes"), false, "0004 must not duplicate artwork_size_bytes");
+  assert.equal(m0005.includes("ADD COLUMN artwork_size_bytes"), true);
+
+  const mock = createMockEnv();
+  const regRes = await req(mock.env, "POST", "/api/v1/auth/register", {
+    headers: { "Content-Type": "application/json", "CF-Connecting-IP": "10.9.0.1" },
+    body: JSON.stringify({
+      email: "dedup@example.com",
+      display_name: "Dedup",
+      password: "Password123!",
+      device_id: "dev_dedup",
+      platform: "Linux",
+      device_name: "Dedup Box",
+    }),
+  });
+  const { token } = await regRes.json();
+
+  const audio = new Uint8Array(1024).fill(7);
+  const sha = createHash("sha256").update(audio).digest("hex");
+  const art = new Uint8Array(256).fill(9);
+
+  // Upload original track + artwork
+  assert.equal(
+    (
+      await req(mock.env, "PUT", "/api/v1/cloud/tracks/orig_1", {
+        token,
+        headers: {
+          "Content-Type": "audio/flac",
+          "Content-Length": String(audio.byteLength),
+          "X-Sona-Sha256": sha,
+          "X-Sona-Meta": encodeURIComponent(JSON.stringify({ title: "Orig", artist: "A", format: "FLAC" })),
+          "CF-Connecting-IP": "10.9.0.2",
+        },
+        body: audio,
+      })
+    ).status,
+    200,
+  );
+  assert.equal(
+    (
+      await req(mock.env, "PUT", "/api/v1/cloud/artwork/orig_1", {
+        token,
+        headers: {
+          "Content-Type": "image/jpeg",
+          "Content-Length": String(art.byteLength),
+          "CF-Connecting-IP": "10.9.0.2",
+        },
+        body: art,
+      })
+    ).status,
+    200,
+  );
+
+  // Upload deduped copy inheriting artwork_size_bytes
+  const dupRes = await req(mock.env, "PUT", "/api/v1/cloud/tracks/dup_2", {
+    token,
+    headers: {
+      "Content-Type": "audio/flac",
+      "Content-Length": String(audio.byteLength),
+      "X-Sona-Sha256": sha,
+      "X-Sona-Meta": encodeURIComponent(JSON.stringify({ title: "Dup", artist: "A", format: "FLAC" })),
+      "CF-Connecting-IP": "10.9.0.2",
+    },
+    body: audio,
+  });
+  assert.equal(dupRes.status, 200);
+  const dupBody = await dupRes.json();
+  assert.equal(dupBody.deduplicated, true);
+
+  // Delete original track; quota must still include artwork_size_bytes via dup_2
+  assert.equal(
+    (
+      await req(mock.env, "DELETE", "/api/v1/cloud/tracks/orig_1", {
+        token,
+        headers: { "CF-Connecting-IP": "10.9.0.2" },
+      })
+    ).status,
+    200,
+  );
+  const qRes = await req(mock.env, "GET", "/api/v1/cloud/quota", {
+    token,
+    headers: { "CF-Connecting-IP": "10.9.0.2" },
+  });
+  const q = await qRes.json();
+  assert.equal(q.used_bytes, audio.byteLength + art.byteLength);
+
+  // Malformed URL encoding must return 400, not 500
+  const badTrack = await req(mock.env, "GET", "/api/v1/cloud/tracks/%E0%A4%A/stream", {
+    token,
+    headers: { "CF-Connecting-IP": "10.9.0.3" },
+  });
+  assert.equal(badTrack.status, 400);
+
+  const badDev = await req(mock.env, "DELETE", "/api/v1/devices/%E0%A4%A", {
+    token,
+    headers: { "CF-Connecting-IP": "10.9.0.3" },
+  });
+  assert.equal(badDev.status, 400);
 });

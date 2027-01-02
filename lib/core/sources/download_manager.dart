@@ -327,7 +327,6 @@ class DownloadManager {
             route: routeName,
             detail: e.toString(),
           );
-          if (isCloudTrack) break;
           excludedRoutes.add(routeName);
           musicSource.invalidateStreamCache(resolveTarget, failedRoute: routeName);
         }
@@ -694,9 +693,7 @@ class DownloadManager {
     await ArtworkCache.clear();
     final tracks = await db.getDownloadedTracks();
     for (final t in tracks) {
-      if (t.sourceType == TrackSourceType.online) {
-        await db.clearCachedTrack(t.id);
-      }
+      await db.clearCachedTrack(t.id);
     }
     tasks.value = const {};
   }
@@ -708,7 +705,7 @@ class DownloadManager {
     var remaining = total;
     for (final t in downloaded.reversed) {
       if (remaining <= maxBytes) break;
-      if (t.sourceType != TrackSourceType.online || t.cachedPath == null) continue;
+      if (t.cachedPath == null) continue;
       final file = File(t.cachedPath!);
       if (await file.exists()) {
         final len = await file.length();

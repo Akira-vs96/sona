@@ -251,50 +251,40 @@ class _MobileHomeScreenState extends ConsumerState<MobileHomeScreen> {
           builder: (context, _) => Column(
             children: recentList.map((t) {
               final selected = _recentSel.contains(t.id);
-              return Dismissible(
-                key: ValueKey('mobile_recent_${t.id}'),
-                direction: _recentSel.isActive ? DismissDirection.none : DismissDirection.endToStart,
-                background: Container(
-                  alignment: Alignment.centerRight,
-                  padding: const EdgeInsets.only(right: 16),
-                  color: p.danger.withAlpha(32),
-                  child: Icon(Icons.delete_outline, color: p.danger, size: 20),
+              final tile = ListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                selected: selected,
+                onTap: () => _recentSel.isActive
+                    ? _recentSel.toggle(t.id)
+                    : controller.playTrack(t, queue: tracks),
+                onLongPress: () => _recentSel.enterSelection(t.id),
+                leading: _recentSel.isActive
+                    ? Checkbox(
+                        value: selected,
+                        onChanged: (_) => _recentSel.toggle(t.id),
+                        visualDensity: VisualDensity.compact,
+                      )
+                    : SonaArtwork(url: t.effectiveArtworkUrl, size: 42, borderRadius: 8),
+                title: Row(
+                  children: [
+                    Flexible(child: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis)),
+                    if (t.cloudSynced) ...[
+                      const SizedBox(width: 4),
+                      const CloudSyncBadge(size: 13),
+                    ],
+                  ],
                 ),
-                onDismissed: (_) => controller.removeFromHistory(t.id),
-                child: ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  dense: true,
-                  selected: selected,
-                  onTap: () => _recentSel.isActive
-                      ? _recentSel.toggle(t.id)
-                      : controller.playTrack(t, queue: tracks),
-                  onLongPress: () => _recentSel.enterSelection(t.id),
-                  leading: _recentSel.isActive
-                      ? Checkbox(
-                          value: selected,
-                          onChanged: (_) => _recentSel.toggle(t.id),
-                          visualDensity: VisualDensity.compact,
-                        )
-                      : SonaArtwork(url: t.effectiveArtworkUrl, size: 42, borderRadius: 8),
-                  title: Row(
-                    children: [
-                      Flexible(child: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis)),
-                      if (t.cloudSynced) ...[
-                        const SizedBox(width: 4),
-                        const CloudSyncBadge(size: 13),
-                      ],
-                    ],
-                  ),
-                  subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
-                  trailing: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      FormatBadge(label: t.format),
-                      TrackMoreButton(track: t, isHistoryItem: recentlyPlayed.isNotEmpty),
-                    ],
-                  ),
+                subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    FormatBadge(label: t.format),
+                    TrackMoreButton(track: t, isHistoryItem: false),
+                  ],
                 ),
               );
+              return tile;
             }).toList(),
           ),
         ),
@@ -639,7 +629,9 @@ class _MobileLibraryScreenState extends ConsumerState<MobileLibraryScreen> {
                 ),
                 const SizedBox(height: 6),
                 LinearProgressIndicator(
-                  value: (state.cacheUsedGb / state.cacheLimitGb).clamp(0.0, 1.0),
+                  value: state.cacheLimitGb <= 0
+                      ? 0.0
+                      : (state.cacheUsedGb / state.cacheLimitGb).clamp(0.0, 1.0),
                   backgroundColor: p.border,
                   color: p.accent,
                   minHeight: 3,
@@ -1187,40 +1179,72 @@ class _MobileLibraryScreenState extends ConsumerState<MobileLibraryScreen> {
                     },
                   ),
                 ),
-              _ => ListenableBuilder(
-                  listenable: _selection,
-                  builder: (context, _) => ListView.builder(
-                    itemCount: state.downloadedTracks.length,
-                    itemBuilder: (_, i) {
-                      final t = state.downloadedTracks[i];
-                      final selected = _selection.contains(t.id);
-                      return ListTile(
-                        contentPadding: EdgeInsets.zero,
-                        selected: selected,
-                        onTap: () => _selection.isActive
-                            ? _selection.toggle(t.id)
-                            : controller.playTrack(t, queue: state.downloadedTracks),
-                        onLongPress: () => _selection.enterSelection(t.id),
-                        leading: _selection.isActive
-                            ? Checkbox(
-                                value: selected,
-                                onChanged: (_) => _selection.toggle(t.id),
-                                visualDensity: VisualDensity.compact,
-                              )
-                            : SonaArtwork(url: t.effectiveArtworkUrl, size: 42, borderRadius: 6),
-                        title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-                        subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
-                        trailing: Row(
+              _ => state.downloadedTracks.isEmpty
+                  ? Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            const StatusDotBadge(label: 'Оффлайн'),
-                            TrackMoreButton(track: t),
+                            Icon(Icons.download_for_offline_outlined,
+                                size: 36, color: p.textSecondary),
+                            const SizedBox(height: 10),
+                            Text(
+                              'Оффлайн-треков пока нет',
+                              style: TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w500,
+                                color: p.textPrimary,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              'Скачайте треки, чтобы слушать их без интернета.',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(fontSize: 12, color: p.textSecondary),
+                            ),
                           ],
                         ),
-                      );
-                    },
-                  ),
-                ),
+                      ),
+                    )
+                  : ListenableBuilder(
+                      listenable: _selection,
+                      builder: (context, _) => ListView.builder(
+                        itemCount: state.downloadedTracks.length,
+                        itemBuilder: (_, i) {
+                          final t = state.downloadedTracks[i];
+                          final selected = _selection.contains(t.id);
+                          return ListTile(
+                            contentPadding: EdgeInsets.zero,
+                            selected: selected,
+                            onTap: () => _selection.isActive
+                                ? _selection.toggle(t.id)
+                                : controller.playTrack(
+                                    t,
+                                    queue: state.downloadedTracks,
+                                    queueIndex: i,
+                                  ),
+                            onLongPress: () => _selection.enterSelection(t.id),
+                            leading: _selection.isActive
+                                ? Checkbox(
+                                    value: selected,
+                                    onChanged: (_) => _selection.toggle(t.id),
+                                    visualDensity: VisualDensity.compact,
+                                  )
+                                : SonaArtwork(url: t.effectiveArtworkUrl, size: 42, borderRadius: 6),
+                            title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                            subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
+                            trailing: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const StatusDotBadge(label: 'Оффлайн'),
+                                TrackMoreButton(track: t),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+                    ),
             },
           ),
         ],
@@ -1796,7 +1820,9 @@ class _MobileSettingsScreenState extends ConsumerState<MobileSettingsScreen> {
               Text('${state.cacheUsedGb.toStringAsFixed(2)} / ${state.cacheLimitGb.toStringAsFixed(1)} ГБ'),
               const SizedBox(height: 6),
               LinearProgressIndicator(
-                value: (state.cacheUsedGb / state.cacheLimitGb).clamp(0.0, 1.0),
+                value: state.cacheLimitGb <= 0
+                    ? 0.0
+                    : (state.cacheUsedGb / state.cacheLimitGb).clamp(0.0, 1.0),
                 backgroundColor: p.border,
                 color: p.accent,
                 minHeight: 3,

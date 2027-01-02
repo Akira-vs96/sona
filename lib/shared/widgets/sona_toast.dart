@@ -48,13 +48,23 @@ class _SonaToastOverlayState extends ConsumerState<SonaToastOverlay> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<SonaToast?>(
+      sonaControllerProvider.select((s) => s.toast),
+      (prev, next) {
+        if (next != null) {
+          _scheduleDismiss(next);
+        } else {
+          _timer?.cancel();
+          _lastToastId = null;
+        }
+      },
+    );
     final toast = ref.watch(sonaControllerProvider.select((s) => s.toast));
     if (toast == null) return const SizedBox.shrink();
 
-    _scheduleDismiss(toast);
     final p = context.palette;
     final dotColor = toast.isError
-        ? p.accent
+        ? p.danger
         : toast.isSuccess
             ? p.statusGreen
             : p.textSecondary;
@@ -68,7 +78,7 @@ class _SonaToastOverlayState extends ConsumerState<SonaToastOverlay> {
           color: p.surface,
           borderRadius: BorderRadius.circular(8),
           border: Border.all(
-            color: toast.isError ? p.accent.withAlpha(140) : p.border,
+            color: toast.isError ? p.danger.withAlpha(140) : p.border,
             width: 1,
           ),
         ),

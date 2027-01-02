@@ -199,7 +199,7 @@ class _SonaMprisObject extends DBusObject {
           return DBusMethodSuccessResponse();
         case 'Seek':
           final offsetUs = (methodCall.values.first as DBusInt64).value;
-          final cur = engine.progress.value.position;
+          final cur = engine.currentPosition;
           unawaited(engine.seek(cur + Duration(microseconds: offsetUs)));
           return DBusMethodSuccessResponse();
         case 'SetPosition':
@@ -252,7 +252,7 @@ class _SonaMprisObject extends DBusObject {
         case 'Volume':
           return DBusGetPropertyResponse(DBusDouble(engine.volume.value));
         case 'Position':
-          return DBusGetPropertyResponse(DBusInt64(engine.progress.value.position.inMicroseconds));
+          return DBusGetPropertyResponse(DBusInt64(engine.currentPosition.inMicroseconds));
         case 'CanGoNext':
           return DBusGetPropertyResponse(DBusBoolean(engine.canGoNext));
         case 'CanGoPrevious':
