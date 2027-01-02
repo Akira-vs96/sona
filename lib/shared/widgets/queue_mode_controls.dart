@@ -118,33 +118,3 @@ class QueueModeSelectorChip extends StatelessWidget {
     );
   }
 }
-
-/// Compact transport button cycling through all 4 queue modes with clear tooltip.
-class QueueModeCycleButton extends StatelessWidget {
-  const QueueModeCycleButton({
-    super.key,
-    required this.engine,
-    this.iconSize = 18,
-  });
-
-  final SonaAudioEngine engine;
-  final double iconSize;
-
-  @override
-  Widget build(BuildContext context) {
-    final p = context.palette;
-    return ValueListenableBuilder<SonaQueueMode>(
-      valueListenable: engine.queueMode,
-      builder: (_, mode, _) => IconButton(
-        onPressed: engine.cycleQueueMode,
-        tooltip: '${mode.label} — нажмите для смены режима',
-        icon: Icon(
-          queueModeIcon(mode),
-          size: iconSize,
-          color: queueModeIsHighlighted(mode) ? p.accent : p.textSecondary,
-        ),
-        visualDensity: VisualDensity.compact,
-      ),
-    );
-  }
-}

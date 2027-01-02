@@ -1456,7 +1456,7 @@ class MobileAlbumDetailScreen extends ConsumerWidget {
         backgroundColor: p.shell,
         elevation: 0,
         title: Text(
-          album?.title ?? (album?.isPlaylistCollection == true ? 'Плейлист' : 'Альбом'),
+          album?.title ?? 'Альбом',
           style: const TextStyle(fontSize: 16),
         ),
         actions: [

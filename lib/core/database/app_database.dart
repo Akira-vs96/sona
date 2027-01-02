@@ -106,6 +106,9 @@ class SonaDatabase {
     await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_tracks_favorite ON tracks(is_favorite);');
     await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_tracks_updated ON tracks(updated_at);');
     await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_tracks_cloud_synced ON tracks(cloud_synced);');
+    await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_tracks_deleted_at ON tracks(deleted_at);');
+    await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_tracks_added_at ON tracks(added_at);');
+    await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_tracks_local_path ON tracks(local_path);');
 
     await _db.customStatement('''
       CREATE TABLE IF NOT EXISTS playlists (
@@ -173,7 +176,17 @@ class SonaDatabase {
         deleted_at INTEGER
       );
     ''');
+    await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_playlists_updated ON playlists(updated_at);');
+    await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_playlist_tracks_track_id ON playlist_tracks(track_id);');
+    await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_playlist_tracks_updated ON playlist_tracks(updated_at);');
+    await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_play_history_track_id ON play_history(track_id);');
+    await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_play_history_updated ON play_history(updated_at);');
+    await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_favorite_sync_updated ON favorite_sync(updated_at);');
+    await _db.customStatement('CREATE INDEX IF NOT EXISTS idx_kv_settings_updated ON kv_settings(updated_at);');
   }
+
+  /// Runs [action] inside a single SQLite transaction for batched sync/bulk writes.
+  Future<T> runInTransaction<T>(Future<T> Function() action) => _db.transaction(action);
 
   SonaTrack _rowToTrack(QueryRow r) {
     final sourceStr = r.read<String>('source_type');

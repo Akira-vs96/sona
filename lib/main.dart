@@ -206,9 +206,6 @@ class SonaApp extends ConsumerWidget {
       builder: (context, child) {
         final brightness = Theme.of(context).brightness;
         final overlayStyle = WindowThemeBridge.overlayStyleForBrightness(brightness);
-        if (Platform.isAndroid || Platform.isIOS) {
-          SystemChrome.setSystemUIOverlayStyle(overlayStyle);
-        }
         return AnnotatedRegion<SystemUiOverlayStyle>(
           value: overlayStyle,
           child: child ?? const SizedBox.shrink(),

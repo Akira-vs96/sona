@@ -81,6 +81,9 @@ class MpvIpcBackend {
         '--volume=${initialVolumePercent.clamp(0.0, 200.0).toStringAsFixed(1)}',
         '--input-ipc-server=$sockPath',
       ]);
+      // Drain stdout/stderr immediately so child mpv pipe buffers can never stall.
+      proc.stdout.drain<void>().catchError((_) {});
+      proc.stderr.drain<void>().catchError((_) {});
     } catch (e) {
       debugPrint('MpvIpcBackend spawn warning: $e');
       return null;
@@ -123,6 +126,7 @@ class MpvIpcBackend {
       onError: onError,
     );
     await backend._observeProperties();
+    backend.enableLogMessages();
     return backend;
   }
 

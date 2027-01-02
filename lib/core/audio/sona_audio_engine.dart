@@ -63,7 +63,6 @@ class SonaAudioEngine {
   final List<StreamSubscription<dynamic>> _subs = [];
   Timer? _progressTimer;
   Timer? _sleepTimer;
-  Timer? _crossfadeTimer;
   Timer? _persistDebounceTimer;
   Timer? _preResolveTimer;
   Timer? _eqApplyDebounceTimer;
@@ -1784,7 +1783,6 @@ class SonaAudioEngine {
     int reqSeq, {
     Map<String, String> headers = const {},
   }) async {
-    _crossfadeTimer?.cancel();
     final targetVol = _effectiveVolumePercent;
     final fadeMs = (crossfadeSeconds.value * 400).round().clamp(150, 1600);
     const steps = 6;
@@ -2578,7 +2576,6 @@ class SonaAudioEngine {
     lifecycle.isUiActive.removeListener(_onUiActiveChanged);
     _progressTimer?.cancel();
     _sleepTimer?.cancel();
-    _crossfadeTimer?.cancel();
     _persistDebounceTimer?.cancel();
     _preResolveTimer?.cancel();
     _eqApplyDebounceTimer?.cancel();

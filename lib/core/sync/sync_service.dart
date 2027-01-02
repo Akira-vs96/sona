@@ -468,7 +468,8 @@ class SyncService {
 
     final data = resp.data ?? const {};
 
-    // 1. Apply favorites (including deleted_at tombstones)
+    await db.runInTransaction(() async {
+      // 1. Apply favorites (including deleted_at tombstones)
     for (final f in (data['favorites'] as List? ?? const []).whereType<Map<String, dynamic>>()) {
       final trackId = f['track_id'] as String?;
       if (trackId == null || trackId.isEmpty) continue;
@@ -617,6 +618,7 @@ class SyncService {
         deletedAtMs: deletedAtMs,
       );
     }
+    });
 
     final serverTime = DateTime.tryParse(data['server_time'] as String? ?? '') ?? DateTime.now();
     await db.setSetting(_kLastSyncKey, serverTime.toUtc().toIso8601String());

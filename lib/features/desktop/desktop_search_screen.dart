@@ -24,7 +24,6 @@ class _DesktopSearchScreenState extends ConsumerState<DesktopSearchScreen> {
   Widget build(BuildContext context) {
     final state = ref.watch(sonaControllerProvider);
     final controller = ref.read(sonaControllerProvider.notifier);
-    final audio = ref.read(sonaServicesProvider).audio;
     final p = context.palette;
 
     final tracks = _activeTab == 5
@@ -130,7 +129,6 @@ class _DesktopSearchScreenState extends ConsumerState<DesktopSearchScreen> {
                     playlists: playlists,
                     topTrack: topTrack,
                     controller: controller,
-                    onQueue: audio.addToQueue,
                     p: p,
                   ),
               },
@@ -148,7 +146,6 @@ class _DesktopSearchScreenState extends ConsumerState<DesktopSearchScreen> {
     required List<SonaRemotePlaylist> playlists,
     required SonaTrack? topTrack,
     required SonaController controller,
-    required ValueChanged<SonaTrack> onQueue,
     required SonaPalette p,
   }) {
     return ListView(
