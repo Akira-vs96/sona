@@ -2,7 +2,7 @@
 #define MyAppName "Sona"
 #define MyAppVersion GetEnv("SONA_VERSION")
 #if MyAppVersion == ""
-  #define MyAppVersion "0.6.0"
+  #define MyAppVersion "0.8.0"
 #endif
 #define MyAppPublisher "Sona Contributors"
 #define MyAppURL "https://github.com/Akira-vs96/sona"
@@ -26,6 +26,9 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+CloseApplications=yes
+RestartApplications=no
+AppMutex=SonaMusicPlayerMutex
 UninstallDisplayIcon={app}\{#MyAppExeName}
 
 [Languages]

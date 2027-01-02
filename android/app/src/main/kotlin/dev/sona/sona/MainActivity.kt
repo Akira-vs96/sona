@@ -263,22 +263,44 @@ class MainActivity : AudioServiceActivity() {
                             var conn: HttpURLConnection? = null
                             try {
                                 var currentUrl = urlStr
+                                var activeHeaders = headers
                                 var statusCode = 0
                                 for (hop in 0..4) {
                                     conn?.disconnect()
-                                    conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                                    val parsedCurrent = URL(currentUrl)
+                                    val currentScheme = parsedCurrent.protocol.lowercase()
+                                    if (currentScheme != "http" && currentScheme != "https") {
+                                        throw SecurityException("Unsupported redirect scheme: $currentScheme")
+                                    }
+                                    conn = (parsedCurrent.openConnection() as HttpURLConnection).apply {
                                         requestMethod = "GET"
                                         instanceFollowRedirects = false
                                         connectTimeout = minOf(timeoutMs, 3000)
                                         readTimeout = timeoutMs
-                                        headers.forEach { (k, v) -> setRequestProperty(k, v) }
+                                        activeHeaders.forEach { (k, v) -> setRequestProperty(k, v) }
                                         setRequestProperty("Range", "bytes=$startByte-$endByte")
                                     }
                                     statusCode = conn.responseCode
                                     if (statusCode in listOf(301, 302, 303, 307, 308)) {
                                         val loc = conn.getHeaderField("Location")
                                         if (!loc.isNullOrEmpty()) {
-                                            currentUrl = URL(URL(currentUrl), loc).toString()
+                                            val nextParsed = URL(parsedCurrent, loc)
+                                            val nextScheme = nextParsed.protocol.lowercase()
+                                            if (nextScheme != "http" && nextScheme != "https") {
+                                                throw SecurityException("Unsupported redirect scheme: $nextScheme")
+                                            }
+                                            val sameOrigin =
+                                                currentScheme == nextScheme &&
+                                                    parsedCurrent.host.equals(nextParsed.host, ignoreCase = true) &&
+                                                    (if (parsedCurrent.port >= 0) parsedCurrent.port else parsedCurrent.defaultPort) ==
+                                                    (if (nextParsed.port >= 0) nextParsed.port else nextParsed.defaultPort)
+                                            if (!sameOrigin) {
+                                                activeHeaders = activeHeaders.filterKeys { key ->
+                                                    !key.equals("Authorization", ignoreCase = true) &&
+                                                        !key.equals("Cookie", ignoreCase = true)
+                                                }
+                                            }
+                                            currentUrl = nextParsed.toString()
                                             continue
                                         }
                                     }

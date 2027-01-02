@@ -191,7 +191,7 @@ class SyncService {
     final token = await _readSecret(_kTokenKey);
     if (token == null || token.isEmpty) return null;
     final deviceId = await getOrCreateDeviceId();
-    final cleanUrl = serverUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    final cleanUrl = validateSyncServerUrl(serverUrl);
     final resp = await _dio.post<Map<String, dynamic>>(
       '$cleanUrl/api/v1/auth/refresh',
       data: {'device_id': deviceId},
@@ -282,10 +282,38 @@ class SyncService {
     }
   }
 
+  static const String defaultServerUrl = 'https://sona-sync.a-nurasyl-78.workers.dev';
+
+  /// Enforces HTTPS for remote sync servers while allowing HTTP on local dev hosts.
+  static String validateSyncServerUrl(String rawUrl) {
+    final cleaned = rawUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    final uri = Uri.tryParse(cleaned);
+    if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
+      throw const FormatException('Некорректный адрес сервера синхронизации.');
+    }
+    final scheme = uri.scheme.toLowerCase();
+    final host = uri.host.toLowerCase();
+    if (scheme == 'https') return cleaned;
+    final isLocalDev = host == 'localhost' ||
+        host == '127.0.0.1' ||
+        host == '10.0.2.2' ||
+        host == '::1' ||
+        host == '[::1]';
+    if (scheme == 'http' && isLocalDev) return cleaned;
+    throw const FormatException(
+      'Небезопасный HTTP-адрес запрещён. Используйте HTTPS (HTTP разрешён только для localhost / 127.0.0.1 / 10.0.2.2).',
+    );
+  }
+
   Future<SyncState> loadInitialState() async {
     final token = await _readSecret(_kTokenKey);
-    final serverUrl =
-        await db.getSetting(_kServerUrlKey) ?? 'https://sona-sync.a-nurasyl-78.workers.dev';
+    final rawServerUrl = await db.getSetting(_kServerUrlKey) ?? defaultServerUrl;
+    String serverUrl;
+    try {
+      serverUrl = validateSyncServerUrl(rawServerUrl);
+    } catch (_) {
+      serverUrl = defaultServerUrl;
+    }
     final email = await db.getSetting(_kEmailKey);
     final name = await db.getSetting(_kNameKey);
     final lastStr = await db.getSetting(_kLastSyncKey);
@@ -308,7 +336,7 @@ class SyncService {
     bool register = false,
     String? displayName,
   }) async {
-    final cleanUrl = serverUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    final cleanUrl = validateSyncServerUrl(serverUrl);
     await db.setSetting(_kServerUrlKey, cleanUrl);
     final deviceId = await getOrCreateDeviceId();
     final endpoint = register ? '/api/v1/auth/register' : '/api/v1/auth/login';

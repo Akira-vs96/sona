@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-0.6.0}"
+VERSION="${1:-0.8.0}"
 VERSION="${VERSION#v}"
 BUNDLE_DIR="build/linux/x64/release/bundle"
 PKG_ROOT="dist/deb_pkg"
@@ -48,6 +48,8 @@ Priority: optional
 Architecture: amd64
 Maintainer: Sona Contributors <noreply@github.com>
 Depends: libgtk-3-0, libmpv2 | libmpv1, libayatana-appindicator3-1 | libappindicator3-1, libsecret-1-0, libsqlite3-0
+Replaces: sona (<< ${VERSION})
+Conflicts: sona (<< ${VERSION})
 Description: Minimalist studio music player for Linux, Windows, Android and iOS
  Fast, offline-first music player with local FLAC/MP3/Opus library support,
  online streaming, synced LRC lyrics, MPRIS2, system tray, and delta sync.

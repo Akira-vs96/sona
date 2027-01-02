@@ -101,6 +101,37 @@ class SonaAudioEngine {
   static const String kAllQueueTracksUnavailableMessage =
       'Не удалось воспроизвести очередь — все треки недоступны';
 
+  static String? _cachedAndroidCaBundlePath;
+
+  static String? _ensureAndroidCaBundle() {
+    if (_cachedAndroidCaBundlePath != null && File(_cachedAndroidCaBundlePath!).existsSync()) {
+      return _cachedAndroidCaBundlePath;
+    }
+    try {
+      final caDir = Directory('/system/etc/security/cacerts');
+      if (!caDir.existsSync()) return null;
+      final bundle = File('${Directory.systemTemp.path}/sona_android_ca_bundle.pem');
+      final buf = StringBuffer();
+      for (final entity in caDir.listSync()) {
+        if (entity is! File) continue;
+        try {
+          final text = entity.readAsStringSync();
+          final begin = text.indexOf('-----BEGIN CERTIFICATE-----');
+          final end = text.indexOf('-----END CERTIFICATE-----');
+          if (begin >= 0 && end > begin) {
+            buf.writeln(text.substring(begin, end + '-----END CERTIFICATE-----'.length));
+          }
+        } catch (_) {}
+      }
+      if (buf.isEmpty) return null;
+      bundle.writeAsStringSync(buf.toString(), flush: true);
+      _cachedAndroidCaBundlePath = bundle.path;
+      return bundle.path;
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Converts user volume (`0.0..1.0`) and preamp gain (`-12.0..+12.0 dB`) into
   /// libmpv's cubic softvol percent (`0.0..200.0`, where `dB = 60 * log10(vol/100)`).
   /// Works identically across Linux, Windows, Android, and iOS without requiring
@@ -764,7 +795,17 @@ class SonaAudioEngine {
         unawaited(platform.setProperty('network-timeout', '8'));
         unawaited(platform.setProperty('hls-bitrate', 'max'));
         if (Platform.isAndroid) {
-          unawaited(platform.setProperty('tls-verify', 'no'));
+          // Verify TLS certificates using a combined PEM bundle built from Android
+          // system trust store (`/system/etc/security/cacerts`). Fall back to disabling
+          // verification only if system certs are unreadable (logged explicitly).
+          final caFile = _ensureAndroidCaBundle();
+          if (caFile != null) {
+            unawaited(platform.setProperty('tls-ca-file', caFile));
+            unawaited(platform.setProperty('tls-verify', 'yes'));
+          } else {
+            debugPrint('SonaAudioEngine: Android CA bundle unavailable; TLS verify disabled');
+            unawaited(platform.setProperty('tls-verify', 'no'));
+          }
         }
         unawaited(platform.setProperty(
           'demuxer-lavf-o',

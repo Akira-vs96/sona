@@ -88,3 +88,19 @@ pub fn extract_bearer_user_id(headers: &HeaderMap, secret: &str) -> Result<Uuid,
     let claims = extract_bearer_claims(headers, secret)?;
     Uuid::parse_str(&claims.sub).map_err(|_| "Invalid subject UUID".to_string())
 }
+
+pub fn extract_bearer_user_and_device(
+    headers: &HeaderMap,
+    secret: &str,
+) -> Result<(Uuid, Uuid), String> {
+    let claims = extract_bearer_claims(headers, secret)?;
+    let user_id = Uuid::parse_str(&claims.sub).map_err(|_| "Invalid subject UUID".to_string())?;
+    let did = claims
+        .did
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing device claim".to_string())?;
+    let device_id = Uuid::parse_str(did).map_err(|_| "Invalid device UUID".to_string())?;
+    Ok((user_id, device_id))
+}

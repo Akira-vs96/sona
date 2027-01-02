@@ -9,7 +9,10 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use crate::{
-    auth::{create_jwt, extract_bearer_claims, extract_bearer_user_id, hash_password, verify_password},
+    auth::{
+        create_jwt, extract_bearer_claims, extract_bearer_user_and_device, hash_password,
+        verify_password,
+    },
     models::{AuthResponse, DevicePublic, LoginRequest, MeResponse, RegisterRequest, UserPublic},
     AppState,
 };
@@ -229,8 +232,17 @@ pub async fn me(
     headers: HeaderMap,
 ) -> Result<Json<MeResponse>, (StatusCode, Json<Value>)> {
     let pool = ensure_db(&state).await?;
-    let user_id = extract_bearer_user_id(&headers, &state.config.jwt_secret)
+    let (user_id, device_id) = extract_bearer_user_and_device(&headers, &state.config.jwt_secret)
         .map_err(|e| err_response(StatusCode::UNAUTHORIZED, &e))?;
+    let active = sqlx::query("SELECT id FROM devices WHERE id = $1 AND user_id = $2")
+        .bind(device_id)
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| err_response(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    if active.is_none() {
+        return Err(err_response(StatusCode::UNAUTHORIZED, "Device revoked"));
+    }
 
     let row = sqlx::query("SELECT id, email, display_name, created_at FROM users WHERE id = $1")
         .bind(user_id)
@@ -297,8 +309,18 @@ pub async fn delete_device(
     Path(device_id): Path<Uuid>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let pool = ensure_db(&state).await?;
-    let user_id = extract_bearer_user_id(&headers, &state.config.jwt_secret)
-        .map_err(|e| err_response(StatusCode::UNAUTHORIZED, &e))?;
+    let (user_id, caller_device_id) =
+        extract_bearer_user_and_device(&headers, &state.config.jwt_secret)
+            .map_err(|e| err_response(StatusCode::UNAUTHORIZED, &e))?;
+    let active = sqlx::query("SELECT id FROM devices WHERE id = $1 AND user_id = $2")
+        .bind(caller_device_id)
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| err_response(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    if active.is_none() {
+        return Err(err_response(StatusCode::UNAUTHORIZED, "Device revoked"));
+    }
 
     let _ = sqlx::query("DELETE FROM devices WHERE id = $1 AND user_id = $2")
         .bind(device_id)

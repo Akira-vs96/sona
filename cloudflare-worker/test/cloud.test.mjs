@@ -808,3 +808,33 @@ test("Stage 1: D1 migration 0004+0005 has no duplicate artwork_size_bytes, dedup
   });
   assert.equal(badDev.status, 400);
 });
+
+test("Stage 3: /auth/me and DELETE /devices/:id reject tokens without did and revoked devices", async () => {
+  const mock = createMockEnv();
+  const regRes = await req(mock.env, "POST", "/api/v1/auth/register", {
+    headers: { "Content-Type": "application/json", "CF-Connecting-IP": "10.10.0.1" },
+    body: JSON.stringify({
+      email: "sec@example.com",
+      display_name: "Sec",
+      password: "Password123!",
+      device_id: "dev_sec_1",
+      platform: "Linux",
+      device_name: "Sec Box",
+    }),
+  });
+  const { token, user } = await regRes.json();
+
+  // Revoke device -> /auth/me and DELETE /devices must return 401
+  assert.equal((await req(mock.env, "DELETE", "/api/v1/devices/dev_sec_1", { token })).status, 200);
+  assert.equal((await req(mock.env, "GET", "/api/v1/auth/me", { token })).status, 401);
+  assert.equal((await req(mock.env, "DELETE", "/api/v1/devices/dev_sec_1", { token })).status, 401);
+
+  // Forge JWT signed with valid secret but missing `did`
+  const b64u = (str) => Buffer.from(str).toString("base64url");
+  const { createHmac } = await import("node:crypto");
+  const hdr = b64u(JSON.stringify({ alg: "HS256", typ: "JWT" }));
+  const pay = b64u(JSON.stringify({ sub: user.id, email: user.email, exp: Math.floor(Date.now() / 1000) + 3600 }));
+  const sig = createHmac("sha256", mock.env.JWT_SECRET).update(`${hdr}.${pay}`).digest("base64url");
+  const noDidToken = `${hdr}.${pay}.${sig}`;
+  assert.equal((await req(mock.env, "GET", "/api/v1/auth/me", { token: noDidToken })).status, 401);
+});

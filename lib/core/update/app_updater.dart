@@ -1,12 +1,12 @@
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
 
-const String kSonaAppVersion = '0.7.0';
+const String kSonaAppVersion = '0.8.0';
 const String kSonaLatestReleaseApiUrl =
     'https://api.github.com/repos/Akira-vs96/sona/releases/latest';
 const String kSonaLatestReleaseUrl =
@@ -32,6 +32,7 @@ class AppUpdateInfo {
     this.assetName,
     this.assetUrl,
     this.assetSizeBytes = 0,
+    this.checksumsUrl,
   });
 
   final String currentVersion;
@@ -42,6 +43,7 @@ class AppUpdateInfo {
   final String? assetName;
   final String? assetUrl;
   final int assetSizeBytes;
+  final String? checksumsUrl;
 
   bool get hasDownloadableAsset => assetUrl != null && assetUrl!.isNotEmpty;
 }
@@ -219,6 +221,14 @@ class AppUpdater {
               .toList(growable: false) ??
           const <Map<String, dynamic>>[];
       final picked = selectReleaseAsset(rawAssets, targetPlatform);
+      String? checksumsUrl;
+      for (final a in rawAssets) {
+        final name = (a['name'] as String?)?.trim() ?? '';
+        if (name == 'SHA256SUMS.txt') {
+          checksumsUrl = (a['browser_download_url'] as String?)?.trim();
+          break;
+        }
+      }
 
       final info = AppUpdateInfo(
         currentVersion: currentVersion,
@@ -229,6 +239,7 @@ class AppUpdater {
         assetName: picked?.name,
         assetUrl: picked?.url,
         assetSizeBytes: picked?.size ?? 0,
+        checksumsUrl: checksumsUrl,
       );
 
       final hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
@@ -254,22 +265,84 @@ class AppUpdater {
     }
   }
 
+  /// Parses a standard `sha256sum` output file into `{ basename: lowercaseHex }`.
+  static Map<String, String> parseSha256Sums(String content) {
+    final map = <String, String>{};
+    for (final rawLine in content.split('\n')) {
+      final line = rawLine.trim();
+      if (line.isEmpty || line.startsWith('#')) continue;
+      final match = RegExp(r'^([0-9a-fA-F]{64})\s+\*?(.+)$').firstMatch(line);
+      if (match != null) {
+        final digest = match.group(1)!.toLowerCase();
+        final file = p.basename(match.group(2)!.trim());
+        map[file] = digest;
+      }
+    }
+    return map;
+  }
+
+  /// Sanitizes a release asset name against path traversal (`../`, slashes).
+  static String sanitizeAssetName(String rawName) {
+    final base = p.basename(rawName.replaceAll('\\', '/')).trim();
+    if (base.isEmpty || base == '.' || base == '..') return 'sona_update';
+    return base;
+  }
+
+  /// Verifies [file]'s SHA-256 digest against [sumsContent] for [assetName].
+  static Future<bool> verifyFileSha256(File file, String assetName, String sumsContent) async {
+    final sums = parseSha256Sums(sumsContent);
+    final expected = sums[sanitizeAssetName(assetName)];
+    if (expected == null) return false;
+    final actual = (await sha256.bind(file.openRead()).first).toString().toLowerCase();
+    return actual == expected;
+  }
+
+  Future<void> _verifyDownloadedAsset(File file, String safeName, AppUpdateInfo info) async {
+    final sumsUrl = info.checksumsUrl;
+    if (sumsUrl == null || sumsUrl.isEmpty) {
+      if (await file.exists()) await file.delete();
+      throw Exception('В релизе отсутствует SHA256SUMS.txt — автоматическая установка заблокирована из соображений безопасности.');
+    }
+    final resp = await _dio.get<String>(
+      sumsUrl,
+      options: Options(
+        headers: {'User-Agent': 'Sona/${info.currentVersion}'},
+        responseType: ResponseType.plain,
+        receiveTimeout: const Duration(seconds: 20),
+      ),
+    );
+    final sumsBody = resp.data ?? '';
+    final ok = await verifyFileSha256(file, safeName, sumsBody);
+    if (!ok) {
+      if (await file.exists()) await file.delete();
+      throw Exception('Контрольная сумма SHA-256 не совпала для $safeName. Файл удалён.');
+    }
+  }
+
   Future<bool> openUrlInBrowser(String url) async {
+    final uri = Uri.tryParse(url.trim());
+    if (uri == null || (uri.scheme != 'https' && uri.scheme != 'http')) {
+      return false;
+    }
     try {
-      if (Platform.isAndroid) {
-        final ok = await _channel.invokeMethod<bool>('openUrl', {'url': url});
+      if (Platform.isAndroid || Platform.isIOS) {
+        final ok = await _channel.invokeMethod<bool>('openUrl', {'url': uri.toString()});
         return ok ?? false;
       }
       if (Platform.isLinux) {
-        await Process.start('xdg-open', [url], mode: ProcessStartMode.detached);
+        await Process.start('xdg-open', [uri.toString()], mode: ProcessStartMode.detached);
         return true;
       }
       if (Platform.isWindows) {
-        await Process.start('cmd', ['/c', 'start', '', url], mode: ProcessStartMode.detached);
+        await Process.start(
+          'rundll32',
+          ['url.dll,FileProtocolHandler', uri.toString()],
+          mode: ProcessStartMode.detached,
+        );
         return true;
       }
       if (Platform.isMacOS) {
-        await Process.start('open', [url], mode: ProcessStartMode.detached);
+        await Process.start('open', [uri.toString()], mode: ProcessStartMode.detached);
         return true;
       }
     } catch (e) {
@@ -278,11 +351,11 @@ class AppUpdater {
     return false;
   }
 
-  /// Downloads and launches installation of the release asset for the current OS.
-  /// Returns an optional informational message for the user; throws descriptive exceptions on failure.
+  /// Downloads, verifies SHA-256, and launches installation of the release asset.
   Future<String?> downloadAndInstall(
     AppUpdateInfo info, {
     void Function(double progress, int received, int total)? onProgress,
+    Future<void> Function()? onBeforeExit,
   }) async {
     if (Platform.isIOS) {
       await openUrlInBrowser(info.releaseUrl);
@@ -293,33 +366,36 @@ class AppUpdater {
     }
 
     final assetUrl = info.assetUrl!;
-    final assetName = info.assetName ?? 'sona_update';
+    final assetName = sanitizeAssetName(info.assetName ?? 'sona_update');
     final downloadHeaders = {'User-Agent': 'Sona/${info.currentVersion}'};
+    final privateTempDir = await Directory.systemTemp.createTemp('sona_update_');
+    final outPath = p.join(
+      privateTempDir.path,
+      Platform.isAndroid ? 'sona_update.apk' : assetName,
+    );
+    final file = File(outPath);
+
+    await _dio.download(
+      assetUrl,
+      outPath,
+      options: Options(
+        headers: downloadHeaders,
+        followRedirects: true,
+        receiveTimeout: const Duration(minutes: 5),
+      ),
+      onReceiveProgress: (received, total) {
+        final effTotal = total > 0 ? total : info.assetSizeBytes;
+        final ratio = effTotal > 0 ? (received / effTotal).clamp(0.0, 1.0) : 0.0;
+        onProgress?.call(ratio, received, effTotal);
+      },
+    );
+    if (!await file.exists() || await file.length() == 0) {
+      throw Exception('Скачанный файл пуст или повреждён.');
+    }
+
+    await _verifyDownloadedAsset(file, assetName, info);
 
     if (Platform.isAndroid) {
-      final tempDir = await getTemporaryDirectory();
-      final outPath = p.join(tempDir.path, 'sona_update.apk');
-      final file = File(outPath);
-      if (await file.exists()) {
-        await file.delete();
-      }
-      await _dio.download(
-        assetUrl,
-        outPath,
-        options: Options(
-          headers: downloadHeaders,
-          followRedirects: true,
-          receiveTimeout: const Duration(minutes: 5),
-        ),
-        onReceiveProgress: (received, total) {
-          final effTotal = total > 0 ? total : info.assetSizeBytes;
-          final ratio = effTotal > 0 ? (received / effTotal).clamp(0.0, 1.0) : 0.0;
-          onProgress?.call(ratio, received, effTotal);
-        },
-      );
-      if (!await file.exists() || await file.length() == 0) {
-        throw Exception('Скачанный APK пуст или повреждён.');
-      }
       try {
         await _channel.invokeMethod<void>('installApk', {'filePath': outPath});
       } on PlatformException catch (e) {
@@ -329,28 +405,6 @@ class AppUpdater {
     }
 
     if (Platform.isLinux) {
-      final outPath = p.join('/tmp', assetName);
-      final file = File(outPath);
-      if (await file.exists()) {
-        await file.delete();
-      }
-      await _dio.download(
-        assetUrl,
-        outPath,
-        options: Options(
-          headers: downloadHeaders,
-          followRedirects: true,
-          receiveTimeout: const Duration(minutes: 5),
-        ),
-        onReceiveProgress: (received, total) {
-          final effTotal = total > 0 ? total : info.assetSizeBytes;
-          final ratio = effTotal > 0 ? (received / effTotal).clamp(0.0, 1.0) : 0.0;
-          onProgress?.call(ratio, received, effTotal);
-        },
-      );
-      if (!await file.exists() || await file.length() == 0) {
-        throw Exception('Скачанный файл пуст или повреждён.');
-      }
       if (assetName.toLowerCase().endsWith('.appimage')) {
         await Process.run('chmod', ['+x', outPath]);
         return 'Новый AppImage сохранён в $outPath. Замените текущий файл и перезапустите Sona.';
@@ -365,30 +419,12 @@ class AppUpdater {
     }
 
     if (Platform.isWindows) {
-      final tempDir = await getTemporaryDirectory();
-      final outPath = p.join(tempDir.path, assetName);
-      final file = File(outPath);
-      if (await file.exists()) {
-        await file.delete();
-      }
-      await _dio.download(
-        assetUrl,
-        outPath,
-        options: Options(
-          headers: downloadHeaders,
-          followRedirects: true,
-          receiveTimeout: const Duration(minutes: 5),
-        ),
-        onReceiveProgress: (received, total) {
-          final effTotal = total > 0 ? total : info.assetSizeBytes;
-          final ratio = effTotal > 0 ? (received / effTotal).clamp(0.0, 1.0) : 0.0;
-          onProgress?.call(ratio, received, effTotal);
-        },
-      );
-      if (!await file.exists() || await file.length() == 0) {
-        throw Exception('Скачанный установщик Windows пуст или повреждён.');
-      }
       if (assetName.toLowerCase().endsWith('.exe')) {
+        if (onBeforeExit != null) {
+          try {
+            await onBeforeExit();
+          } catch (_) {}
+        }
         await Process.start(outPath, const [], mode: ProcessStartMode.detached);
         exit(0);
       }

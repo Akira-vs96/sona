@@ -370,21 +370,21 @@ async function handleRefresh(request, env) {
 }
 
 async function handleDeleteDevice(request, env, deviceId) {
-  const userId = await getAuthUserId(request, env);
-  if (!userId) return errResponse("Unauthorized", 401);
-  await env.DB.prepare("DELETE FROM devices WHERE id = ? AND user_id = ?").bind(deviceId, userId).run();
-  const devices = await fetchDevices(env.DB, userId);
+  const auth = await requireActiveAuth(request, env);
+  if (auth.error) return auth.error;
+  await env.DB.prepare("DELETE FROM devices WHERE id = ? AND user_id = ?").bind(deviceId, auth.userId).run();
+  const devices = await fetchDevices(env.DB, auth.userId);
   return jsonResponse({ deleted: true, devices });
 }
 
 async function handleMe(request, env) {
-  const userId = await getAuthUserId(request, env);
-  if (!userId) return errResponse("Unauthorized", 401);
+  const auth = await requireActiveAuth(request, env);
+  if (auth.error) return auth.error;
   const user = await env.DB.prepare("SELECT id, email, display_name, created_at FROM users WHERE id = ?")
-    .bind(userId)
+    .bind(auth.userId)
     .first();
   if (!user) return errResponse("User not found", 401);
-  const devices = await fetchDevices(env.DB, userId);
+  const devices = await fetchDevices(env.DB, auth.userId);
   return jsonResponse({ user, devices });
 }
 
@@ -406,12 +406,13 @@ async function requireActiveAuth(request, env, { allowQueryToken = false, trackI
   if (claims.tid && trackId !== null && String(claims.tid) !== String(trackId)) {
     return { error: errResponse("Forbidden", 403) };
   }
-  const deviceId = claims.did || null;
-  if (deviceId) {
-    const active = await getActiveDevice(env.DB, claims.sub, deviceId);
-    if (!active) {
-      return { error: errResponse("Device revoked", 401) };
-    }
+  const deviceId = String(claims.did || "").trim();
+  if (!deviceId) {
+    return { error: errResponse("Unauthorized: missing device claim", 401) };
+  }
+  const active = await getActiveDevice(env.DB, claims.sub, deviceId);
+  if (!active) {
+    return { error: errResponse("Device revoked", 401) };
   }
   return { userId: claims.sub, deviceId, claims };
 }
